@@ -61,7 +61,7 @@ The script-scoped `$script:PslistCompletionCatalog` stores:
 - `-?`
 - `/?`
 
-It then runs `pslist /?` when available and parses the parameter lines to refine the stored descriptions. `pslist /?` is expected to exit with code `1`, so the probe is treated as informational rather than as a success/failure check.
+It then runs `pslist /?` when available and parses the parameter lines to refine the stored descriptions. `pslist /?` is expected to exit with code `1`, so the probe is treated as informational rather than as a success/failure check. Only a native `pslist.exe` (or another `pslist` application) on `PATH` is started, with stdin closed and a 2-second deadline; a child that hangs or keeps writing is killed, output still held open by a process the child started is abandoned at the same deadline, the static descriptions are kept, and help is not requested again in the session.
 
 ### Token-state parsing
 
@@ -70,6 +70,7 @@ The completer:
 - reads command elements from `$commandAst`
 - takes the current word from the parser element under the cursor, so an unterminated quote (`pslist "Docker D`) is one word running to the cursor
 - distinguishes trailing-space completion from in-token completion
+- reads earlier tokens by the value pslist receives, so a quoted `'\\host'` or `"-u"` counts like the bare word
 - scans previously entered tokens to determine:
   - which singleton switches are already present
   - whether the current position is the value for `-s`, `-r`, `-u`, or `-p`
@@ -108,7 +109,9 @@ For remote-login parameters, the completer offers:
 - `-u` -> `<username>`
 - `-p` -> `<password>`
 
-`-p` remains placeholder-only. The completer does not attempt any prompting or live probing because that can block interactively.
+A `<name>` placeholder is only the menu label: `<` is a PowerShell redirection, so accepting one inserts an empty quoted value (`''`) to fill in.
+
+`-p` remains placeholder-only. The completer does not attempt any prompting or live probing because that can block interactively. A typed user name or password is echoed whole, so Tab with the cursor mid-word (`-p SAM|PLE`) leaves the value unchanged.
 
 ### `-s [n]` and `-r n` numeric hints
 
@@ -119,7 +122,7 @@ The completer provides small numeric hint sets for the sampling and refresh slot
 - `5`
 - `10`
 
-For `-s`, the numeric value is optional, so after `-s` with trailing space the completer returns both numeric hints and other valid switches.
+For `-s`, the numeric value is optional, so after `-s` with trailing space the completer returns both numeric hints and other valid switches, and a word that cannot be a number is completed as the operand instead: `pslist -s Alp` offers the matching process names.
 
 ### Positional `name|pid` completion
 
@@ -136,10 +139,7 @@ Names that contain whitespace or an argument-mode metacharacter (`Docker Desktop
 
 When a remote `\\computer` target is already present, the completer does **not** pretend to enumerate remote process names or PIDs.
 
-Instead it returns placeholder-style suggestions for the final slot:
-
-- `<process-name>`
-- `<pid>`
+Instead it returns a placeholder-style suggestion for the final slot, `<process-name-or-pid>`, which inserts `''`.
 
 If the user has already started typing a remote target value, the completer echoes that token back as a value completion so PowerShell does not fall back to filesystem suggestions.
 
