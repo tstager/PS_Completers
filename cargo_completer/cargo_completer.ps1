@@ -437,12 +437,9 @@ function Get-CargoToolchainCompletions {
 
     $cache = Get-CargoCompletionCache
     if ($cache.Toolchains.Count -eq 0) {
-        $lines = @(Invoke-CargoText -Arguments @('+stable', '--version'))
-        if ($lines.Count -gt 0) {
-            $cache.Toolchains += 'stable'
-        }
-
-        $rustup = Get-Command -Name rustup.exe, rustup -ErrorAction Ignore | Select-Object -First 1
+        # Only rustup's list of installed toolchains is read: running 'cargo +<toolchain>' could
+        # install that toolchain, and its error text is not evidence that it exists.
+        $rustup = Get-Command -Name rustup.exe, rustup -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($rustup) {
             try {
                 $cache.Toolchains += @(& $rustup.Source 'toolchain' 'list' 2>$null |
@@ -450,6 +447,11 @@ function Get-CargoToolchainCompletions {
                     Where-Object { $_ })
             } catch {
             }
+        }
+
+        # rustup resolves a bare channel such as +stable to the installed stable-<host> toolchain.
+        if (@($cache.Toolchains | Where-Object { $_.StartsWith('stable-', [System.StringComparison]::Ordinal) }).Count -gt 0) {
+            $cache.Toolchains += 'stable'
         }
 
         $cache.Toolchains = @($cache.Toolchains | Sort-Object -Unique)
@@ -1064,7 +1066,6 @@ function Get-CargoState {
 
     foreach ($token in $commandTokens) {
         if ($commandPendingOption) {
-            $positionals.Add($token)
             $optionValues[$commandPendingOption] = $token
             $commandPendingOption = $null
             continue

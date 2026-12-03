@@ -12,7 +12,7 @@ The implementation is **help-driven with safe local discovery**:
 - root options come from `cargo --help`
 - installed commands come from `cargo --list`
 - command-specific switches come from `cargo <command> --help`
-- `+toolchain` suggestions come from local `rustup toolchain list` when available
+- `+toolchain` suggestions come from local `rustup toolchain list` when available, plus the bare `+stable` channel when a `stable-<host>` toolchain is installed; cargo itself is never run with a `+toolchain` probe, which could install that toolchain
 - `--target` values come from local `rustc --print target-list`
 - `-Z` values come from local `cargo -Z help`
 
