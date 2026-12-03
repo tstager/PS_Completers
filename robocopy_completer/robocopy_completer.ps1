@@ -534,12 +534,41 @@ function Get-RobocopyOptionKey {
     $null
 }
 
+function Test-RobocopyLocalPath {
+    # True only when a path resolves, without touching it, to a local FileSystem location:
+    # UNC in either spelling, a drive whose root is a share, a network drive letter and
+    # non-filesystem providers are all nonlocal.
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        $Path = '.'
+    }
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    try {
+        $provider = $null
+        $drive = $null
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -notmatch '^[A-Za-z]:') {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($resolved.Substring(0, 1)).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Resolve-RobocopySourcePath {
     param([string]$PathText)
 
     $cleanPath = ConvertFrom-RobocopyTypedWord -Value $PathText
-    if ([string]::IsNullOrWhiteSpace($cleanPath) -or $cleanPath.StartsWith('\\')) {
-        # A UNC source is never resolved from the completion thread.
+    if ([string]::IsNullOrWhiteSpace($cleanPath) -or -not (Test-RobocopyLocalPath -Path $cleanPath)) {
+        # A nonlocal source is never resolved from the completion thread.
         return $null
     }
 
@@ -647,7 +676,7 @@ function Get-RobocopyPathCompletions {
 
     $cleanInput = $InputPath
 
-    if ($cleanInput.StartsWith('\\')) {
+    if ($cleanInput -match '^[\\/]{2}') {
         # robocopy's dominant use is UNC, but a share is never enumerated from
         # the completion thread: keep the typed path and say so.
         return @(
@@ -668,6 +697,18 @@ function Get-RobocopyPathCompletions {
         }
 
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    if (-not (Test-RobocopyLocalPath -Path $parent)) {
+        # A network drive or non-filesystem location is not enumerated either; the
+        # typed word is echoed so the engine's own path completion does not retry it.
+        if ([string]::IsNullOrEmpty($CompletionPrefix + $cleanInput)) {
+            return @()
+        }
+
+        return @(
+            New-RobocopyCompletionResult -CompletionText (ConvertTo-RobocopyQuotedValue -Value ($CompletionPrefix + $cleanInput) -Quote $Quote) -ListItemText ($CompletionPrefix + $cleanInput) -ResultType 'ParameterValue' -ToolTip 'Only local paths are completed.'
+        )
     }
 
     # The directory part exactly as typed (.\, ./, ..\, C:/x/), kept verbatim.
@@ -733,12 +774,12 @@ function Get-RobocopySourceRelativeCompletions {
 
     $quote = Get-RobocopyTypedQuote -Value $InputPath
     $cleanInput = ConvertFrom-RobocopyTypedWord -Value $InputPath
-    if ([string]::IsNullOrWhiteSpace($SourcePath) -or -not (Test-Path -LiteralPath $SourcePath -PathType Container)) {
-        return @()
-    }
-
     if (-not [string]::IsNullOrWhiteSpace($cleanInput) -and [System.IO.Path]::IsPathRooted($cleanInput)) {
         return @(Get-RobocopyPathCompletions -InputPath $cleanInput -Kind $Kind -Quote $quote)
+    }
+
+    if ([string]::IsNullOrWhiteSpace($SourcePath) -or -not (Test-Path -LiteralPath $SourcePath -PathType Container)) {
+        return @()
     }
 
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
@@ -889,7 +930,12 @@ function Get-RobocopyJobCompletions {
     )
 
     $cleanCurrentValue = $CurrentValue
-    $jobFiles = @(Get-ChildItem -LiteralPath . -Filter '*.rcj' -File -ErrorAction Ignore)
+    # A nonlocal current directory is never enumerated from the completion thread.
+    $jobFiles = @(
+        if (Test-RobocopyLocalPath -Path '.') {
+            Get-ChildItem -LiteralPath . -Filter '*.rcj' -File -ErrorAction Ignore
+        }
+    )
 
     $results = New-Object System.Collections.Generic.List[object]
     foreach ($jobFile in $jobFiles | Sort-Object -Property Name) {
@@ -1030,7 +1076,9 @@ function Complete-Robocopy {
         }
     }
 
-    if (-not [string]::IsNullOrEmpty($currentWord) -and (Remove-RobocopyOuterQuotes $currentWord).StartsWith('/')) {
+    # No option starts with '//'; such a word is the alternate UNC spelling.
+    $cleanCurrentWord = Remove-RobocopyOuterQuotes $currentWord
+    if (-not [string]::IsNullOrEmpty($currentWord) -and $cleanCurrentWord.StartsWith('/') -and -not $cleanCurrentWord.StartsWith('//')) {
         $inlineValueCompletions = @(Get-RobocopyInlineValueCompletions -WordToComplete $currentWord)
         if ($inlineValueCompletions.Count -gt 0) {
             return $inlineValueCompletions

@@ -109,7 +109,7 @@ After the source and destination directories are present, the completer suggests
 - source-relative files only for general file-spec completion and `/XF` (robocopy's file spec and `/XF` take file names; directories belong to `/XD`)
 - source-relative directories only for `/XD`
 
-Listings are capped at 300 entries so a source such as `System32` cannot stall the prompt. If the source directory cannot be resolved, source-relative suggestions are effectively unavailable; a UNC source is never resolved or enumerated from the completion thread (the typed path is kept as is).
+Listings are capped at 300 entries so a source such as `System32` cannot stall the prompt. If the source directory cannot be resolved, source-relative suggestions are effectively unavailable; a nonlocal path (UNC in either the `\\server\share` or `//server/share` spelling, a network drive or a non-filesystem provider path) is never resolved or enumerated from the completion thread (the typed path is kept as is).
 
 ### Inline flag and list values
 
@@ -126,7 +126,7 @@ Examples include:
 
 ### Job-file completion
 
-For `/JOB:` and `/SAVE:`, the completer looks for `*.rcj` files in the current directory and offers the file name without the `.rcj` extension. When nothing matches it offers a `<jobname>` placeholder (or keeps the typed name) instead of echoing `/JOB:` back as an option.
+For `/JOB:` and `/SAVE:`, the completer looks for `*.rcj` files in the current directory and offers the file name without the `.rcj` extension. A nonlocal current directory (UNC, network drive or non-filesystem provider) is not enumerated. When nothing matches it offers a `<jobname>` placeholder (or keeps the typed name) instead of echoing `/JOB:` back as an option.
 
 ## Dependencies or external command expectations
 
