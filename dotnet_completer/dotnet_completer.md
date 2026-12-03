@@ -77,18 +77,22 @@ Examples of internal routing keys:
 
 Path construction stops when it reaches a token that is:
 
-- not a bare word
+- not a constant word - a quoted word counts by its value, so `'watch'` and
+  `"watch"` route like `watch`
 - an option/switch (starts with `-`)
-- equal to the current word being completed
+- the word under the cursor, or any word after it - text right of the cursor does
+  not route the completion, so `dotnet watch <TAB> run` with the cursor before
+  `run` offers watch's own options and commands, not those of `watch run`
 
 That key is then matched in a `switch` statement, which returns a static array of
 `CompletionResult` objects for the matching context.
 
 In parallel, `dotnet complete --position <n> "<command text>"` is asked about the
-same slot. `$cursorPosition` is rebased by `$commandAst.Extent.StartOffset`, and
-the extent is padded back out to the cursor when it sits after a trailing space -
-without that padding the live engine is asked about the previous token instead of
-the empty slot after it, and answers about the wrong thing.
+same slot. The command text is rebuilt from the values of the words before the
+cursor and the value typed so far, with an empty last word for the slot after a
+trailing space, and `<n>` is its length. The SDK's engine reads only double
+quotes, so `dotnet 'build' --` sent as typed would be answered with the root
+options; a value with whitespace is sent double-quoted.
 
 The two sets are merged and then filtered, and this is where the vendored table's
 shape matters. Each option spelling is its own row, with the canonical name in
@@ -106,7 +110,14 @@ spellings inserted `--verbosity` six times. Matching and inserting
 `ListItemText` fixes both: `-h` is reachable, and `-v`, `--v`, `/v` and
 `--verbosity` are four distinct completions.
 
-Matching is ordinal, and results are sorted by `ListItemText`.
+Matching is ordinal, and results are sorted by `ListItemText`. A typed opening
+quote is matched by its value, and every inserted name - including values the
+SDK answers, such as a launch profile `IIS Express` - reaches dotnet as one
+argument with that value. A name is inserted bare when it is safe and no quote
+was typed. Otherwise it is inserted in the typed quote style, or single quotes
+when none was typed, so `dotnet 'bu<TAB>` gives `'build'`, which routes like
+`build`. Option spellings such as `-lp` stay bare: PowerShell parses them as
+parameters but passes them to dotnet unchanged.
 
 ### Value slots
 
@@ -126,8 +137,9 @@ so `-r`, `-a`, `-f` and `-lp` behave like their long forms:
   a short static list when no SDK is found
 - `--os`, `--arch` -> the OS and architecture halves of those RIDs
 - `--launch-profile` -> the profile names in `Properties/launchSettings.json` of
-  the `--project` argument or the current directory, quoted when they contain a
-  space or quote (`'IIS Express'`), in the quote style the user typed
+  the `--project` argument or the current directory, single-quoted when they
+  need it (`'IIS Express'`), and in the typed quote style whenever a quote was
+  typed
 - `--framework` -> the SDK's answer inside a project it can evaluate; otherwise the
   `<TargetFramework(s)>` of the project files there, else `net10.0`, `net9.0`,
   `net8.0`, `netstandard2.1`, `netstandard2.0`, `net481`, `net48`, `net472`
