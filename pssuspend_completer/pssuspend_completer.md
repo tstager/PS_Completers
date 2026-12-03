@@ -72,6 +72,7 @@ At `pssuspend -`, it returns PsSuspend switches instead of leaving completion em
 
 ### Remote placeholders
 
+- a word starting with `\\` -> `\\computer` while the typed text is still a prefix of it (`\\`, `\\co`); a host you typed (`\\example`) is kept as typed, never replaced
 - `-u` -> `<username>`
 - `-p` -> `<password>`
 - remote process slot -> `<process-or-pid>`

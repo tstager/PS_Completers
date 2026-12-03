@@ -304,9 +304,17 @@ function Complete-PsSuspend {
         }
     }
 
+    # The generic host is offered only while the typed text still leads to it; a host the user
+    # supplied ('\\example') is kept as typed rather than replaced.
     if (-not [string]::IsNullOrWhiteSpace($currentWord) -and $currentWord.StartsWith('\\')) {
+        if ('\\computer'.StartsWith($currentWord, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return @(
+                New-PsSuspendCompletionResult -CompletionText '\\computer' -ResultType 'ParameterValue' -ToolTip 'Remote computer placeholder.'
+            )
+        }
+
         return @(
-            New-PsSuspendCompletionResult -CompletionText '\\computer' -ResultType 'ParameterValue' -ToolTip 'Remote computer placeholder.'
+            New-PsSuspendCompletionResult -CompletionText $currentWord -ResultType 'ParameterValue' -ToolTip 'Remote computer.'
         )
     }
 
