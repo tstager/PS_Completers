@@ -12,7 +12,9 @@ function Get-SplitCompletionOptions {
     $fallbackOptions = @('-b', '--bytes', '-C', '--line-bytes', '-l', '--lines', '-n', '--number', '--additional-suffix', '--filter', '-e', '--elide-empty-files', '-d', '--numeric-suffixes', '-x', '--hex-suffixes', '-a', '--suffix-length', '--verbose', '-t', '--separator', '-h', '--help', '-V', '--version', '-s')
     $commandCandidates = @('split.exe', 'split')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        # Only an application is asked for help: a function, alias or module command of the same
+        # name is not split and must not run on Tab.
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -180,6 +182,74 @@ function Get-SplitCurrentToken {
     $Fallback
 }
 
+function Test-SplitOptionsEnded {
+    # True when a '--' left of the active word ends option parsing. A '--' given as the
+    # separate value of an option (split -t -- in) is that option's argument, not the terminator.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $pendingValue = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        # A constant word is compared by the value split receives, so '--' and "--" count too.
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($pendingValue) {
+            $pendingValue = $false
+            continue
+        }
+
+        if ($text -ceq '--') {
+            return $true
+        }
+
+        $pendingValue = $text -cin @('-a', '--suffix-length', '--additional-suffix', '-b', '--bytes', '-C', '--line-bytes', '--filter', '-l', '--lines', '-n', '--number', '-t', '--separator')
+    }
+
+    $false
+}
+
+function Test-SplitLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-SplitPathCompletions {
     param([string]$InputPath)
 
@@ -189,7 +259,8 @@ function Get-SplitPathCompletions {
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
         $parent = '.'
         $leaf = ''
-    } elseif ($cleanInput -match '[\\/]+$') {
+    } elseif ($cleanInput -match '^[\\/]{2}|[\\/]+$') {
+        # A UNC word (any slash spelling) is its own parent, so it is never split to a local root.
         $parent = $cleanInput
         $leaf = ''
     } else {
@@ -199,6 +270,16 @@ function Get-SplitPathCompletions {
         }
 
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-SplitLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return New-SplitCompletionResult -CompletionText $InputPath -ListItemText $InputPath -ResultType 'ParameterValue' -ToolTip $InputPath
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
@@ -394,6 +475,12 @@ function Complete-Split {
     )
 
     $currentWord = Get-SplitCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -Fallback $wordToComplete
+
+    # After the end-of-options marker every remaining argument is an operand: no options and no
+    # option values ('-- --bytes x' names the input file '--bytes').
+    if (Test-SplitOptionsEnded -CommandAst $commandAst -CursorPosition $cursorPosition) {
+        return Get-SplitPathCompletions -InputPath $currentWord
+    }
 
     $optionValues = @(Get-SplitOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -CursorPosition $cursorPosition)
     if ($optionValues.Count -gt 0) {
