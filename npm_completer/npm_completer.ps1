@@ -1382,6 +1382,30 @@ function ConvertTo-NpmCompletionResults {
     @($results.ToArray())
 }
 
+function ConvertTo-NpmLiteral {
+    # Renders a value as one PowerShell literal argument: bare when safe and no quote was typed,
+    # otherwise in the typed quote (single by default), so a script named `build docs` or
+    # `test;x` stays one argument.
+    param(
+        [string]$Value,
+        [string]$Quote
+    )
+
+    if ([string]::IsNullOrEmpty($Quote)) {
+        if ($Value -notmatch '[\s{}();,|&<>''"`$@#\u2018-\u201E]') {
+            return $Value
+        }
+
+        $Quote = "'"
+    }
+
+    if ($Quote -match '^[''\u2018-\u201B]$') {
+        return $Quote + ($Value -replace '([''\u2018-\u201B])', '$1$1') + $Quote
+    }
+
+    $Quote + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + $Quote
+}
+
 function Add-NpmResultQuote {
     param(
         [object[]]$Results,
@@ -1393,12 +1417,12 @@ function Add-NpmResultQuote {
             continue
         }
 
-        if ([string]::IsNullOrEmpty($Quote)) {
-            $result
-            continue
-        }
-
-        New-NpmCompletionResult -CompletionText ($Quote + $result.CompletionText + $Quote) -ResultType $result.ResultType -ToolTip $result.ToolTip
+        [System.Management.Automation.CompletionResult]::new(
+            (ConvertTo-NpmLiteral -Value $result.CompletionText -Quote $Quote),
+            $result.ListItemText,
+            $result.ResultType,
+            $result.ToolTip
+        )
     }
 }
 
@@ -1424,8 +1448,9 @@ function Complete-NpmNative {
             continue
         }
 
+        # Match on the word left of the cursor; the engine still replaces the whole word.
         if ($extent.StartOffset -lt $cursorPosition) {
-            $currentToken = if ([string]::IsNullOrEmpty($wordToComplete)) { $text } else { $wordToComplete }
+            $currentToken = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset)
         }
 
         break
@@ -1440,21 +1465,20 @@ function Complete-NpmNative {
         $tokensBeforeCurrent = @($tokensBeforeCurrent.ToArray())
     }
 
-    # The engine hands a partially typed quoted token over with the quote
-    # auto-closed ('"lod"'); match on the bare text and re-quote the results.
+    # A typed quote is matched on its bare text and the results re-quoted in it. PowerShell
+    # reads ' and U+2018-U+201B as single quotes and " and U+201C-U+201E as double quotes.
     $quoteChar = ''
-    if ($currentToken.Length -gt 0 -and ($currentToken[0] -eq '"' -or $currentToken[0] -eq "'")) {
+    if ($currentToken -match '^[''"\u2018-\u201E]') {
         $quoteChar = [string]$currentToken[0]
-        $currentToken = $currentToken.Substring(1)
-        if ($currentToken.EndsWith($quoteChar)) {
-            $currentToken = $currentToken.Substring(0, $currentToken.Length - 1)
-        }
+        $closingQuote = if ($quoteChar -match '^[''\u2018-\u201B]$') { '[''\u2018-\u201B]$' } else { '["\u201C-\u201E]$' }
+        $currentToken = $currentToken.Substring(1) -replace $closingQuote, ''
     }
 
     $state = Get-NpmCommandState -TokensBeforeCurrent $tokensBeforeCurrent
     $suggestions = New-Object System.Collections.Generic.List[object]
 
-    if ($currentToken -match '^(--[^=]+)=(.*)$') {
+    # After `--` npm forwards every word to the script, so its own option values stop.
+    if (-not $state.AfterDoubleDash -and $currentToken -match '^(--[^=]+)=(.*)$') {
         $optionName = $matches[1]
         $valuePrefix = $matches[2]
 
