@@ -590,16 +590,53 @@ function Resolve-TasklistFilterName {
 }
 
 function Format-TasklistFilterExpressionCompletion {
+    # Renders the filter expression as one literal double-quoted argument: '$', backtick, '"'
+    # and the typographic double quotes are backtick-escaped, so a discovered value such as
+    # the window title 'Quarterly $draft' reaches tasklist unchanged instead of expanding.
     param(
         [string]$Expression,
         [bool]$CloseQuote = $false
     )
 
+    $literal = $Expression -replace '([`"$\u201C-\u201E])', '`$1'
     if ($CloseQuote) {
-        return '"' + $Expression + '"'
+        return '"' + $literal + '"'
     }
 
-    '"' + $Expression
+    '"' + $literal
+}
+
+function Get-TasklistRemoteServer {
+    # The computer named by '/S <system>' anywhere on the line (the word under the cursor
+    # excluded), or $null when /S is absent or names this computer. Filter values discovered
+    # here describe only this computer.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $serverName = $null
+    $previous = $null
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            $previous = $null
+            continue
+        }
+
+        $value = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $extent.Text }
+        if ($null -ne $previous -and $previous -ieq '/S') {
+            $serverName = $value
+        }
+
+        $previous = $value
+    }
+
+    if ($null -eq $serverName -or $serverName -in @($env:COMPUTERNAME, 'localhost', '.')) {
+        return $null
+    }
+
+    $serverName
 }
 
 function Test-TasklistClosedQuotedExpression {
@@ -627,8 +664,16 @@ function Test-TasklistClosedQuotedExpression {
 function Get-TasklistFilterValueItems {
     param(
         [string]$FilterName,
-        [string]$TypedValue
+        [string]$TypedValue,
+        [switch]$Remote
     )
+
+    # For another computer (/S) the local process, session, user, service, window and module
+    # inventory says nothing about the target: only the fixed STATUS, CPUTIME and MEMUSAGE
+    # hints remain, and nothing is queried.
+    if ($Remote -and $FilterName.ToUpperInvariant() -notin @('STATUS', 'CPUTIME', 'MEMUSAGE')) {
+        return @()
+    }
 
     switch ($FilterName.ToUpperInvariant()) {
         'STATUS' {
@@ -772,7 +817,10 @@ function Get-TasklistFormatCompletions {
 }
 
 function Get-TasklistFilterExpressionCompletions {
-    param([string]$CurrentWord)
+    param(
+        [string]$CurrentWord,
+        [switch]$Remote
+    )
 
     $filterWord = if ([string]::IsNullOrEmpty($CurrentWord)) { '"' } else { $CurrentWord }
     if (-not $filterWord.StartsWith('"')) {
@@ -846,13 +894,15 @@ function Get-TasklistFilterExpressionCompletions {
         return @()
     }
 
+    # A typed value is matched by its text, so the backtick escapes of an earlier completion
+    # ('Quarterly `$dr') are undone first.
     $typedValue = if ($parts.Count -gt 2) {
-        ($parts[2..($parts.Count - 1)] -join ' ')
+        ($parts[2..($parts.Count - 1)] -join ' ') -replace '`(.)', '$1'
     } else {
         ''
     }
 
-    $valueItems = @(Get-TasklistFilterValueItems -FilterName $filterName -TypedValue $typedValue)
+    $valueItems = @(Get-TasklistFilterValueItems -FilterName $filterName -TypedValue $typedValue -Remote:$Remote)
     if ($valueItems.Count -eq 0) {
         return @()
     }
@@ -958,7 +1008,8 @@ function Complete-Tasklist {
 
     $filterExpressionWord = Get-TasklistFilterExpressionWord -TokensBeforeCurrent $tokensBeforeCurrent -CurrentToken $currentWord -HasTrailingDelimiter $hasTrailingDelimiter
     if ($null -ne $filterExpressionWord) {
-        return @(Get-TasklistFilterExpressionCompletions -CurrentWord $filterExpressionWord)
+        $remoteServer = Get-TasklistRemoteServer -CommandAst $commandAst -CursorPosition $cursorPosition
+        return @(Get-TasklistFilterExpressionCompletions -CurrentWord $filterExpressionWord -Remote:($null -ne $remoteServer))
     }
 
     $expectedValueOption = Get-TasklistExpectedValueOption -TokensBeforeCurrent $tokensBeforeCurrent
