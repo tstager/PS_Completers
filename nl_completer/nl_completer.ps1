@@ -144,6 +144,40 @@ function Get-NlCurrentToken {
     ''
 }
 
+function Get-NlCommandState {
+    # Walks the arguments that end before the cursor, so text right of the cursor never changes
+    # the slot. A value option consumes the next argument, so `-s --` keeps options open.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition,
+        [string[]]$ValueOptions
+    )
+
+    $pending = $null
+    $endOfOptions = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $word = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($null -ne $pending) {
+            $pending = $null
+        } elseif ($endOfOptions) {
+            continue
+        } elseif ($word -ceq '--') {
+            $endOfOptions = $true
+        } elseif ($ValueOptions -ccontains $word) {
+            $pending = $word
+        }
+    }
+
+    [pscustomobject]@{
+        PendingOption = $pending
+        EndOfOptions  = $endOfOptions
+    }
+}
+
 function Get-NlPathCompletions {
     param([string]$InputPath)
 
@@ -196,34 +230,7 @@ function Get-NlPathCompletions {
     }
 }
 
-function Get-NlOptionValueCompletions {
-    param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
-    )
-
-    $option = $null
-    $prefix = $CurrentWord
-    $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
-        $option = $Matches['option']
-        $prefix = $Matches['value']
-        $attached = $option + '='
-    } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
-    }
-
-    if ([string]::IsNullOrEmpty($option)) {
-        return @()
-    }
-
+function Get-NlOptionValueTable {
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
     $table['-b'] = @(
         @{ Text = 'a'; Tip = 'Number all lines.' }
@@ -307,6 +314,32 @@ function Get-NlOptionValueCompletions {
     $table['--number-separator'] = @(
         @{ Text = '<string>'; Tip = 'Text after the line number.' }
     )
+    $table
+}
+
+function Get-NlOptionValueCompletions {
+    param(
+        [System.Collections.Hashtable]$Table,
+        [string]$PendingOption,
+        [string]$CurrentWord
+    )
+
+    $option = $null
+    $prefix = $CurrentWord
+    $attached = ''
+    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+        $option = $Matches['option']
+        $prefix = $Matches['value']
+        $attached = $option + '='
+    } elseif (-not $CurrentWord.StartsWith('-')) {
+        $option = $PendingOption
+    }
+
+    if ([string]::IsNullOrEmpty($option)) {
+        return @()
+    }
+
+    $table = $Table
     if (-not $table.ContainsKey($option)) {
         return @()
     }
@@ -353,8 +386,14 @@ function Complete-Nl {
     )
 
     $currentWord = Get-NlCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $valueTable = Get-NlOptionValueTable
+    $state = Get-NlCommandState -CommandAst $commandAst -CursorPosition $cursorPosition -ValueOptions @($valueTable.Keys)
 
-    $optionValues = @(Get-NlOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    if ($state.EndOfOptions) {
+        return @(Get-NlPathCompletions -InputPath $currentWord)
+    }
+
+    $optionValues = @(Get-NlOptionValueCompletions -Table $valueTable -PendingOption $state.PendingOption -CurrentWord $currentWord)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
