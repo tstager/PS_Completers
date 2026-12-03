@@ -206,11 +206,45 @@ function ConvertTo-PasteValueArgument {
     $Value
 }
 
+function Get-PasteSettledState {
+    # Reads only the elements that end before the cursor (the word being completed and anything
+    # right of it are ignored): the option whose separate value is still pending, and whether a
+    # '--' outside a value slot has ended option parsing.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $pending = $null
+    $terminated = $false
+    $elements = @($CommandAst.CommandElements)
+    for ($index = 1; $index -lt $elements.Count; $index++) {
+        $element = $elements[$index]
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        # A quoted '--' or '-d' reaches paste as the bare word, so a constant is read by its value.
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($null -ne $pending) {
+            $pending = $null
+        } elseif ($terminated) {
+            continue
+        } elseif ($text -eq '--') {
+            $terminated = $true
+        } elseif ($text -ceq '-d' -or $text -ceq '--delimiters') {
+            $pending = $text
+        }
+    }
+
+    [pscustomobject]@{ Pending = $pending; Terminated = $terminated }
+}
+
 function Get-PasteOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
         [string]$CurrentWord,
-        [string]$WordToComplete
+        [string]$WordToComplete,
+        [string]$PendingOption
     )
 
     $option = $null
@@ -221,14 +255,7 @@ function Get-PasteOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
+        $option = $PendingOption
     }
 
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
@@ -302,16 +329,19 @@ function Complete-Paste {
         Get-PasteCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
     }
 
-    $optionValues = Get-PasteOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -WordToComplete $wordToComplete
-    if ($null -ne $optionValues) {
-        return $optionValues
+    $state = Get-PasteSettledState -CommandAst $commandAst -CursorPosition $cursorPosition
+    if (-not $state.Terminated) {
+        $optionValues = Get-PasteOptionValueCompletions -CurrentWord $currentWord -WordToComplete $wordToComplete -PendingOption $state.Pending
+        if ($null -ne $optionValues) {
+            return $optionValues
+        }
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if (-not $state.Terminated -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-PasteCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
