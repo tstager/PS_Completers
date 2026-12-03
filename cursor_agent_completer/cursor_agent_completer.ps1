@@ -302,7 +302,8 @@ function Get-CursorAgentPlaceholderValue {
 
 function ConvertFrom-CursorAgentTypedWord {
     # Splits the text typed so far into its value and the opening quote the
-    # user typed ('' when bare), undoing that quote style's escapes.
+    # user typed ('' when bare), undoing that quote style's escapes (a bare
+    # word undoes backtick escapes, as a double-quoted one does).
     param([string]$Text)
 
     $quote = ''
@@ -314,6 +315,8 @@ function ConvertFrom-CursorAgentTypedWord {
         }
 
         $Text = if ($quote -eq "'") { $Text.Replace("''", "'") } else { $Text -replace '`(.)', '$1' }
+    } else {
+        $Text = $Text -replace '`(.)', '$1'
     }
 
     [pscustomobject]@{ Value = $Text; Quote = $quote }
@@ -402,19 +405,19 @@ function Get-CursorAgentPathCompletions {
             continue
         }
 
-        $displayText = $item.Name
-        if ($item.PSIsContainer) {
-            $displayText = $displayText + $separator
+        # Every path option (Get-CursorAgentPathOptions) takes a directory.
+        if (-not $item.PSIsContainer) {
+            continue
         }
+
+        $displayText = $item.Name + $separator
 
         $displayPath = $displayText
         if ($typedDirectory) {
             $displayPath = $typedDirectory + $displayText
         } elseif ($WordToComplete.StartsWith('~')) {
             $displayPath = Join-Path -Path $basePath -ChildPath $item.Name
-            if ($item.PSIsContainer) {
-                $displayPath = $displayPath + [System.IO.Path]::DirectorySeparatorChar
-            }
+            $displayPath = $displayPath + [System.IO.Path]::DirectorySeparatorChar
         } elseif (-not $CompletionPrefix -and $displayPath -match '^[-\u2013-\u2015]') {
             # PowerShell reads a bare word starting with a dash as a parameter
             # name; as PowerShell's own path completion does, lead with '.\'.
@@ -429,7 +432,7 @@ function Get-CursorAgentPathCompletions {
             $completionText = ConvertTo-CursorAgentArgument -Value ($CompletionPrefix + $displayPath.TrimEnd('\', '/')) -Quote $Quote
         }
 
-        [void]$results.Add((New-CursorAgentCompletionResult -CompletionText $completionText -ResultType 'ParameterValue' -ToolTip $item.FullName -ListItemText $displayText))
+        [void]$results.Add((New-CursorAgentCompletionResult -CompletionText $completionText -ResultType 'ProviderContainer' -ToolTip $item.FullName -ListItemText $displayText))
     }
 
     return @($results.ToArray())
@@ -458,7 +461,18 @@ function Get-CursorAgentOptionValueCompletion {
     }
 
     if ($canonicalName -in (Get-CursorAgentPathOptions)) {
-        return @(Get-CursorAgentPathCompletions -WordToComplete $WordToComplete -CompletionPrefix $CompletionPrefix -Quote $Quote)
+        $directories = @(Get-CursorAgentPathCompletions -WordToComplete $WordToComplete -CompletionPrefix $CompletionPrefix -Quote $Quote)
+        if ($directories.Count -gt 0) {
+            return $directories
+        }
+
+        # No directory matches: hold the slot, so PowerShell's file fallback cannot put a file in it.
+        # An empty word gets the current directory; a typed word keeps its decoded value.
+        if ([string]::IsNullOrEmpty($WordToComplete)) {
+            return @(New-CursorAgentCompletionResult -CompletionText (ConvertTo-CursorAgentArgument -Value ($CompletionPrefix + '.') -Quote $Quote) -ResultType 'ProviderContainer' -ToolTip (Get-Location).Path -ListItemText '.')
+        }
+
+        return @(New-CursorAgentCompletionResult -CompletionText (ConvertTo-CursorAgentArgument -Value ($CompletionPrefix + $WordToComplete) -Quote $Quote) -ResultType 'ParameterValue' -ToolTip $Option.Description -ListItemText $WordToComplete)
     }
 
     $placeholder = Get-CursorAgentPlaceholderValue -OptionName $canonicalName
@@ -467,6 +481,18 @@ function Get-CursorAgentOptionValueCompletion {
     }
 
     return @($results.ToArray())
+}
+
+function Get-CursorAgentElementValue {
+    # The value a settled element passes: a constant string (either quote style, backtick
+    # escapes) is decoded; anything that would need evaluating keeps its source text.
+    param([System.Management.Automation.Language.Ast]$Element)
+
+    if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $Element.Value
+    }
+
+    $Element.Extent.Text
 }
 
 function Complete-CursorAgent {
@@ -479,7 +505,7 @@ function Complete-CursorAgent {
     $null = Initialize-CursorAgentCompletionCatalog
     $results = New-Object System.Collections.Generic.List[object]
 
-    # Committed tokens are the elements that end before the cursor; the word
+    # Committed tokens are the decoded values of the elements that end before the cursor; the word
     # under the cursor is read from its extent so a typed opening quote is
     # kept ($wordToComplete drops it for '--opt="value').
     $tokens = @()
@@ -488,7 +514,7 @@ function Complete-CursorAgent {
         foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
             $extent = $element.Extent
             if ($extent.EndOffset -lt $cursorPosition) {
-                $tokens = @($tokens + $extent.Text)
+                $tokens = @($tokens + (Get-CursorAgentElementValue -Element $element))
             } elseif ($extent.StartOffset -lt $cursorPosition) {
                 $typedText = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset)
             }
@@ -536,8 +562,10 @@ function Complete-CursorAgent {
     # Attached long form '--opt=value' (commander accepts it; root help cites
     # '--mode=plan'): complete the value and keep '--opt=' in CompletionText.
     # A quote typed before the option or before the value quotes the whole
-    # token, so PowerShell still passes it as one argument.
-    if ($prefix -match '^(--[^=]+)=(.*)$') {
+    # token, so PowerShell still passes it as one argument. A bare word is split
+    # in its typed form, so the value part is decoded once, in its own quote style.
+    $attachedSource = if ($typedWord.Quote) { $prefix } else { $typedText }
+    if ($attachedSource -match '^(--[^=]+)=(.*)$') {
         $attachedName = $Matches[1]
         $attachedValue = [pscustomobject]@{ Value = $Matches[2]; Quote = $typedWord.Quote }
         if (-not $attachedValue.Quote) {
