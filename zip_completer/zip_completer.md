@@ -32,7 +32,7 @@ The script is standalone and self-contained. It builds a cached option catalog f
   - `-Z` / `--compression-method`
   - `-s` / `--split-size`
   - `-UN` / `--unicode` (parsed from the `UN=quit, warn, ignore, no, escape` row in `zip -so`)
-- placeholders for free-text values such as `-P <password>` and `-TT <command>`
+- menu hints for free-text values such as `-P <password>` and `-TT <command>`: the hint is list text only, and accepting it inserts an empty quoted string `''` in a separate slot (`zip -P ''`) or keeps an attached prefix as typed
 
 ## Behavior notes
 
@@ -40,6 +40,8 @@ The script is standalone and self-contained. It builds a cached option catalog f
   - `zip`
   - `zip.exe`
 - Uses a script-scoped cache in `$script:ZipCompletionCatalog`.
+- Help is read only from a `zip` that resolves as an application (a function or alias named `zip` is never run). The three help probes start that resolved path with stdin closed, keep at most 256 KB of output each and share one 5-second deadline; a probe that runs out is killed and contributes nothing, so the static metadata still applies.
+- Path completion (archive, input files, `-b`/`--temp-path`, `-lf`, `--out`, and `-i`/`-x` patterns) only enumerates a local file system directory. A UNC parent in either spelling (`\\server\share\`, `//server/share/`), a mapped network drive or another provider's path gets the whole typed word back unchanged (including any text after the cursor) as the one candidate, so PowerShell's own file completion does not retry it on Tab.
 - Recognizes both separate and attached short-option values such as:
   - `-t 20250101`
   - `-t20250101`
@@ -50,9 +52,11 @@ The script is standalone and self-contained. It builds a cached option catalog f
   - `--output-file=archive.zip`
   - `--out archive.zip`
   - `--out=archive.zip`
+- A quote opened after the `=` (`--out="al`) belongs to the value: the value is decoded before lookup and the whole word is quoted once in that quote, so `--out="al` completes `"--out=alpha file.txt"`.
+- A value the previous option still requires is completed before the word is read as a new option, so in `zip -Z -s` the `-s` is the compression-method value and no split sizes are offered.
 - Value hints attached to a short option (`-s`, `-t`, `-n`, `-Z`) are shared with the long spelling from the same `zip -so` row, so `--split-size=` and `--from-date=` complete like `-s` and `-t`.
 - An exactly typed short value option (`-t`, `-s`, `-x`) offers its sibling options (`-tt`, `-T`, `-TT`) before the glued value hints; once a value character follows, only values are offered and a typed value never falls back to the option list.
-- Clustered short flags such as `-dbdcds` or `-rq` are decomposed against the catalog, so they no longer consume the archive positional; a cluster ending in a value option (`-ds`) opens that option's value slot.
+- Clustered short flags such as `-dbdcds` or `-rq` are decomposed against the catalog, so they no longer consume the archive positional; a cluster ending in a value option (`-ds`) opens that option's value slot, and a cluster ending in `-i`/`-x` keeps the pattern list open whether or not its first pattern is glued on (`zip -drxalpha ` continues the `-x` list).
 - Treats an in-progress `-` token as a short-option prefix.
 - Treats `--` as an option terminator and falls back to literal path completion after it.
 - Treats an in-progress `--` token as a long-option prefix, while a completed `-- ` still switches to literal path completion.
@@ -82,4 +86,4 @@ zip archive.zip -- -leading-dash-file<Tab>
 
 - The option catalog is only as complete as the locally installed `zip` help output (`-h`, `-h2`, `-so`) plus the script's targeted static metadata.
 - Pattern completion is path-oriented plus a few wildcard hints; it does not attempt full archive-aware pattern expansion.
-- Text-valued options such as passwords or test commands only get a placeholder, never real suggestions.
+- Text-valued options such as passwords or test commands only get a menu hint, never real suggestions.
