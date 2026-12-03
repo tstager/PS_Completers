@@ -99,7 +99,9 @@ function Get-SeqLineTokens {
 
     $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
     $prefix = $Line.Substring(0, $safeCursor)
-    @([regex]::Matches($prefix, '"[^"]*"?|''[^'']*''?|\S+') | ForEach-Object { $_.Value })
+    # A token is a run of bare characters and quoted sections, so whitespace inside a quote
+    # (-s ' ', --separator=' ') stays in its token.
+    @([regex]::Matches($prefix, '(?:[^\s''"]|"[^"]*"?|''[^'']*''?)+') | ForEach-Object { $_.Value })
 }
 
 function Get-SeqCurrentToken {
@@ -113,14 +115,18 @@ function Get-SeqCurrentToken {
         return $Fallback
     }
 
+    # Whitespace before the cursor ends the word unless it was typed inside a still-open quote
+    # (-s ' ), where it is part of the value.
     $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
-    if ($Line.Substring(0, $safeCursor) -match '\s$') {
+    $parts = @(Get-SeqLineTokens -Line $Line -CursorPosition $CursorPosition)
+    $last = if ($parts.Count -gt 0) { $parts[-1] } else { '' }
+    $openQuote = $last -notmatch '^(?:[^''"]|"[^"]*"|''[^'']*'')*$'
+    if ($Line.Substring(0, $safeCursor) -match '\s$' -and -not $openQuote) {
         return ''
     }
 
-    $parts = @(Get-SeqLineTokens -Line $Line -CursorPosition $CursorPosition)
     if ($parts.Count -gt 0) {
-        return $parts[-1]
+        return $last
     }
 
     $Fallback
@@ -165,17 +171,18 @@ function Complete-SeqOperand {
     param([int]$OperandCount)
 
     # 'seq [OPTION]... LAST | FIRST LAST | FIRST INCREMENT LAST': the operands are floating-point
-    # numbers, so the empty slot is described by placeholders rather than filesystem paths.
+    # numbers, so the empty slot is described by its placeholder in the menu and inserts an
+    # editable example number rather than a filesystem path.
     switch ($OperandCount) {
-        0 { $slots = @(@{ Text = '<LAST>'; Tip = 'Count from 1 to LAST.' }, @{ Text = '<FIRST>'; Tip = 'First number, followed by LAST (or INCREMENT LAST).' }) }
-        1 { $slots = @(@{ Text = '<LAST>'; Tip = 'Last number of the sequence.' }, @{ Text = '<INCREMENT>'; Tip = 'Step between numbers, followed by LAST.' }) }
-        2 { $slots = @(@{ Text = '<LAST>'; Tip = 'Last number of the sequence.' }) }
+        0 { $slots = @(@{ Display = '<LAST>'; Text = '10'; Tip = 'LAST: count from 1 to LAST.' }, @{ Display = '<FIRST>'; Text = '1'; Tip = 'FIRST: first number, followed by LAST (or INCREMENT LAST).' }) }
+        1 { $slots = @(@{ Display = '<LAST>'; Text = '10'; Tip = 'LAST: last number of the sequence.' }, @{ Display = '<INCREMENT>'; Text = '1'; Tip = 'INCREMENT: step between numbers, followed by LAST.' }) }
+        2 { $slots = @(@{ Display = '<LAST>'; Text = '10'; Tip = 'LAST: last number of the sequence.' }) }
         default { return @() }
     }
 
     @(
         foreach ($slot in $slots) {
-            New-SeqCompletionResult -CompletionText $slot.Text -ListItemText $slot.Text -ResultType 'ParameterValue' -ToolTip $slot.Tip
+            New-SeqCompletionResult -CompletionText $slot.Text -ListItemText $slot.Display -ResultType 'ParameterValue' -ToolTip $slot.Tip
         }
     )
 }
@@ -213,13 +220,12 @@ function Get-SeqOptionValueCompletions {
     }
 
     $separators = @(
-        @{ Text = ','; Tip = 'Comma separator.' }
-        @{ Text = ';'; Tip = 'Semicolon separator.' }
+        @{ Text = ','; Quoted = "','"; Tip = 'Comma separator.' }
+        @{ Text = ';'; Quoted = "';'"; Tip = 'Semicolon separator.' }
         @{ Text = ':'; Tip = 'Colon separator.' }
         @{ Text = ' '; Display = '<space>'; Quoted = "' '"; Tip = 'Single space separator.' }
         @{ Text = "`t"; Display = '<tab>'; Quoted = '"`t"'; Tip = 'Tab separator (PowerShell "`t" escape).' }
         @{ Text = "`n"; Display = '<newline>'; Quoted = '"`n"'; Tip = 'Newline separator, the default.' }
-        @{ Text = '<string>'; Tip = 'Custom separator string.' }
     )
     $formats = @(
         @{ Text = '%g'; Tip = 'General floating-point format, the default for non-fixed-point input.' }
