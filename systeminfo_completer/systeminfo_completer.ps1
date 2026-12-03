@@ -78,43 +78,25 @@ function Initialize-SysteminfoCompletionCatalog {
     $script:SysteminfoCompletionCatalog.Initialized = $true
 }
 
-function Get-SysteminfoCurrentToken {
-    param(
-        [string]$Line,
-        [int]$CursorPosition,
-        [string]$Fallback
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Line)) {
-        return $Fallback
-    }
-
-    $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
-    $prefix = $Line.Substring(0, $safeCursor)
-    if ($prefix -match '\s$') {
-        return ''
-    }
-
-    $parts = @([regex]::Matches($prefix, '"[^"]*"|\S+') | ForEach-Object { $_.Value })
-    if ($parts.Count -gt 0) {
-        return $parts[-1]
-    }
-
-    $Fallback
-}
-
 function Remove-SysteminfoOuterQuotes {
+    # The value of the active word. A word opened with a quote, open or closed (ASCII ' or ", or
+    # a typographic quote U+2018-U+201E), is read by the PowerShell tokenizer, which drops the
+    # quotes and undoes that quote style's escapes; nothing is evaluated.
     param([string]$Value)
 
     if ([string]::IsNullOrEmpty($Value)) {
         return ''
     }
 
-    if ($Value.Length -ge 2 -and $Value.StartsWith('"') -and $Value.EndsWith('"')) {
-        return $Value.Substring(1, $Value.Length - 2)
+    $first = [int]$Value[0]
+    if ($first -ne 34 -and $first -ne 39 -and ($first -lt 0x2018 -or $first -gt 0x201E)) {
+        return $Value
     }
 
-    $Value.TrimStart('"')
+    $tokens = $null
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    [string]$tokens[0].Value
 }
 
 function Get-SysteminfoCommandState {
@@ -291,6 +273,7 @@ function Get-SysteminfoTerminalCompletions {
 }
 
 function Complete-Systeminfo {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'wordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; wordToComplete spans past the cursor and unescapes quotes.')]
     param(
         [string]$wordToComplete,
         [System.Management.Automation.Language.CommandAst]$commandAst,
@@ -299,29 +282,27 @@ function Complete-Systeminfo {
 
     Initialize-SysteminfoCompletionCatalog
 
-    $allTokens = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-    $tokens = @($allTokens | Select-Object -Skip 1)
-    $line = $commandAst.ToString()
-    $currentWord = if ($null -eq $wordToComplete) {
-        Get-SysteminfoCurrentToken -Line $line -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback ''
-    } elseif ($wordToComplete.Length -eq 0) {
-        ''
-    } elseif ([string]::IsNullOrWhiteSpace($wordToComplete)) {
-        Get-SysteminfoCurrentToken -Line $line -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
-    } else {
-        $wordToComplete
+    # Settled words are the elements that end before the cursor, read by the value systeminfo
+    # receives ("LIST" is LIST); nothing is evaluated. The active word is the element under
+    # the cursor, cut at the cursor, so text right of the cursor never feeds the state.
+    $tokensBeforeCurrent = New-Object System.Collections.Generic.List[string]
+    $currentWord = ''
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.EndOffset -lt $cursorPosition) {
+            $value = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $extent.Text }
+            $tokensBeforeCurrent.Add($value)
+            continue
+        }
+
+        if ($extent.StartOffset -lt $cursorPosition) {
+            $currentWord = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset)
+        }
+
+        break
     }
 
-    $hasTrailingSpace = [string]::IsNullOrEmpty($wordToComplete)
-    if ($hasTrailingSpace) {
-        $tokensBeforeCurrent = @($tokens)
-    } elseif ($tokens.Count -gt 1) {
-        $tokensBeforeCurrent = @($tokens | Select-Object -First ($tokens.Count - 1))
-    } else {
-        $tokensBeforeCurrent = @()
-    }
-
-    $state = Get-SysteminfoCommandState -TokensBeforeCurrent $tokensBeforeCurrent
+    $state = Get-SysteminfoCommandState -TokensBeforeCurrent $tokensBeforeCurrent.ToArray()
     $usedSwitchLookup = $state.UsedSwitchLookup
 
     if ($usedSwitchLookup.ContainsKey('/?')) {
@@ -334,18 +315,32 @@ function Complete-Systeminfo {
         return @(Get-SysteminfoSwitchCompletions -CurrentWord $currentWord -UsedSwitchLookup $usedSwitchLookup -FormatValue $state.FormatValue)
     }
 
+    # Placeholders such as <computer-name> are not valid arguments, so only real values are
+    # inserted. A slot with nothing to offer returns $null, which PowerShell reads as handled
+    # with no completions, so its filename fallback does not run.
     switch ($state.ValueContext) {
         '/s' {
-            return @(Get-SysteminfoPlaceholderValueCompletions -CurrentWord $currentWord -Candidates @('<computer-name>', '<ip-address>', 'localhost', '\\localhost') -GenericToolTip 'Remote computer name or IP address.')
+            return @(Get-SysteminfoPlaceholderValueCompletions -CurrentWord $currentWord -Candidates @('localhost', '\\localhost') -GenericToolTip 'Remote computer name or IP address.')
         }
         '/u' {
-            return @(Get-SysteminfoPlaceholderValueCompletions -CurrentWord $currentWord -Candidates @('<domain\user>', '<user>') -GenericToolTip 'User name in [domain\]user form.')
+            $userResults = @(Get-SysteminfoPlaceholderValueCompletions -CurrentWord $currentWord -Candidates @() -GenericToolTip 'User name in [domain\]user form.')
+            if ($userResults.Count -eq 0) {
+                return $null
+            }
+
+            return $userResults
         }
         '/p' {
-            return @(Get-SysteminfoPlaceholderValueCompletions -CurrentWord $currentWord -Candidates @('<password>') -GenericToolTip 'Password value. If omitted, systeminfo prompts interactively.')
+            # A typed password is never echoed into the menu or the completion text.
+            return $null
         }
         '/fo' {
-            return @(Get-SysteminfoFormatCompletions -CurrentWord $currentWord -NoHeaderAlreadySpecified:$usedSwitchLookup.ContainsKey('/nh'))
+            $formatResults = @(Get-SysteminfoFormatCompletions -CurrentWord $currentWord -NoHeaderAlreadySpecified:$usedSwitchLookup.ContainsKey('/nh'))
+            if ($formatResults.Count -eq 0) {
+                return $null
+            }
+
+            return $formatResults
         }
     }
 
