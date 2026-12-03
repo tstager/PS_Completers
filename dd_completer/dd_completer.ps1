@@ -9,7 +9,7 @@ function Get-DdCompletionOptions {
         return $cache.Value
     }
 
-    $fallbackOptions = @('--if=', '--of=', '--bs=', '--ibs=', '--obs=', '--skip=', '--seek=', '--count=', '--conv=', '--status=', '--help', '--version')
+    $fallbackOptions = @('--help', '--version')
     $commandCandidates = @('dd.exe', 'dd')
     foreach ($candidate in $commandCandidates) {
         $command = Get-Command -Name $candidate -ErrorAction Ignore
@@ -228,11 +228,11 @@ function Get-DdPathCompletions {
 
 function Get-DdOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
         [string]$CurrentWord,
         [string]$WordToComplete
     )
 
+    # dd reads only key=value operands: a value is completed only attached to its key.
     $option = $null
     $prefix = $CurrentWord
     $attached = ''
@@ -240,15 +240,6 @@ function Get-DdOptionValueCompletions {
         $option = $Matches['option']
         $prefix = $Matches['value']
         $attached = $option + '='
-    } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
     }
 
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
@@ -374,7 +365,7 @@ function Get-DdOptionValueCompletions {
     if ($spec -is [string] -and $spec -eq 'path') {
         return @(
             foreach ($result in Get-DdPathCompletions -InputPath $CurrentWord -Attached $attached) {
-                New-DdCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType 'ProviderItem' -ToolTip $result.ToolTip
+                New-DdCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip
             }
         )
     }
@@ -427,7 +418,7 @@ function Complete-Dd {
 
     $currentWord = Get-DdCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-DdOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -WordToComplete $wordToComplete)
+    $optionValues = @(Get-DdOptionValueCompletions -CurrentWord $currentWord -WordToComplete $wordToComplete)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
