@@ -93,9 +93,9 @@ That allows the script to keep `\\Computer`, `-u`, and `-p` separate from the ac
 
 `Get-PsServiceDriverNameList` caches kernel and file-system driver names (registry `Type` 1 or 2 under `HKLM\SYSTEM\CurrentControlSet\Services`, plus non-resource display names) for `query -t driver` and `query -t all`; `Get-Service` never returns drivers and `Win32_SystemDriver` costs seconds.
 
-Display names with spaces are emitted as quoted completion texts, and a word typed inside `"` or `'` matches with both quotes stripped so `psservice stop "Spot Ver<TAB>` completes. The caches are script-scoped and short-lived so repeated completion stays cheap.
+Every service, display and driver name is inserted as one literal argument: a name with whitespace or a PowerShell metacharacter (`$`, backtick, `;`, `|`, `#`, parentheses, braces, quotes including typographic ones) is single-quoted (`'Example$Tier'`), or written in the quote already typed with that quote style's escapes (`` "Example`$Tier" ``). The menu shows the raw name. A word typed inside `"` or `'` matches with both quotes stripped so `psservice stop "Spot Ver<TAB>` completes. The caches are script-scoped and short-lived so repeated completion stays cheap.
 
-Remote service enumeration is intentionally not attempted.
+Remote service enumeration is intentionally not attempted. Once a `\\Computer` target is on the line, the local service and driver lists are not offered or read either, because they do not describe that computer: an empty service slot gets the editable placeholder `'<service>'` and a typed name is kept as typed.
 
 ## Key completion behaviors / supported values
 
@@ -188,7 +188,7 @@ psservice.exe security <TAB>
 
 ## Limitations / notes
 
-- Dynamic hints are local only. The completer does not enumerate services on remote computers.
+- Dynamic hints are local only and only for a local command line. The completer does not enumerate services on remote computers, and after a `\\Computer` target it offers no local names.
 - `find` is intentionally non-probing because it can trigger network scanning.
 - `-u` and `-p` return placeholders only; the completer does not attempt account discovery.
 - `config` and `security` treat the service name as optional and do not force a placeholder when the user wants bare command help or runtime behavior instead.

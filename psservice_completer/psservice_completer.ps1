@@ -347,13 +347,40 @@ function Get-PsServiceArgumentsFromTokenState {
     }
 }
 
+function ConvertTo-PsServiceQuotedValue {
+    # Renders a discovered name as one PowerShell literal argument: bare when it holds no
+    # whitespace or metacharacter and no quote was typed, otherwise in the typed quote (single
+    # by default). PowerShell reads U+2018-U+201B as single quotes and U+201C-U+201E as double
+    # quotes, so those are escaped like ' and " inside the matching quote style.
+    param(
+        [string]$Value,
+        [string]$Quote
+    )
+
+    $singleQuotes = [string][char]0x2018 + '-' + [char]0x201B
+    $doubleQuotes = [string][char]0x201C + '-' + [char]0x201E
+    if (-not $Quote) {
+        if ($Value -notmatch ('[\s{}();,|&<>''"`$@#' + $singleQuotes + $doubleQuotes + ']')) {
+            return $Value
+        }
+
+        $Quote = "'"
+    }
+
+    if ($Quote -eq "'") {
+        return $Quote + ($Value -replace ("(['" + $singleQuotes + '])'), '$1$1') + $Quote
+    }
+
+    $Quote + ($Value -replace ('([`$"' + $doubleQuotes + '])'), '`$1') + $Quote
+}
+
 function Get-PsServiceStringValueCompletions {
     param(
         [string[]]$Values,
         [string]$CurrentWord,
         [string]$ToolTip,
         [string]$Prefix = '',
-        [bool]$QuoteWhitespace = $false
+        [bool]$QuoteLiteral = $false
     )
 
     # The engine hands over a quoted word with both quotes intact ("Spot Ver" or 'Spot Ver'), so strip both.
@@ -373,15 +400,8 @@ function Get-PsServiceStringValueCompletions {
     foreach ($value in ($Values | Sort-Object -Unique)) {
         if (Test-PsServiceStartsWith -Value $value -Prefix $matchPrefix) {
             $completionText = $value
-            if ($QuoteWhitespace -and ($value -match '\s' -or $typedQuote)) {
-                $quoteCharacter = if ($typedQuote -eq '"') { '"' } else { "'" }
-                $escapedValue = if ($quoteCharacter -eq "'") {
-                    $value -replace "'", "''"
-                } else {
-                    $value -replace '"', '`"'
-                }
-
-                $completionText = '{0}{1}{0}' -f $quoteCharacter, $escapedValue
+            if ($QuoteLiteral) {
+                $completionText = ConvertTo-PsServiceQuotedValue -Value $value -Quote $typedQuote
             }
 
             $results += New-PsServiceCompletionResult -CompletionText ($Prefix + $completionText) -ListItemText $value -ResultType 'ParameterValue' -ToolTip $ToolTip
@@ -395,18 +415,41 @@ function Get-PsServiceServiceNameCompletions {
     param([string]$CurrentWord)
 
     Update-PsServiceServiceCache
-    Get-PsServiceStringValueCompletions -Values $script:PsServiceServiceCache.ServiceNames -CurrentWord $CurrentWord -ToolTip 'Local service name.' -QuoteWhitespace $true
+    Get-PsServiceStringValueCompletions -Values $script:PsServiceServiceCache.ServiceNames -CurrentWord $CurrentWord -ToolTip 'Local service name.' -QuoteLiteral $true
 }
 
 function Get-PsServiceDisplayNameCompletions {
     param([string]$CurrentWord)
 
     Update-PsServiceServiceCache
-    Get-PsServiceStringValueCompletions -Values $script:PsServiceServiceCache.DisplayNames -CurrentWord $CurrentWord -ToolTip 'Local service display name.' -QuoteWhitespace $true
+    Get-PsServiceStringValueCompletions -Values $script:PsServiceServiceCache.DisplayNames -CurrentWord $CurrentWord -ToolTip 'Local service display name.' -QuoteLiteral $true
+}
+
+function Get-PsServiceRemoteServiceHint {
+    # A remote target's services are never queried, and local names do not describe it: an
+    # empty slot gets an editable quoted placeholder, a typed name is kept as typed.
+    param([string]$CurrentWord)
+
+    if ([string]::IsNullOrEmpty($CurrentWord)) {
+        return @(New-PsServiceCompletionResult -CompletionText "'<service>'" -ListItemText '<service>' -ResultType 'ParameterValue' -ToolTip 'Service name on the remote computer (not enumerated).')
+    }
+
+    if ($CurrentWord -like '-*' -or $CurrentWord -like '/*') {
+        return @()
+    }
+
+    @(New-PsServiceCompletionResult -CompletionText $CurrentWord -ListItemText $CurrentWord -ResultType 'ParameterValue' -ToolTip 'Service name on the remote computer (not enumerated).')
 }
 
 function Get-PsServiceCombinedServiceCompletions {
-    param([string]$CurrentWord)
+    param(
+        [string]$CurrentWord,
+        [bool]$Remote = $false
+    )
+
+    if ($Remote) {
+        return @(Get-PsServiceRemoteServiceHint -CurrentWord $CurrentWord)
+    }
 
     $results = @()
     $results += @(Get-PsServiceServiceNameCompletions -CurrentWord $CurrentWord)
@@ -589,8 +632,13 @@ function Get-PsServiceQueryState {
 function Get-PsServiceQueryServiceCompletionList {
     param(
         [string]$CurrentWord,
-        [hashtable]$Filters
+        [hashtable]$Filters,
+        [bool]$Remote = $false
     )
+
+    if ($Remote) {
+        return @(Get-PsServiceRemoteServiceHint -CurrentWord $CurrentWord)
+    }
 
     # Mirror what 'psservice query -t <type> -s <state>' would list: services default to
     # type 'service' and state 'all'; drivers come from the SCM registry and carry no state.
@@ -612,7 +660,7 @@ function Get-PsServiceQueryServiceCompletionList {
     }
 
     $toolTip = if ($type -eq 'driver') { 'Local driver name.' } else { 'Local service name.' }
-    @(Get-PsServiceStringValueCompletions -Values @($values) -CurrentWord $CurrentWord -ToolTip $toolTip -QuoteWhitespace $true)
+    @(Get-PsServiceStringValueCompletions -Values @($values) -CurrentWord $CurrentWord -ToolTip $toolTip -QuoteLiteral $true)
 }
 
 function Get-PsServiceUnusedSwitches {
@@ -638,12 +686,13 @@ function Get-PsServiceUnusedSwitches {
 function Complete-PsServiceSingleServiceName {
     param(
         [string]$CurrentWord,
-        [string[]]$ArgumentsBeforeCurrent
+        [string[]]$ArgumentsBeforeCurrent,
+        [bool]$Remote = $false
     )
 
     if ($ArgumentsBeforeCurrent.Count -eq 0) {
         $results = @()
-        $results += @(Get-PsServiceCombinedServiceCompletions -CurrentWord $CurrentWord)
+        $results += @(Get-PsServiceCombinedServiceCompletions -CurrentWord $CurrentWord -Remote $Remote)
         $results += @(Get-PsServiceSwitchCompletions -Switches $script:PsServiceCompletionCatalog.CommandSwitches -CurrentWord $CurrentWord)
         return @(Get-PsServiceUniqueCompletions -Results $results)
     }
@@ -654,7 +703,8 @@ function Complete-PsServiceSingleServiceName {
 function Complete-PsServiceQuery {
     param(
         [string]$CurrentWord,
-        [string[]]$ArgumentsBeforeCurrent
+        [string[]]$ArgumentsBeforeCurrent,
+        [bool]$Remote = $false
     )
 
     $state = Get-PsServiceQueryState -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent
@@ -681,7 +731,7 @@ function Complete-PsServiceQuery {
     $results += @(Get-PsServiceSwitchCompletions -Switches $availableSwitches -CurrentWord $CurrentWord)
 
     if ($state.Positionals.Count -eq 0 -and -not (($CurrentWord -like '-*') -or ($CurrentWord -like '/*'))) {
-        $results += @(Get-PsServiceQueryServiceCompletionList -CurrentWord $CurrentWord -Filters $state.Filters)
+        $results += @(Get-PsServiceQueryServiceCompletionList -CurrentWord $CurrentWord -Filters $state.Filters -Remote $Remote)
     }
 
     @(Get-PsServiceUniqueCompletions -Results $results)
@@ -690,12 +740,13 @@ function Complete-PsServiceQuery {
 function Complete-PsServiceSetConfig {
     param(
         [string]$CurrentWord,
-        [string[]]$ArgumentsBeforeCurrent
+        [string[]]$ArgumentsBeforeCurrent,
+        [bool]$Remote = $false
     )
 
     if ($ArgumentsBeforeCurrent.Count -eq 0) {
         $results = @()
-        $results += @(Get-PsServiceCombinedServiceCompletions -CurrentWord $CurrentWord)
+        $results += @(Get-PsServiceCombinedServiceCompletions -CurrentWord $CurrentWord -Remote $Remote)
         $results += @(Get-PsServiceSwitchCompletions -Switches $script:PsServiceCompletionCatalog.CommandSwitches -CurrentWord $CurrentWord)
         return @(Get-PsServiceUniqueCompletions -Results $results)
     }
@@ -710,12 +761,13 @@ function Complete-PsServiceSetConfig {
 function Complete-PsServiceFind {
     param(
         [string]$CurrentWord,
-        [string[]]$ArgumentsBeforeCurrent
+        [string[]]$ArgumentsBeforeCurrent,
+        [bool]$Remote = $false
     )
 
     if ($ArgumentsBeforeCurrent.Count -eq 0) {
         $results = @()
-        $results += @(Get-PsServiceCombinedServiceCompletions -CurrentWord $CurrentWord)
+        $results += @(Get-PsServiceCombinedServiceCompletions -CurrentWord $CurrentWord -Remote $Remote)
         $results += @(Get-PsServiceSwitchCompletions -Switches $script:PsServiceCompletionCatalog.CommandSwitches -CurrentWord $CurrentWord)
         return @(Get-PsServiceUniqueCompletions -Results $results)
     }
@@ -731,21 +783,22 @@ function Complete-PsServiceByCommand {
     param(
         [string]$CommandKey,
         [string]$CurrentWord,
-        [string[]]$ArgumentsBeforeCurrent
+        [string[]]$ArgumentsBeforeCurrent,
+        [bool]$Remote = $false
     )
 
     switch ($CommandKey) {
-        'query' { return @(Complete-PsServiceQuery -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent) }
-        'config' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent) }
-        'security' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent) }
-        'setconfig' { return @(Complete-PsServiceSetConfig -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent) }
-        'start' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent) }
-        'stop' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent) }
-        'restart' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent) }
-        'pause' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent) }
-        'cont' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent) }
-        'depend' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent) }
-        'find' { return @(Complete-PsServiceFind -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent) }
+        'query' { return @(Complete-PsServiceQuery -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent -Remote $Remote) }
+        'config' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent -Remote $Remote) }
+        'security' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent -Remote $Remote) }
+        'setconfig' { return @(Complete-PsServiceSetConfig -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent -Remote $Remote) }
+        'start' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent -Remote $Remote) }
+        'stop' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent -Remote $Remote) }
+        'restart' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent -Remote $Remote) }
+        'pause' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent -Remote $Remote) }
+        'cont' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent -Remote $Remote) }
+        'depend' { return @(Complete-PsServiceSingleServiceName -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent -Remote $Remote) }
+        'find' { return @(Complete-PsServiceFind -CurrentWord $CurrentWord -ArgumentsBeforeCurrent $ArgumentsBeforeCurrent -Remote $Remote) }
     }
 
     @()
@@ -818,7 +871,7 @@ function Complete-PsService {
         return @(Get-PsServiceCommandCompletions -Commands $script:PsServiceCompletionCatalog.TopLevelCommands -CurrentWord $currentWord)
     }
 
-    @(Get-PsServiceUniqueCompletions -Results (Complete-PsServiceByCommand -CommandKey $preambleContext.CommandKey -CurrentWord $currentWord -ArgumentsBeforeCurrent $preambleContext.CommandArguments))
+    @(Get-PsServiceUniqueCompletions -Results (Complete-PsServiceByCommand -CommandKey $preambleContext.CommandKey -CurrentWord $currentWord -ArgumentsBeforeCurrent $preambleContext.CommandArguments -Remote ($null -ne $preambleContext.Server)))
 }
 
 Register-ArgumentCompleter -Native -CommandName 'psservice', 'psservice.exe' -ScriptBlock {
