@@ -207,9 +207,47 @@ function Get-CutPathCompletions {
     }
 }
 
+function Get-CutCommandState {
+    # Settled state from the elements strictly left of the active word: the predecessor,
+    # and whether a '--' that is not a pending option's value has ended the options.
+    # Each element is read by the value cut receives: a constant string (either quote
+    # style, backtick escapes) is decoded; anything that would need evaluating keeps its source text.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $separateValueOptions = @('-b', '--bytes', '-c', '--characters', '-f', '--fields', '-d', '--delimiter', '--output-delimiter')
+    $previous = $null
+    $pendingValue = $false
+    $endOfOptions = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        $previous = $text
+        if ($pendingValue) {
+            $pendingValue = $false
+        } elseif (-not $endOfOptions) {
+            if ($text -eq '--') {
+                $endOfOptions = $true
+            } else {
+                $pendingValue = $separateValueOptions -ccontains $text
+            }
+        }
+    }
+
+    [pscustomobject]@{
+        Previous     = $previous
+        EndOfOptions = $endOfOptions
+    }
+}
+
 function Get-CutOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
+        [AllowNull()][string]$Previous,
         [string]$CurrentWord
     )
 
@@ -221,14 +259,7 @@ function Get-CutOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
+        $option = $Previous
     }
 
     if ([string]::IsNullOrEmpty($option)) {
@@ -309,16 +340,19 @@ function Complete-Cut {
 
     $currentWord = Get-CutCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-CutOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
-    if ($optionValues.Count -gt 0) {
-        return $optionValues
+    $state = Get-CutCommandState -CommandAst $commandAst -CursorPosition $cursorPosition
+    if (-not $state.EndOfOptions) {
+        $optionValues = @(Get-CutOptionValueCompletions -Previous $state.Previous -CurrentWord $currentWord)
+        if ($optionValues.Count -gt 0) {
+            return $optionValues
+        }
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if (-not $state.EndOfOptions -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-CutCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
