@@ -9,7 +9,8 @@
     - slash-style switch completion
     - switch/value state transitions for `/S`, `/U`, `/P`, `/F`, and `/D`
     - local file and directory completion for `/F`
-    - placeholder-only completion for remote system, user, password, and UNC slots
+    - real values only: placeholders such as <user> are never inserted, a remote path is echoed
+      as typed, and the password slot is never completed
 
     The script keeps its top level compatible with `Import-CompleterScript`.
 #>
@@ -95,90 +96,36 @@ function ConvertTo-TakeownQuotedValue {
     $QuoteChar + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + $QuoteChar
 }
 
-function Get-TakeownTokenState {
+function Get-TakeownArgumentState {
+    # The words as the PowerShell parser split them. Settled words (ending before the cursor)
+    # are read by the value takeown receives: a quoted or escaped constant by its value ('/S'
+    # is /S), anything else by its text; nothing is evaluated. The active word is the element
+    # under the cursor, cut at the cursor, so a space inside an open quote stays part of it.
     param(
-        [string]$Line,
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
         [int]$CursorPosition
     )
 
-    if ($null -eq $Line) {
-        $Line = ''
-    }
-
-    $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
-    $prefix = $Line.Substring(0, $safeCursor)
-    $tokens = New-Object System.Collections.Generic.List[string]
-    $builder = New-Object System.Text.StringBuilder
-    $quoteChar = [char]0
-
-    foreach ($character in $prefix.ToCharArray()) {
-        if (($character -eq [char]34) -or ($character -eq [char]39)) {
-            if ($quoteChar -eq [char]0) {
-                $quoteChar = $character
-            } elseif ($quoteChar -eq $character) {
-                $quoteChar = [char]0
-            }
-
-            [void]$builder.Append($character)
+    $before = New-Object System.Collections.Generic.List[string]
+    $current = ''
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.EndOffset -lt $CursorPosition) {
+            $value = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $extent.Text }
+            $before.Add($value)
             continue
         }
 
-        if ([char]::IsWhiteSpace($character) -and $quoteChar -eq [char]0) {
-            if ($builder.Length -gt 0) {
-                $tokens.Add($builder.ToString())
-                [void]$builder.Clear()
-            }
-
-            continue
+        if ($extent.StartOffset -lt $CursorPosition) {
+            $current = $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
         }
 
-        [void]$builder.Append($character)
-    }
-
-    $hasTrailingSpace = $prefix -match '\s$'
-    if ($builder.Length -gt 0) {
-        $tokens.Add($builder.ToString())
-    }
-
-    if ($hasTrailingSpace) {
-        return [pscustomobject]@{
-            TokensBeforeCurrent = @($tokens)
-            CurrentToken        = ''
-        }
-    }
-
-    if ($tokens.Count -gt 0) {
-        return [pscustomobject]@{
-            TokensBeforeCurrent = @($tokens | Select-Object -First ($tokens.Count - 1))
-            CurrentToken        = $tokens[$tokens.Count - 1]
-        }
+        break
     }
 
     [pscustomobject]@{
-        TokensBeforeCurrent = @()
-        CurrentToken        = ''
-    }
-}
-
-function Get-TakeownArgumentsFromTokenState {
-    param([pscustomobject]$TokenState)
-
-    $tokensBeforeCurrent = @($TokenState.TokensBeforeCurrent)
-    $currentArgument = if ($null -eq $TokenState.CurrentToken) { '' } else { $TokenState.CurrentToken }
-
-    if ($tokensBeforeCurrent.Count -gt 0) {
-        $argumentsBeforeCurrent = @($tokensBeforeCurrent | Select-Object -Skip 1)
-    } else {
-        $argumentsBeforeCurrent = @()
-    }
-
-    if ($tokensBeforeCurrent.Count -eq 0 -and $currentArgument -match '^(?i)takeown(?:\.exe)?$') {
-        $currentArgument = ''
-    }
-
-    [pscustomobject]@{
-        ArgumentsBeforeCurrent = $argumentsBeforeCurrent
-        CurrentArgument        = $currentArgument
+        ArgumentsBeforeCurrent = @($before.ToArray())
+        CurrentArgument        = $current
     }
 }
 
@@ -208,7 +155,6 @@ function Get-TakeownCatalog {
     if (-not [string]::IsNullOrWhiteSpace($env:COMPUTERNAME)) {
         $systemSuggestions.Add($env:COMPUTERNAME)
     }
-    $systemSuggestions.Add('<system>')
 
     $userSuggestions = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrWhiteSpace($env:USERNAME)) {
@@ -217,8 +163,6 @@ function Get-TakeownCatalog {
     if (-not [string]::IsNullOrWhiteSpace($env:USERDOMAIN) -and -not [string]::IsNullOrWhiteSpace($env:USERNAME)) {
         $userSuggestions.Add($env:USERDOMAIN + '\' + $env:USERNAME)
     }
-    $userSuggestions.Add('<user>')
-    $userSuggestions.Add('<domain\user>')
 
     $script:TakeownCompletionCatalog = [pscustomobject]@{
         Switches           = $switches
@@ -260,6 +204,30 @@ function Get-TakeownValueSwitchName {
     $null
 }
 
+function Get-TakeownInlineValueSwitch {
+    # The value switch of a run-together word such as /Sfixture or /FC:\Wind (switch plus its
+    # value), or $null. A switch typed in full, or a prefix of a longer switch such as /SK for
+    # /SKIPSL, is not an inline value.
+    param([string]$Argument)
+
+    if ([string]::IsNullOrEmpty($Argument) -or $Argument.Length -le 2) {
+        return $null
+    }
+
+    $switchName = Get-TakeownValueSwitchName -Argument $Argument.Substring(0, 2)
+    if ($null -eq $switchName) {
+        return $null
+    }
+
+    foreach ($switch in (Get-TakeownCatalog).Switches) {
+        if ($switch.Token.StartsWith($Argument, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $null
+        }
+    }
+
+    $switchName
+}
+
 function Get-TakeownState {
     param([string[]]$Arguments)
 
@@ -286,7 +254,8 @@ function Get-TakeownState {
         }
 
         if ($null -ne $pendingValueSwitch) {
-            if (-not [string]::IsNullOrWhiteSpace($argument) -and -not $argument.StartsWith('/')) {
+            # A word led by // or /\ is a UNC value (/S //host), not the next switch.
+            if (-not [string]::IsNullOrWhiteSpace($argument) -and (-not $argument.StartsWith('/') -or $argument -match '^/[\\/]')) {
                 switch ($pendingValueSwitch) {
                     '/S' { $state.HasSystemValue = $true }
                     '/U' { $state.HasUserValue = $true }
@@ -300,6 +269,24 @@ function Get-TakeownState {
             }
 
             $pendingValueSwitch = $null
+        }
+
+        # A completed run-together switch and value (/Sfixture) counts like '/S fixture'.
+        $inlineValueSwitch = Get-TakeownInlineValueSwitch -Argument $argument
+        if ($null -ne $inlineValueSwitch) {
+            [void]$state.UsedSwitches.Add($inlineValueSwitch)
+            switch ($inlineValueSwitch) {
+                '/S' { $state.HasSystemValue = $true }
+                '/U' { $state.HasUserValue = $true }
+                '/P' {
+                    $state.HasPasswordSwitch = $true
+                    $state.HasPasswordValue = $true
+                }
+                '/F' { $state.HasFileValue = $true }
+                '/D' { $state.HasDefaultAnswerValue = $true }
+            }
+
+            continue
         }
 
         switch ($argument.ToUpperInvariant()) {
@@ -358,12 +345,12 @@ function Get-TakeownSwitchCompletions {
 }
 
 function Get-TakeownValueCompletions {
+    # The suggestions matching the typed prefix; on a miss the typed word is echoed. An empty
+    # slot with no suggestion yields nothing (no placeholder is inserted).
     param(
         [string]$CurrentWord,
         [string[]]$Suggestions,
-        [string]$Placeholder,
-        [string]$ToolTip,
-        [switch]$PlaceholderOnlyOnMiss
+        [string]$ToolTip
     )
 
     $typedValue = if ($null -eq $CurrentWord) { '' } else { Remove-TakeownOuterQuotes -Value $CurrentWord }
@@ -378,43 +365,63 @@ function Get-TakeownValueCompletions {
         [void]$results.Add((New-TakeownCompletionResult -CompletionText $suggestion -ResultType 'ParameterValue' -ToolTip $ToolTip -ListItemText $suggestion))
     }
 
-    if ($results.Count -eq 0) {
-        $fallback = if (-not $PlaceholderOnlyOnMiss -and -not [string]::IsNullOrWhiteSpace($CurrentWord)) {
-            $CurrentWord
-        } else {
-            $Placeholder
-        }
-        [void]$results.Add((New-TakeownCompletionResult -CompletionText $fallback -ResultType 'ParameterValue' -ToolTip $ToolTip -ListItemText $fallback))
+    if ($results.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($CurrentWord)) {
+        [void]$results.Add((New-TakeownCompletionResult -CompletionText $CurrentWord -ResultType 'ParameterValue' -ToolTip $ToolTip -ListItemText $CurrentWord))
     }
 
     @($results.ToArray())
 }
 
-function Get-TakeownUncPathCompletions {
+function Get-TakeownEchoCompletion {
+    # The typed word as the only result, so PowerShell's own file completion does not look it
+    # up (a remote path is never enumerated). The expected shape is in the tooltip only.
     param(
         [string]$CurrentValue,
         [string]$ToolTip
     )
 
-    $typedValue = if ($null -eq $CurrentValue) { '' } else { $CurrentValue }
-    $cleanValue = Remove-TakeownOuterQuotes -Value $typedValue
-    $results = New-Object System.Collections.Generic.List[object]
-
-    $placeholder = if ($cleanValue -match '^\\\\(?<computer>[^\\]+)\\(?<share>[^\\]+)\\') {
-        '\\' + $Matches.computer + '\' + $Matches.share + '\<path>'
-    } elseif ($cleanValue -match '^\\\\(?<computer>[^\\]+)\\') {
-        '\\' + $Matches.computer + '\<share>\'
-    } else {
-        '\\<computer>\'
+    if ([string]::IsNullOrEmpty($CurrentValue)) {
+        return
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($typedValue)) {
-        [void]$results.Add((New-TakeownCompletionResult -CompletionText $typedValue -ResultType 'ParameterValue' -ToolTip $ToolTip -ListItemText $typedValue))
+    New-TakeownCompletionResult -CompletionText $CurrentValue -ResultType 'ParameterValue' -ToolTip $ToolTip -ListItemText $CurrentValue
+}
+
+function Test-TakeownLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
     }
 
-    [void]$results.Add((New-TakeownCompletionResult -CompletionText $placeholder -ResultType 'ParameterValue' -ToolTip 'UNC path placeholder. Remote shares are not enumerated during completion.' -ListItemText $placeholder))
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
 
-    @($results.ToArray())
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
 }
 
 function Get-TakeownPathCompletions {
@@ -428,8 +435,9 @@ function Get-TakeownPathCompletions {
     $quoteChar = if ($typedValue -match '^[''"\u2018-\u201E]') { $typedValue.Substring(0, 1) } else { '' }
     $results = New-Object System.Collections.Generic.List[object]
 
-    if ($cleanValue.StartsWith('\\')) {
-        return @(Get-TakeownUncPathCompletions -CurrentValue $typedValue -ToolTip $ToolTip)
+    # Windows reads //host/share like \\host\share, so both spellings are remote.
+    if ($cleanValue -match '^[\\/]{2}') {
+        return @(Get-TakeownEchoCompletion -CurrentValue $typedValue -ToolTip 'UNC path (\\computer\share\path). Remote shares are not enumerated during completion.')
     }
 
     # The directory part is kept exactly as typed ('.\', '../', 'C:\x/', 'C:'), so no typed text is lost.
@@ -447,11 +455,16 @@ function Get-TakeownPathCompletions {
     $leaf = $cleanValue.Substring([Math]::Min($typedDirectory.Length, $cleanValue.Length))
     $parentPath = if ($typedDirectory) { $typedDirectory } else { '.' }
 
-    try {
-        # -Force: hidden and system folders (ProgramData, WindowsApps, AppData) are typical takeown targets.
-        $items = @(Get-ChildItem -LiteralPath $parentPath -Force -ErrorAction Ignore)
-    } catch {
-        $items = @()
+    # Only a local file system directory is enumerated (a mapped network drive or another
+    # provider is not); anything else gets the typed-text echo below.
+    $items = @()
+    if (Test-TakeownLocalDirectory -Path $parentPath) {
+        try {
+            # -Force: hidden and system folders (ProgramData, WindowsApps, AppData) are typical takeown targets.
+            $items = @(Get-ChildItem -LiteralPath $parentPath -Force -ErrorAction Ignore)
+        } catch {
+            $items = @()
+        }
     }
 
     foreach ($item in $items) {
@@ -474,37 +487,8 @@ function Get-TakeownPathCompletions {
         [void]$results.Add((New-TakeownCompletionResult -CompletionText $completionText -ResultType 'ParameterValue' -ToolTip $item.FullName -ListItemText $completionText))
     }
 
-    if ($results.Count -eq 0) {
-        $fallback = if ([string]::IsNullOrWhiteSpace($typedValue)) { '<path>' } else { $typedValue }
-        [void]$results.Add((New-TakeownCompletionResult -CompletionText $fallback -ResultType 'ParameterValue' -ToolTip $ToolTip -ListItemText $fallback))
-    }
-
-    @($results.ToArray())
-}
-
-function Get-TakeownShareRelativeCompletionList {
-    param(
-        [string]$CurrentValue,
-        [string]$ToolTip
-    )
-
-    # With /S the help documents share-relative operands (MyShare\Acme*.doc); the remote
-    # share is never enumerated, so the slot is a progressive placeholder chain.
-    $typedValue = if ($null -eq $CurrentValue) { '' } else { $CurrentValue }
-    $cleanValue = Remove-TakeownOuterQuotes -Value $typedValue
-    $results = New-Object System.Collections.Generic.List[object]
-
-    if (-not [string]::IsNullOrWhiteSpace($typedValue)) {
+    if ($results.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($typedValue)) {
         [void]$results.Add((New-TakeownCompletionResult -CompletionText $typedValue -ResultType 'ParameterValue' -ToolTip $ToolTip -ListItemText $typedValue))
-    }
-
-    $share = if ($cleanValue -match '^(?<share>[^\\]+)\\') { $Matches.share } else { '<share>' }
-    foreach ($candidate in @(($share + '\<file>'), ($share + '\*'))) {
-        if ($results.Count -gt 0 -and $candidate -eq $typedValue) {
-            continue
-        }
-
-        [void]$results.Add((New-TakeownCompletionResult -CompletionText $candidate -ResultType 'ParameterValue' -ToolTip 'Share-relative path on the /S system. Remote shares are not enumerated during completion.' -ListItemText $candidate))
     }
 
     @($results.ToArray())
@@ -533,24 +517,16 @@ function Get-TakeownRequiresRecurseCompletions {
 }
 
 function Complete-Takeown {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'wordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; wordToComplete spans past the cursor and unescapes quotes.')]
     param(
         [string]$wordToComplete,
         [System.Management.Automation.Language.CommandAst]$commandAst,
         [int]$cursorPosition
     )
 
-    # $cursorPosition is a whole-line offset; the command text is command-relative.
-    $tokenState = Get-TakeownTokenState -Line $commandAst.ToString() -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset)
-    $argumentState = Get-TakeownArgumentsFromTokenState -TokenState $tokenState
-    $hasTrailingSpace = [string]::IsNullOrEmpty($wordToComplete)
-
-    if ($hasTrailingSpace -and -not [string]::IsNullOrEmpty($argumentState.CurrentArgument)) {
-        $currentWord = ''
-        $argumentsBeforeCurrent = @($argumentState.ArgumentsBeforeCurrent + $argumentState.CurrentArgument)
-    } else {
-        $currentWord = if ($null -eq $argumentState.CurrentArgument) { '' } else { $argumentState.CurrentArgument }
-        $argumentsBeforeCurrent = @($argumentState.ArgumentsBeforeCurrent)
-    }
+    $argumentState = Get-TakeownArgumentState -CommandAst $commandAst -CursorPosition $cursorPosition
+    $currentWord = $argumentState.CurrentArgument
+    $argumentsBeforeCurrent = @($argumentState.ArgumentsBeforeCurrent)
 
     $state = Get-TakeownState -Arguments $argumentsBeforeCurrent
     if ($state.HasHelp) {
@@ -568,10 +544,9 @@ function Complete-Takeown {
 
     # A run-together word such as /FC:\Wind is switch plus partial value; the switch itself
     # typed in full (or a prefix of a longer switch such as /SK) stays a switch completion.
-    if ($null -eq $expectedValueSwitch -and $currentWord.Length -gt 2) {
-        $inlineValueSwitch = Get-TakeownValueSwitchName -Argument $currentWord.Substring(0, 2)
-        $isSwitchPrefix = [bool]@($catalog.Switches | Where-Object { $_.Token.StartsWith($currentWord, [System.StringComparison]::OrdinalIgnoreCase) }).Count
-        if ($null -ne $inlineValueSwitch -and -not $isSwitchPrefix) {
+    if ($null -eq $expectedValueSwitch) {
+        $inlineValueSwitch = Get-TakeownInlineValueSwitch -Argument $currentWord
+        if ($null -ne $inlineValueSwitch) {
             $expectedValueSwitch = $inlineValueSwitch
             $valuePrefix = $currentWord.Substring(0, 2)
             $currentWord = $currentWord.Substring(2)
@@ -579,48 +554,58 @@ function Complete-Takeown {
     }
 
     if ($null -ne $expectedValueSwitch) {
-        $valueResults = switch ($expectedValueSwitch) {
+        $valueResults = @(switch ($expectedValueSwitch) {
             '/S' {
-                @(Get-TakeownValueCompletions -CurrentWord $currentWord -Suggestions $catalog.SystemSuggestions -Placeholder '<system>' -ToolTip $catalog.SwitchLookup['/S'].Description)
+                Get-TakeownValueCompletions -CurrentWord $currentWord -Suggestions $catalog.SystemSuggestions -ToolTip $catalog.SwitchLookup['/S'].Description
             }
             '/U' {
-                @(Get-TakeownValueCompletions -CurrentWord $currentWord -Suggestions $catalog.UserSuggestions -Placeholder '<domain\user>' -ToolTip $catalog.SwitchLookup['/U'].Description)
+                Get-TakeownValueCompletions -CurrentWord $currentWord -Suggestions $catalog.UserSuggestions -ToolTip ($catalog.SwitchLookup['/U'].Description + ' Form: user or domain\user.')
             }
             '/P' {
-                @(Get-TakeownValueCompletions -CurrentWord $currentWord -Suggestions @('<password>') -Placeholder '<password>' -ToolTip 'Password placeholder only. The completer never inspects secrets.' -PlaceholderOnlyOnMiss)
+                # A typed password is never inspected, echoed or replaced.
             }
             '/F' {
-                if ($state.HasSystemValue -and -not (Remove-TakeownOuterQuotes -Value $currentWord).StartsWith('\\')) {
-                    @(Get-TakeownShareRelativeCompletionList -CurrentValue $currentWord -ToolTip $catalog.SwitchLookup['/F'].Description)
+                if ($state.HasSystemValue -and (ConvertFrom-TakeownTypedWord -Value $currentWord) -notmatch '^[\\/]{2}') {
+                    # With /S the help documents share-relative operands (MyShare\Acme*.doc).
+                    Get-TakeownEchoCompletion -CurrentValue $currentWord -ToolTip 'Share-relative path on the /S system (share\file). Remote shares are not enumerated during completion.'
                 } else {
-                    @(Get-TakeownPathCompletions -CurrentValue $currentWord -ToolTip $catalog.SwitchLookup['/F'].Description)
+                    Get-TakeownPathCompletions -CurrentValue $currentWord -ToolTip $catalog.SwitchLookup['/F'].Description
                 }
             }
             '/D' {
                 if (-not $state.HasRecurse) {
-                    @(Get-TakeownRequiresRecurseCompletions -CurrentWord $currentWord)
+                    Get-TakeownRequiresRecurseCompletions -CurrentWord $currentWord
                 } else {
-                    @(Get-TakeownValueCompletions -CurrentWord $currentWord -Suggestions $catalog.PromptSuggestions -Placeholder '<Y|N>' -ToolTip $catalog.SwitchLookup['/D'].Description)
+                    Get-TakeownValueCompletions -CurrentWord $currentWord -Suggestions $catalog.PromptSuggestions -ToolTip $catalog.SwitchLookup['/D'].Description
                 }
             }
+        })
+
+        # A value slot with nothing to offer returns $null, which PowerShell reads as handled
+        # with no completions, so its filename fallback does not run.
+        if ($valueResults.Count -eq 0) {
+            return $null
         }
 
         if ([string]::IsNullOrEmpty($valuePrefix)) {
-            return @($valueResults)
+            return $valueResults
         }
 
         return @(
-            foreach ($result in @($valueResults)) {
+            foreach ($result in $valueResults) {
                 New-TakeownCompletionResult -CompletionText ($valuePrefix + $result.CompletionText) -ResultType $result.ResultType -ToolTip $result.ToolTip -ListItemText ($valuePrefix + $result.ListItemText)
             }
         )
     }
 
-    if ([string]::IsNullOrWhiteSpace($currentWord) -or $currentWord.StartsWith('/')) {
+    # takeown has no operand outside a value switch: a word that is not a switch (a path in any
+    # spelling, quoted or provider-qualified, a // or /\ UNC path included) is echoed, so
+    # PowerShell's own file completion never looks it up.
+    if ([string]::IsNullOrWhiteSpace($currentWord) -or ($currentWord.StartsWith('/') -and $currentWord -notmatch '^/[\\/]')) {
         return @(Get-TakeownSwitchCompletions -CurrentWord $currentWord -State $state)
     }
 
-    @()
+    @(Get-TakeownEchoCompletion -CurrentValue $currentWord -ToolTip 'takeown takes no operand here; a file or directory goes after /F. Remote paths are not enumerated during completion.')
 }
 
 Register-ArgumentCompleter -Native -CommandName @('takeown', 'takeown.exe') -ScriptBlock {
