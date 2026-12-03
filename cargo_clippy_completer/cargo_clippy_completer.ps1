@@ -292,42 +292,40 @@ function Get-CargoClippyOptionMetadataFromLines {
 }
 
 function Get-CargoClippyCommandValueMap {
-    @{
-        '--color'          = @('auto', 'always', 'never')
-        '--config'         = @('<KEY=VALUE>', '<path>')
-        '--explain'        = @('<lint>')
-        '--message-format' = @('human', 'short', 'json', 'json-diagnostic-short', 'json-diagnostic-rendered-ansi', 'json-render-diagnostics')
-        '--package'        = @('<package-spec>')
-        '-p'               = @('<package-spec>')
-        '--exclude'        = @('<package-spec>')
-        '--bin'            = @('<target-name>')
-        '--example'        = @('<target-name>')
-        '--test'           = @('<target-name>')
-        '--bench'          = @('<target-name>')
-        '--features'       = @('<features>')
-        '-F'               = @('<features>')
-        '--profile'        = @('<profile-name>')
-        '--target'         = @('<target-triple>')
-        '--manifest-path'  = @('<path>')
-        '-m'               = @('<path>')
-        '--target-dir'     = @('<path>')
-        '--jobs'           = @('<jobs>')
-        '-j'               = @('<jobs>')
-        '-Z'               = @()
-    }
+    # cargo options are case-sensitive (-F is --features, -f is not an option), so the map is ordinal.
+    $map = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+    $map['--color'] = @('auto', 'always', 'never')
+    $map['--config'] = @('<KEY=VALUE>', '<path>')
+    $map['--explain'] = @('<lint>')
+    $map['--message-format'] = @('human', 'short', 'json', 'json-diagnostic-short', 'json-diagnostic-rendered-ansi', 'json-render-diagnostics')
+    $map['--package'] = @('<package-spec>')
+    $map['-p'] = @('<package-spec>')
+    $map['--exclude'] = @('<package-spec>')
+    $map['--bin'] = @('<target-name>')
+    $map['--example'] = @('<target-name>')
+    $map['--test'] = @('<target-name>')
+    $map['--bench'] = @('<target-name>')
+    $map['--features'] = @('<features>')
+    $map['-F'] = @('<features>')
+    $map['--profile'] = @('<profile-name>')
+    $map['--target'] = @('<target-triple>')
+    $map['--manifest-path'] = @('<path>')
+    $map['-m'] = @('<path>')
+    $map['--target-dir'] = @('<path>')
+    $map['--jobs'] = @('<jobs>')
+    $map['-j'] = @('<jobs>')
+    $map['-Z'] = @()
+    $map
 }
 
 function Get-CargoClippyLintValueMap {
-    @{
-        '-W'      = @('<lint>', 'clippy::<lint>')
-        '--warn'  = @('<lint>', 'clippy::<lint>')
-        '-A'      = @('<lint>', 'clippy::<lint>')
-        '--allow' = @('<lint>', 'clippy::<lint>')
-        '-D'      = @('<lint>', 'clippy::<lint>')
-        '--deny'  = @('<lint>', 'clippy::<lint>')
-        '-F'      = @('<lint>', 'clippy::<lint>')
-        '--forbid' = @('<lint>', 'clippy::<lint>')
+    # rustc lint flags are case-sensitive (-D denies, -d is not a flag), so the map is ordinal.
+    $map = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+    foreach ($flag in @('-W', '--warn', '-A', '--allow', '-D', '--deny', '-F', '--forbid')) {
+        $map[$flag] = @('<lint>', 'clippy::<lint>')
     }
+
+    $map
 }
 
 function Get-CargoClippyUnstableFlags {
@@ -526,7 +524,8 @@ function Read-CargoClippyManifestFile {
             continue
         }
 
-        if ($trimmed -match '^\[\[?([^\]]+)\]\]?$') {
+        # A header may end in a TOML comment; a # inside the brackets (a quoted key) is part of the name.
+        if ($trimmed -match '^\[\[?([^\]]+)\]\]?\s*(?:#.*)?$') {
             $section = $matches[1].Trim()
             if ($section -match '^profile\.([^.]+)') {
                 [void]$info.Profiles.Add($matches[1].Trim('"', "'"))
@@ -548,8 +547,8 @@ function Read-CargoClippyManifestFile {
                         '^edition$' { $info.Edition = $stringValue }
                         '^workspace$' { $info.WorkspacePointer = $stringValue }
                         '^edition\.workspace$' { $info.Edition = 'workspace' }
-                        '^auto(bin|example|test|bench)s$' {
-                            $autoKind = $matches[1]
+                        '^auto(?:bins|examples|tests|benches)$' {
+                            $autoKind = @{ autobins = 'bin'; autoexamples = 'example'; autotests = 'test'; autobenches = 'bench' }[$key]
                             $info.AutoTargets[$autoKind] = $valueText -match '^true\b'
                         }
                     }
@@ -931,7 +930,7 @@ function Get-CargoClippyState {
         }
 
         if ($pendingOption) {
-            if ($pendingOption -ceq '-m' -or $pendingOption -eq '--manifest-path') {
+            if ($pendingOption -ceq '-m' -or $pendingOption -ceq '--manifest-path') {
                 $manifestPath = $cleanToken
             }
             $pendingOption = $null
@@ -955,13 +954,13 @@ function Get-CargoClippyState {
         }
 
         if ($cleanToken -match '^(--[A-Za-z0-9][A-Za-z0-9\-]*)=(.*)$') {
-            if ($matches[1] -eq '--manifest-path') {
+            if ($matches[1] -ceq '--manifest-path') {
                 $manifestPath = Remove-CargoClippyOuterQuotes -Value $matches[2]
             }
             continue
         }
 
-        if ($cache.CommandValueMap.ContainsKey($cleanToken) -or $cache.PathOptions -contains $cleanToken) {
+        if ($cache.CommandValueMap.ContainsKey($cleanToken) -or $cache.PathOptions -ccontains $cleanToken) {
             $pendingOption = $cleanToken
         }
     }
@@ -1010,7 +1009,7 @@ function Get-CargoClippyValueCompletions {
     $cache = Get-CargoClippyCompletionCache
     $current = ConvertFrom-CargoClippyTypedWord -Value $CurrentWord
 
-    if ($OptionName -eq '-Z' -and -not $AfterDoubleDash) {
+    if ($OptionName -ceq '-Z' -and -not $AfterDoubleDash) {
         return @(
             Get-CargoClippyUnstableFlags |
                 Where-Object { $_.StartsWith($current, [System.StringComparison]::OrdinalIgnoreCase) } |
@@ -1020,7 +1019,7 @@ function Get-CargoClippyValueCompletions {
         )
     }
 
-    if (-not $AfterDoubleDash -and $cache.PathOptions -contains $OptionName) {
+    if (-not $AfterDoubleDash -and $cache.PathOptions -ccontains $OptionName) {
         return @(
             Get-CargoClippyPathCompletions -InputPath $CurrentWord |
                 ForEach-Object {
@@ -1029,7 +1028,7 @@ function Get-CargoClippyValueCompletions {
         )
     }
 
-    if ($OptionName -eq '--config' -and -not $AfterDoubleDash) {
+    if ($OptionName -ceq '--config' -and -not $AfterDoubleDash) {
         $results = @()
         $results += @(
             Get-CargoClippyPathCompletions -InputPath $CurrentWord |
