@@ -12,7 +12,9 @@ function Get-StdbufCompletionOptions {
     $fallbackOptions = @('-i', '--input', '-o', '--output', '-e', '--error', '--help', '--version')
     $commandCandidates = @('stdbuf.exe', 'stdbuf')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        # Only an application is asked for help: a function, alias or module command of the same
+        # name is not stdbuf and must not run on Tab.
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -155,6 +157,43 @@ function Get-StdbufCurrentToken {
     ''
 }
 
+function Test-StdbufLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-StdbufPathCompletions {
     param([string]$InputPath)
 
@@ -164,7 +203,8 @@ function Get-StdbufPathCompletions {
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
         $parent = '.'
         $leaf = ''
-    } elseif ($cleanInput -match '[\\/]+$') {
+    } elseif ($cleanInput -match '^[\\/]{2}|[\\/]+$') {
+        # A UNC word (any slash spelling) is its own parent, so it is never split to a local root.
         $parent = $cleanInput
         $leaf = ''
     } else {
@@ -174,6 +214,16 @@ function Get-StdbufPathCompletions {
         }
 
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-StdbufLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return New-StdbufCompletionResult -CompletionText $InputPath -ListItemText $InputPath -ResultType 'ParameterValue' -ToolTip $InputPath
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
@@ -204,33 +254,101 @@ function Get-StdbufPathCompletions {
     }
 }
 
-function Get-StdbufOptionValueCompletions {
+function Resolve-StdbufModeOption {
+    # The MODE option a typed name selects: -i, -o, -e, or a long form or its abbreviation
+    # (--out for --output). Anything else is not a MODE option.
+    param([string]$Text)
+
+    if ($Text -cmatch '^-[ioe]$') {
+        return $Text
+    }
+
+    if ($Text.Length -gt 2 -and $Text.StartsWith('--')) {
+        foreach ($longOption in @('--input', '--output', '--error')) {
+            if ($longOption.StartsWith($Text, [System.StringComparison]::Ordinal)) {
+                return $longOption
+            }
+        }
+    }
+
+    $null
+}
+
+function Get-StdbufSettledState {
+    # Reads only the elements that end before the cursor, by the value stdbuf receives (a
+    # quoted '--' is --). stdbuf stops parsing options at the first operand (COMMAND), so
+    # everything after it belongs to the child; -i/-o/-e and their long forms take MODE as the
+    # next word unless it is attached.
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
     )
 
-    $option = $null
-    $prefix = $CurrentWord
-    $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
-        $option = $Matches['option']
-        $prefix = $Matches['value']
-        $attached = $option + '='
-    } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
+    $pendingOption = $null
+    $endOfOptions = $false
+    $child = $false
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
         }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($pendingOption) {
+            $pendingOption = $null
+        } elseif ($endOfOptions -or -not $text.StartsWith('-') -or $text -eq '-') {
+            $child = $true
+            break
+        } elseif ($text -ceq '--') {
+            $endOfOptions = $true
+        } elseif (-not $text.Contains('=')) {
+            $pendingOption = Resolve-StdbufModeOption -Text $text
+        }
+    }
+
+    [pscustomobject]@{
+        Child         = $child
+        EndOfOptions  = $endOfOptions
+        PendingOption = $pendingOption
+    }
+}
+
+function Get-StdbufOptionValueCompletions {
+    param(
+        [string]$PendingOption,
+        [string]$CurrentWord,
+        [string]$RawWord
+    )
+
+    # The option and the typed MODE: a separate value after a pending option, or the attached
+    # form. A quote may open the whole word ('--output=L) or only the value (--output="L).
+    $option = $null
+    $attached = ''
+    $wordQuote = ''
+    $valueText = $CurrentWord
+    if ($PendingOption) {
+        $option = $PendingOption
+    } else {
+        $word = $CurrentWord
+        if ($CurrentWord -match '^[''"\u2018-\u201E]') {
+            $wordQuote = $CurrentWord.Substring(0, 1)
+            $word = ConvertFrom-StdbufTypedWord -Value $CurrentWord
+        }
+
+        if ($word -notmatch '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+            return $null
+        }
+
+        $option = Resolve-StdbufModeOption -Text $Matches['option']
+        $attached = $Matches['option'] + '='
+        $valueText = $Matches['value']
     }
 
     if ([string]::IsNullOrEmpty($option)) {
         return $null
     }
+
+    $valueQuote = if ($wordQuote) { '' } else { Get-StdbufTypedQuote -Value $valueText }
+    $prefix = if ($valueQuote) { ConvertFrom-StdbufTypedWord -Value $valueText } else { $valueText }
 
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
     $table['-i'] = @(
@@ -278,13 +396,29 @@ function Get-StdbufOptionValueCompletions {
     }
 
     $values = if ($spec -is [scriptblock]) { @(& $spec) } else { @($spec) }
-    , @(
+    $results = @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-StdbufCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                # The candidate keeps the quote the user typed, around the whole word or the value.
+                $text = if ($wordQuote) {
+                    ConvertTo-StdbufQuotedValue -Value ($attached + $entry.Text) -QuoteChar $wordQuote
+                } elseif ($valueQuote) {
+                    $attached + (ConvertTo-StdbufQuotedValue -Value $entry.Text -QuoteChar $valueQuote)
+                } else {
+                    $attached + $entry.Text
+                }
+
+                New-StdbufCompletionResult -CompletionText $text -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
+    if ($results.Count -gt 0 -or [string]::IsNullOrEmpty($RawWord)) {
+        return , $results
+    }
+
+    # A free-form SIZE such as 4K matches no listed MODE: echo the word as typed, so PowerShell's
+    # filename fallback cannot offer a file in its place.
+    , @(New-StdbufCompletionResult -CompletionText $RawWord -ListItemText $RawWord -ResultType 'ParameterValue' -ToolTip 'Fully buffered with SIZE bytes, e.g. 4K.')
 }
 
 function Get-StdbufOptionDescription {
@@ -298,44 +432,6 @@ function Get-StdbufOptionDescription {
     'Option for stdbuf.'
 }
 
-function Test-StdbufCommandOperandSlot {
-    param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [int]$cursorPosition
-    )
-
-    # stdbuf stops parsing options at the first operand (COMMAND); -i/-o/-e and their long forms
-    # (abbreviations included) take MODE as the next word unless it is attached.
-    $pendingValue = $false
-    $endOfOptions = $false
-    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
-        if ($element.Extent.EndOffset -ge $cursorPosition) {
-            break
-        }
-
-        $text = $element.Extent.Text
-        if ($pendingValue) {
-            $pendingValue = $false
-        } elseif ($endOfOptions) {
-            return $false
-        } elseif ($text -ceq '--') {
-            $endOfOptions = $true
-        } elseif ($text -cmatch '^-[ioe]$') {
-            $pendingValue = $true
-        } elseif ($text.StartsWith('--') -and -not $text.Contains('=')) {
-            foreach ($longOption in @('--input', '--output', '--error')) {
-                if ($longOption.StartsWith($text, [System.StringComparison]::Ordinal)) {
-                    $pendingValue = $true
-                }
-            }
-        } elseif (-not $text.StartsWith('-') -or $text -eq '-') {
-            return $false
-        }
-    }
-
-    -not $pendingValue
-}
-
 function Get-StdbufCommandNameList {
     $cache = Get-Variable -Name 'StdbufCommandCache' -Scope Script -ErrorAction Ignore
     if ($null -ne $cache -and $null -ne $cache.Value -and $cache.Value.Path -eq $env:PATH) {
@@ -343,12 +439,13 @@ function Get-StdbufCommandNameList {
     }
 
     # Read the PATH directories directly (Get-Command takes seconds cold). The MSYS exec stdbuf uses
-    # finds NAME.exe from a bare NAME; .com/.bat/.cmd need their extension.
+    # finds NAME.exe from a bare NAME; .com/.bat/.cmd need their extension. A network-backed PATH
+    # entry (UNC or a mapped drive) is skipped before any existence check, so Tab never reaches a share.
     $found = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $enumerationOptions = [System.IO.EnumerationOptions]::new()
     foreach ($directory in ([string]$env:PATH).Split([System.IO.Path]::PathSeparator)) {
         $directory = $directory.Trim().Trim([char]34)
-        if ($directory -eq '' -or -not [System.IO.Directory]::Exists($directory)) {
+        if ($directory -eq '' -or -not (Test-StdbufLocalDirectory -Path $directory) -or -not [System.IO.Directory]::Exists($directory)) {
             continue
         }
 
@@ -397,15 +494,42 @@ function Complete-Stdbuf {
 
     $currentWord = Get-StdbufCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = Get-StdbufOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord
-    if ($null -ne $optionValues) {
-        return $optionValues
+    # Words after COMMAND are the child's arguments: no wrapper options or MODEs there, and
+    # PowerShell's own completion handles them, except a word whose directory is not a local
+    # file system directory (UNC in any spelling, a network drive, another provider): that is
+    # echoed, so the engine's file completion cannot reach a share.
+    $state = Get-StdbufSettledState -CommandAst $commandAst -CursorPosition $cursorPosition
+    if ($state.Child) {
+        $childValue = ConvertFrom-StdbufTypedWord -Value $currentWord
+        if (-not [string]::IsNullOrEmpty($childValue)) {
+            $childParent = if ($childValue -match '^[\\/]{2}|[\\/]$') { $childValue } else { Split-Path -Path $childValue -Parent }
+            if ($childParent -and -not (Test-StdbufLocalDirectory -Path $childParent)) {
+                return New-StdbufCompletionResult -CompletionText $currentWord -ListItemText $currentWord -ResultType 'ParameterValue' -ToolTip $currentWord
+            }
+        }
+
+        return @()
+    }
+
+    $rawWord = ''
+    foreach ($element in $commandAst.CommandElements) {
+        if ($element.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $element.Extent.EndOffset) {
+            $rawWord = $element.Extent.Text
+            break
+        }
+    }
+
+    if (-not $state.EndOfOptions) {
+        $optionValues = Get-StdbufOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord -RawWord $rawWord
+        if ($null -ne $optionValues) {
+            return $optionValues
+        }
     }
 
     # An empty COMMAND slot returns nothing so the engine lists the current directory ('.\name'),
     # which keeps local scripts reachable; a bare name is searched on PATH only, so once a prefix
     # that is not path-like is typed, PATH executables are what can run.
-    if ($currentWord -ne '' -and -not $currentWord.StartsWith('-') -and (Test-StdbufCommandOperandSlot -commandAst $commandAst -cursorPosition $cursorPosition)) {
+    if ($currentWord -ne '' -and ($state.EndOfOptions -or -not $currentWord.StartsWith('-'))) {
         $commands = @(Get-StdbufCommandOperandCompletion -CurrentWord $currentWord)
         if ($commands.Count -gt 0) {
             return $commands
@@ -416,7 +540,7 @@ function Complete-Stdbuf {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if ($currentWord.StartsWith('-') -and -not $state.EndOfOptions) {
         return @(
             foreach ($option in Get-StdbufCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
