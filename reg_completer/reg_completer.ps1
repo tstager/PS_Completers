@@ -147,8 +147,8 @@ function ConvertTo-RegQuotedValue {
         return $Value
     }
 
-    if (($AlwaysQuote -or $Value -match '[\s{}();,|&<>''"`$]|^[-\u2013-\u2015]') -and -not ($Value.StartsWith('"') -and $Value.EndsWith('"'))) {
-        $escaped = $Value.Replace('`', '``').Replace('"', '`"').Replace('$', '`$')
+    if (($AlwaysQuote -or $Value -match '[\s{}();,|&<>#''"`$\u2018-\u201e]|^[-@\u2013-\u2015]')) {
+        $escaped = [regex]::Replace($Value, '[`"$\u201c-\u201e]', '`$0')
         return '"' + $escaped + '"'
     }
 
@@ -673,7 +673,7 @@ function Get-RegHintCompletions {
     $cleanCurrent = Remove-RegOuterQuotes -Value $CurrentValue
     foreach ($hint in ($Hints | Sort-Object -Unique)) {
         if ($hint.StartsWith($cleanCurrent, [System.StringComparison]::OrdinalIgnoreCase)) {
-            New-RegCompletionResult -CompletionText $hint -ListItemText $hint -ResultType 'ParameterValue' -ToolTip $ToolTip
+            New-RegCompletionResult -CompletionText (ConvertTo-RegQuotedValue -Value $hint) -ListItemText $hint -ResultType 'ParameterValue' -ToolTip $ToolTip
         }
     }
 }
