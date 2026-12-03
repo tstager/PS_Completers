@@ -192,6 +192,7 @@ function Complete-MktempTemplate {
 
     # TEMPLATE names a file that does not exist yet and must end in at least three X's, so the
     # operand slot offers template shapes (and extends a typed prefix) rather than existing files.
+    # The <prefix> shape is metasyntax: it is listed as written but inserted as a quoted literal.
     $templates = @(
         @{ Text = 'tmp.XXXXXXXXXX'; Tip = 'The default template used when none is given.' }
         @{ Text = 'XXXXXXXXXX'; Tip = 'Ten random characters in the current directory.' }
@@ -202,15 +203,19 @@ function Complete-MktempTemplate {
     $quote = if ($Prefix -match '^[''"\u2018-\u201E]') { $Prefix.Substring(0, 1) } else { '' }
     $bare = ConvertFrom-MktempTypedWord -Value $Prefix
 
+    # mktemp needs a run of at least three uppercase X's (lowercase x does not count), so a
+    # shorter trailing run is padded to the six X's mktemp replaces.
     $results = [System.Collections.Generic.List[object]]::new()
-    if (-not [string]::IsNullOrEmpty($bare) -and $bare -notmatch 'X$') {
-        $extended = $bare + 'XXXXXX'
-        $results.Add((New-MktempCompletionResult -CompletionText (ConvertTo-MktempQuotedValue -Value $extended -QuoteChar $quote) -ListItemText $extended -ResultType 'ParameterValue' -ToolTip 'Typed prefix extended with the six X''s mktemp replaces.'))
+    $null = $bare -cmatch 'X*$'
+    $xRun = $Matches[0].Length
+    if (-not [string]::IsNullOrEmpty($bare) -and $xRun -lt 3) {
+        $extended = $bare + ('X' * (6 - $xRun))
+        $results.Add((New-MktempCompletionResult -CompletionText (ConvertTo-MktempQuotedValue -Value $extended -QuoteChar $quote) -ListItemText $extended -ResultType 'ParameterValue' -ToolTip 'Typed prefix padded to the six X''s mktemp replaces.'))
     }
 
     foreach ($template in $templates) {
         if ($template.Text.StartsWith($bare, [System.StringComparison]::Ordinal)) {
-            $results.Add((New-MktempCompletionResult -CompletionText ($quote + $template.Text + $quote) -ListItemText $template.Text -ResultType 'ParameterValue' -ToolTip $template.Tip))
+            $results.Add((New-MktempCompletionResult -CompletionText (ConvertTo-MktempQuotedValue -Value $template.Text -QuoteChar $quote) -ListItemText $template.Text -ResultType 'ParameterValue' -ToolTip $template.Tip))
         }
     }
 
@@ -224,9 +229,62 @@ function Complete-MktempTemplate {
     @($results.ToArray())
 }
 
+function Get-MktempSettledState {
+    # Reads only the elements that end before the cursor, by literal value: the option still
+    # waiting for its value (-p DIR, --suffix SUFF) and how many TEMPLATE operands are given.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $pendingOption = $null
+    $terminated = $false
+    $operandCount = 0
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $value = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($pendingOption) {
+            $pendingOption = $null
+            continue
+        }
+
+        if (-not $terminated -and $value.StartsWith('-') -and $value -ne '-') {
+            if ($value -ceq '--') {
+                $terminated = $true
+            } elseif ($value -cin @('-p', '--suffix')) {
+                $pendingOption = $value
+            } elseif ($value -cmatch '^-[dqut]+p$') {
+                $pendingOption = '-p'
+            }
+            continue
+        }
+
+        $operandCount++
+    }
+
+    [pscustomobject]@{
+        PendingOption = $pendingOption
+        OperandCount  = $operandCount
+        Terminated    = $terminated
+    }
+}
+
+function Get-MktempNoCompletion {
+    # PowerShell 7.7+ reads a null result as "no completions" and skips its filename fallback.
+    # Older versions cannot be stopped at an empty position without inserting text there.
+    if ($PSVersionTable.PSVersion -ge [version]'7.7') {
+        return $null
+    }
+
+    @()
+}
+
 function Get-MktempOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
+        [string]$PendingOption,
         [string]$CurrentWord
     )
 
@@ -243,20 +301,9 @@ function Get-MktempOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
-
         # --tmpdir[=DIR] takes its DIR only attached, so the word after a bare --tmpdir is the
         # TEMPLATE operand; only -p and --suffix own the next word.
-        if ($option -cnotin @('-p', '--suffix')) {
-            $option = $null
-        }
+        $option = $PendingOption
     }
 
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
@@ -280,11 +327,15 @@ function Get-MktempOptionValueCompletions {
         )
     }
 
+    # A value such as the <suffix> placeholder is inserted as one quoted literal, in the quote
+    # the user typed, so its angle brackets are never read as redirection.
+    $quote = if ($prefix -match '^[''"\u2018-\u201E]') { $prefix.Substring(0, 1) } else { '' }
+    $bare = ConvertFrom-MktempTypedWord -Value $prefix
     $values = if ($spec -is [scriptblock]) { @(& $spec) } else { @($spec) }
     @(
         foreach ($entry in $values) {
-            if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-MktempCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+            if ($entry.Text.StartsWith($bare, [System.StringComparison]::Ordinal)) {
+                New-MktempCompletionResult -CompletionText ($attached + (ConvertTo-MktempQuotedValue -Value $entry.Text -QuoteChar $quote)) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
@@ -309,8 +360,23 @@ function Complete-Mktemp {
     )
 
     $currentWord = Get-MktempCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $state = Get-MktempSettledState -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-MktempOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    # A value slot ('-p DIR', '--suffix SUFF', '--tmpdir=DIR', '-pDIR') owns its word even when
+    # nothing matches ('mktemp -p sub' with no such directory): the typed word is echoed so it
+    # never falls through to the TEMPLATE shapes or to PowerShell's filename fallback. After a
+    # settled '--' every word is the TEMPLATE operand.
+    $ownsValue = -not $state.Terminated -and (
+        $currentWord -match '^(?:--?[A-Za-z0-9][A-Za-z0-9-]*=|-p.)' -or
+        ((-not $currentWord.StartsWith('-')) -and $state.PendingOption))
+    $optionValues = @()
+    if ($ownsValue) {
+        $optionValues = @(Get-MktempOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord)
+        if ($optionValues.Count -eq 0 -and -not [string]::IsNullOrEmpty($currentWord)) {
+            $optionValues = @(New-MktempCompletionResult -CompletionText $currentWord -ListItemText $currentWord -ResultType 'ParameterValue' -ToolTip 'Nothing listed matches; the typed value is kept.')
+        }
+    }
+
     if ($optionValues.Count -gt 0) {
         # PowerShell splits '-pC:\Temp' at the colon and only replaces the text after '-pC:', so
         # when its word is a suffix of the token this completer derived, the part it will not
@@ -329,20 +395,11 @@ function Complete-Mktemp {
         return $optionValues
     }
 
-    # A value slot with no match ('mktemp -p sub' with no such directory) stays a value slot;
-    # it must not fall through to the TEMPLATE shapes.
-    $previousToken = $null
-    foreach ($element in ($commandAst.CommandElements | Select-Object -Skip 1)) {
-        if ($element.Extent.EndOffset -lt $cursorPosition) {
-            $previousToken = $element.Extent.Text
-        }
+    if ($ownsValue) {
+        return Get-MktempNoCompletion
     }
 
-    if ($currentWord -match '^(?:--?[A-Za-z0-9][A-Za-z0-9-]*=|-p.)' -or ((-not $currentWord.StartsWith('-')) -and $previousToken -cin @('-p', '--suffix'))) {
-        return @()
-    }
-
-    if (-not [string]::IsNullOrEmpty($currentWord) -and $currentWord.StartsWith('-')) {
+    if (-not $state.Terminated -and -not [string]::IsNullOrEmpty($currentWord) -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-MktempCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
@@ -350,6 +407,15 @@ function Complete-Mktemp {
                 }
             }
         )
+    }
+
+    # mktemp takes at most one TEMPLATE: once it is given, a typed word is kept as it is.
+    if ($state.OperandCount -ge 1) {
+        if ([string]::IsNullOrEmpty($currentWord)) {
+            return Get-MktempNoCompletion
+        }
+
+        return @(New-MktempCompletionResult -CompletionText $currentWord -ListItemText $currentWord -ResultType 'ParameterValue' -ToolTip 'mktemp takes at most one TEMPLATE.')
     }
 
     Complete-MktempTemplate -Prefix $currentWord
