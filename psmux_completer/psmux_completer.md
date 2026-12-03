@@ -30,16 +30,17 @@ Register-ArgumentCompleter -Native -CommandName @('psmux', 'psmux.exe') -ScriptB
 - Option tokens match case-sensitively, so `new-session -s` (session name) never binds to the root `-S` (socket path).
 - `new-session -s` / `new -s` and the session-targeted flags `attach-session -t`, `kill-session -t`, `switch-client -t` and `detach-client -s` offer local session names when `psmux ls` succeeds (stdin closed), plus a `<session-name>` placeholder.
 - `detach-client` offers `-t <client>`, `-s <session>`, `-a` and `-P`; `bind-key -T` offers the key tables `prefix`, `root`, `copy-mode` and `copy-mode-vi`.
-- `split-window -c`, `new-window -c`, and `source-file` complete filesystem paths.
+- `split-window -c`, `new-window -c`, and `source-file` complete local filesystem paths. A UNC path (`\\host\share` or `//host/share`), a mapped network drive or a non-filesystem location is never enumerated. The whole word is checked, wherever the cursor sits in it, and the whole typed word is echoed unchanged; with no typed text left of the cursor (an empty word in a non-filesystem current location, or the cursor before `\\host`) nothing is offered, so PowerShell's own file completion does not list that location either.
 - `select-layout` suggests the built-in presets: `even-horizontal`, `even-vertical`, `main-horizontal`, `main-vertical`, and `tiled`.
 - `set-option` suggests documented option names and value hints for common booleans and enums such as `mode-keys`, `status-position`, `cursor-style`, and `bell-action`; every `*-style` option (and `status-bg`/`status-fg`) completes the documented style grammar (`fg=`/`bg=` followed by a colour, `bold`, `dim`, `underscore`, `italics`, `reverse`, named colours, `colour0`-`colour255`, `#RRGGBB`) one comma-separated segment at a time.
 - `send-keys` offers key names including `Enter`, `Escape`, arrow and navigation keys, `C-`/`M-` chords and `F1`-`F12`; a value consumed by `-t` is not counted as the key operand.
-- `display-message` offers every documented format variable (`#S`, `#W`, `#I`, `#F`, `#P`, `#T`, `#D`, `#H`, `#h`) and the conditional, comparison, substitution, truncation, basename, dirname and literal forms.
-- After the documented `--` pass-through (`new-session -- <cmd>`, `new-window -- <cmd>`) the completer offers executable names. An empty word offers only the common shells (`pwsh`, `powershell`, `cmd`, `python`, `git`); once a prefix is typed it also matches up to 20 executables from `PATH`, scanned once per session and rescanned when `PATH` changes.
+- `display-message` offers every documented format variable (`#S`, `#W`, `#I`, `#F`, `#P`, `#T`, `#D`, `#H`, `#h`) and the conditional, comparison, substitution, truncation, basename, dirname and literal forms. They are inserted quoted (`'#S'`), because a bare `#` starts a PowerShell comment; an open quote is matched by its text and kept.
+- After the documented `--` pass-through (`new-session -- <cmd>`, `new-window -- <cmd>`) the completer offers executable names. An empty word offers only the common shells (`pwsh`, `powershell`, `cmd`, `python`, `git`); once a prefix is typed it also matches up to 20 executables from `PATH`, scanned once per session and rescanned when `PATH` changes. Network-backed `PATH` entries (UNC or mapped network drives) are skipped before any existence check. A name with spaces or PowerShell metacharacters (`Alpha App.exe`) is inserted as one quoted argument, as is the `cmd /K` value of `default-command`.
+- Matching uses the text left of the cursor: with the cursor after `sele` in `psmux seleZZZZ`, Tab offers the `select-*` commands and replaces the whole word. Switches match case-sensitively (`new -s` offers `-s`, not `-S`) and each is listed once.
 
 ## Dependencies or external command expectations
 
-The completer was authored from the local `psmux.exe --help` output. During completion it may safely call `psmux ls` to offer local session-name hints. It does not enumerate remote systems or perform network operations.
+The completer was authored from the local `psmux.exe --help` output. During completion it may safely call `psmux ls` to offer local session-name hints. It does not enumerate remote systems or network paths, or perform network operations.
 
 ## Usage / loading example
 
