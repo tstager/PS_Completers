@@ -42,8 +42,9 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 
 ## How completion works
 
-- Tokens that begin with `-` return `ParameterName` suggestions.
-- Non-switch operand slots use filesystem path completion so common file and directory inputs resolve naturally.
+- Tokens that begin with `-` return `ParameterName` suggestions, until a settled `--` ends option parsing: after it every word is a FILE, so `link -- --he` completes dash-leading files (as `.\--he...`) instead of `--help`.
+- Non-switch operand slots use filesystem path completion so common file and directory inputs resolve naturally. A typed word is matched by its value: quotes and backtick escapes (`park` pl`) are decoded before matching.
+- link takes exactly two operands (FILE1 FILE2). Once both are settled the completer offers no further paths and echoes a typed word unchanged. At an empty position it returns a null result, which PowerShell 7.7 and later read as "no completions", so no files are listed; before 7.7 an empty position cannot be stopped without inserting text, and PowerShell's own filename fallback still lists files there.
 
 ## Representative validation scenarios
 
