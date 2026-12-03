@@ -77,6 +77,8 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
 - Value-bearing options complete their documented values in the separate form (`--opt value`), the attached form (`--opt=value`) and for a partially typed value. Path-valued options use the script's own path completion. See the table below.
+- The option waiting for a value is read from the arguments that end before the cursor, so `ln -S ^ target` still offers the suffixes. A value slot keeps a typed word that matches nothing (echoed unchanged) rather than letting PowerShell's filename fallback offer a regular file.
+- A settled `--` that is not itself an option's value ends option parsing: later words complete only as files, and a dash-leading file is offered as `.\-name`.
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
@@ -84,8 +86,8 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 ## Option values
 
 - `--backup=`: `none`, `off`, `numbered`, `t`, `existing`, `nil`, `simple`, `never` (attached form only; `--backup[=CONTROL]` takes an optional argument, so `ln --backup none` would read `none` as TARGET)
-- `-S`, `--suffix`: `~`, `<suffix>`
-- `-t`, `--target-directory`: directories only, typed `ProviderContainer` (ln rejects a file there with "target is not a directory")
+- `-S`, `--suffix`: `~`, `<suffix>`. Both are inserted quoted in the separate form (`-S '~'`, `-S '<suffix>'`, or in the quote you typed): a bare `<suffix>` is redirection, and a bare `~` reaches ln as your home directory. The attached `--suffix=~` stays bare, since PowerShell expands only a word that starts with `~`.
+- `-t`, `--target-directory`: directories only, typed `ProviderContainer` (ln rejects a file there with "target is not a directory"); with no matching directory the typed word is echoed, so no regular file is offered
 
 ## Representative validation scenarios
 

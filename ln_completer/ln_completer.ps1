@@ -194,9 +194,48 @@ function Get-LnPathCompletions {
     }
 }
 
+function Get-LnSettledState {
+    # Reads only the elements that end before the cursor, by literal value: whether a
+    # committed -- has ended option parsing, and which option is still waiting for its value.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $terminated = $false
+    $pendingOption = $null
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $value = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($pendingOption) {
+            $pendingOption = $null
+            continue
+        }
+
+        if ($value -ceq '--') {
+            $terminated = $true
+            break
+        }
+
+        if ($value -cin @('-S', '--suffix', '-t', '--target-directory')) {
+            $pendingOption = $value
+        } elseif ($value -cmatch '^-[bdFfiLnPrsTv]+(?<option>[St])$') {
+            $pendingOption = '-' + $Matches['option']
+        }
+    }
+
+    [pscustomobject]@{
+        Terminated    = $terminated
+        PendingOption = $pendingOption
+    }
+}
+
 function Get-LnOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
+        [string]$PendingOption,
         [string]$CurrentWord
     )
 
@@ -208,14 +247,7 @@ function Get-LnOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
+        $option = $PendingOption
     }
 
     if ([string]::IsNullOrEmpty($option)) {
@@ -254,21 +286,35 @@ function Get-LnOptionValueCompletions {
 
     $spec = $table[$option]
     if ($spec -is [string] -and $spec -eq 'directory') {
-        return @(
+        $results = @(
             foreach ($result in Get-LnPathCompletions -InputPath $prefix -ContainersOnly) {
                 New-LnCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip
             }
         )
+    } else {
+        # A value such as the <suffix> placeholder is inserted as one quoted literal, in the
+        # quote the user typed, so its angle brackets are never read as redirection. A separate
+        # bare '~' would reach ln as the home directory, so the '~' suffix is quoted too.
+        $quote = if ($prefix -match "^['`"$([char]0x2018)-$([char]0x201E)]") { $prefix.Substring(0, 1) } else { '' }
+        $bare = ConvertFrom-LnTypedWord -Value $prefix
+        $values = if ($spec -is [scriptblock]) { @(& $spec) } else { @($spec) }
+        $results = @(
+            foreach ($entry in $values) {
+                if ($entry.Text.StartsWith($bare, [System.StringComparison]::Ordinal)) {
+                    $valueQuote = if (-not $quote -and -not $attached -and $entry.Text.StartsWith('~')) { "'" } else { $quote }
+                    New-LnCompletionResult -CompletionText ($attached + (ConvertTo-LnQuotedValue -Value $entry.Text -QuoteChar $valueQuote)) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                }
+            }
+        )
     }
 
-    $values = if ($spec -is [scriptblock]) { @(& $spec) } else { @($spec) }
-    @(
-        foreach ($entry in $values) {
-            if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-LnCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
-            }
-        }
-    )
+    if ($results.Count -eq 0 -and -not [string]::IsNullOrEmpty($CurrentWord)) {
+        # The slot belongs to the option even when nothing matches: echo the typed word so
+        # PowerShell's filename fallback cannot offer a regular file for a directory or suffix.
+        return @(New-LnCompletionResult -CompletionText $CurrentWord -ListItemText $CurrentWord -ResultType 'ParameterValue' -ToolTip ('No match for {0}.' -f $option))
+    }
+
+    $results
 }
 
 function Get-LnOptionDescription {
@@ -292,16 +338,19 @@ function Complete-Ln {
 
     $currentWord = Get-LnCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-LnOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
-    if ($optionValues.Count -gt 0) {
-        return $optionValues
+    $state = Get-LnSettledState -CommandAst $commandAst -CursorPosition $cursorPosition
+    if (-not $state.Terminated) {
+        $optionValues = @(Get-LnOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord)
+        if ($optionValues.Count -gt 0) {
+            return $optionValues
+        }
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if (-not $state.Terminated -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-LnCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
