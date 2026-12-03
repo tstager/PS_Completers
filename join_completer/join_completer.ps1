@@ -239,7 +239,7 @@ function Get-JoinOptionValueTable {
 
 function Get-JoinOptionValueCompletions {
     param(
-        [string[]]$TokensBeforeCurrent,
+        [string]$PendingOption,
         [string]$CurrentWord
     )
 
@@ -256,9 +256,10 @@ function Get-JoinOptionValueCompletions {
         $option = $Matches['option']
         $prefix = $Matches['value']
         $attached = $option
-    } elseif (-not $CurrentWord.StartsWith('-') -and $null -ne $TokensBeforeCurrent -and $TokensBeforeCurrent.Count -gt 0) {
-        # The option is the token before the cursor, so editing mid-line keeps its value slot.
-        $option = $TokensBeforeCurrent[-1]
+    } elseif (-not $CurrentWord.StartsWith('-') -and $PendingOption) {
+        # The option still waiting for its value among the words before the cursor, so
+        # editing mid-line keeps its value slot and an option's own value never owns one.
+        $option = $PendingOption
     }
 
     if ([string]::IsNullOrEmpty($option) -or -not $table.ContainsKey($option)) {
@@ -269,7 +270,7 @@ function Get-JoinOptionValueCompletions {
     $quote = if ($prefix -match '^[''"\u2018-\u201E]') { $prefix.Substring(0, 1) } else { '' }
     $prefix = ConvertFrom-JoinTypedWord -Value $prefix
 
-    @(
+    $results = @(
         foreach ($entry in $table[$option]) {
             # A '<placeholder>' describes the empty slot only; once the user types, the concrete
             # candidates are what can match.
@@ -285,7 +286,9 @@ function Get-JoinOptionValueCompletions {
             $completion = if ($entry.ContainsKey('Quoted')) {
                 $entry.Quoted
             } elseif ($entry.Text -match '^<.*>$') {
-                $quote + $entry.Text + $quote
+                # A bare '<field>' would be redirection; the placeholder goes in as a quoted literal to edit.
+                $placeholderQuote = if ($quote) { $quote } else { "'" }
+                $placeholderQuote + $entry.Text + $placeholderQuote
             } else {
                 # Separators such as ';', ',' and '|' end or split the argument when left bare.
                 ConvertTo-JoinQuotedValue -Value $entry.Text -QuoteChar $quote
@@ -294,6 +297,14 @@ function Get-JoinOptionValueCompletions {
             New-JoinCompletionResult -CompletionText ($attached + $completion) -ListItemText $display -ResultType 'ParameterValue' -ToolTip $entry.Tip
         }
     )
+
+    if ($results.Count -eq 0) {
+        # The slot belongs to the option even when nothing matches: echo the typed word so
+        # PowerShell's filename fallback does not offer a file where a value is required.
+        return @(New-JoinCompletionResult -CompletionText $CurrentWord -ListItemText $CurrentWord -ResultType 'ParameterValue' -ToolTip ('No listed value for {0} matches.' -f $option))
+    }
+
+    $results
 }
 
 function Complete-JoinShortFlagCluster {
@@ -351,15 +362,38 @@ function Complete-Join {
         Get-JoinCurrentToken -Line $commandAst.ToString() -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
     }
 
-    $tokensBeforeCurrent = @(
-        foreach ($element in ($commandAst.CommandElements | Select-Object -Skip 1)) {
-            if ($element.Extent.EndOffset -lt $cursorPosition) {
-                $element.Extent.Text
-            }
+    # A settled '--' that is not itself an option's value ends option parsing: later
+    # words are FILE operands only. The option left waiting for a value owns the slot.
+    $valueOptions = Get-JoinOptionValueTable
+    $terminated = $false
+    $pendingOption = $null
+    foreach ($element in ($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $cursorPosition) {
+            break
         }
-    )
 
-    $optionValues = @(Get-JoinOptionValueCompletions -TokensBeforeCurrent $tokensBeforeCurrent -CurrentWord $currentWord)
+        $value = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($pendingOption) {
+            $pendingOption = $null
+        } elseif ($value -ceq '--') {
+            $terminated = $true
+            break
+        } elseif ($valueOptions.ContainsKey($value)) {
+            $pendingOption = $value
+        } elseif ($value -cmatch '^-[iz]+(?<option>[A-Za-z0-9])$' -and $valueOptions.ContainsKey('-' + $Matches['option'])) {
+            $pendingOption = '-' + $Matches['option']
+        }
+    }
+
+    if ($terminated) {
+        if ([string]::IsNullOrEmpty($currentWord)) {
+            return @()
+        }
+
+        return Get-JoinPathCompletions -InputPath $currentWord
+    }
+
+    $optionValues = @(Get-JoinOptionValueCompletions -PendingOption $pendingOption -CurrentWord $currentWord)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
