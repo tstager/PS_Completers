@@ -85,19 +85,23 @@ function New-Sha384sumCompletionResult {
 }
 
 function ConvertFrom-Sha384sumTypedWord {
-    # Splits the word typed so far into its value and the opening quote the user
-    # typed ('' when bare), undoing that quote style's escapes.
+    # Splits the word typed so far into its value and the kind of opening quote the user
+    # typed ('' when bare, else ' or "). PowerShell reads U+2018-U+201B as single quotes and
+    # U+201C-U+201E as double quotes, so the tokenizer drops either kind and undoes its escapes.
     param([string]$Text)
 
     $quote = ''
-    if ($Text.StartsWith("'") -or $Text.StartsWith('"')) {
-        $quote = $Text.Substring(0, 1)
-        $Text = $Text.Substring(1)
-        if ($Text.EndsWith($quote)) {
-            $Text = $Text.Substring(0, $Text.Length - 1)
-        }
+    if ($Text -match '^[''\u2018-\u201B]') {
+        $quote = "'"
+    } elseif ($Text -match '^["\u201C-\u201E]') {
+        $quote = '"'
+    }
 
-        $Text = if ($quote -eq "'") { $Text.Replace("''", "'") } else { $Text -replace '`(.)', '$1' }
+    if ($quote) {
+        $tokens = $null
+        $parseErrors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$tokens, [ref]$parseErrors)
+        $Text = [string]$tokens[0].Value
     }
 
     [pscustomobject]@{ Value = $Text; Quote = $quote }
@@ -196,6 +200,12 @@ function Get-Sha384sumPathCompletions {
             Join-Path -Path $parent -ChildPath $item.Name
         }
 
+        # A bare name starting with a dash would parse as a parameter (and, after '--', it is
+        # still a file): anchor it to the current directory as PowerShell's file completion does.
+        if ($bareNames -and $pathText -match '^[-\u2013-\u2015]') {
+            $pathText = '.' + [System.IO.Path]::DirectorySeparatorChar + $pathText
+        }
+
         if ($item.PSIsContainer -and -not $pathText.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
             $pathText += [System.IO.Path]::DirectorySeparatorChar
         }
@@ -226,6 +236,55 @@ function Get-Sha384sumOptionDescription {
     'Option for sha384sum.'
 }
 
+function Test-Sha384sumCheckMode {
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    # True when another word on the line selects verify mode: -c, a short cluster containing c,
+    # or --check and its unambiguous abbreviations (--c, --ch, ...). Words after '--' are files.
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($CursorPosition -ge $element.Extent.StartOffset -and $CursorPosition -le $element.Extent.EndOffset) {
+            continue
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($text -ceq '--') {
+            break
+        }
+
+        if (($text -cmatch '^-[A-Za-z]+$' -and $text.Contains('c')) -or ($text.Length -ge 3 -and '--check'.StartsWith($text, [System.StringComparison]::Ordinal))) {
+            return $true
+        }
+    }
+
+    $false
+}
+
+function Test-Sha384sumTerminated {
+    # True when a committed '--' among the elements strictly left of the cursor word ended
+    # option parsing (sha384sum has no option that takes a value).
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        # Read by the value sha384sum receives: '--', "--" and `-- are the bare spelling.
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($text -ceq '--') {
+            return $true
+        }
+    }
+
+    $false
+}
+
 function Complete-Sha384sum {
     param(
         [string]$wordToComplete,
@@ -239,10 +298,13 @@ function Complete-Sha384sum {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    # After a committed '--' every word is a FILE operand, never an option.
+    if ($currentWord.StartsWith('-') -and -not (Test-Sha384sumTerminated -CommandAst $commandAst -CursorPosition $cursorPosition)) {
+        # Verify mode rejects the hash-output options, so they are not offered there.
+        $excluded = if (Test-Sha384sumCheckMode -CommandAst $commandAst -CursorPosition $cursorPosition) { @('-c', '--check', '--tag', '-z', '--zero', '-b', '--binary', '-t', '--text') } else { @() }
         return @(
             foreach ($option in Get-Sha384sumCompletionOptions) {
-                if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
+                if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal) -and $option -cnotin $excluded) {
                     New-Sha384sumCompletionResult -CompletionText $option -ListItemText $option -ResultType 'ParameterName' -ToolTip (Get-Sha384sumOptionDescription -Option $option)
                 }
             }
