@@ -42,6 +42,7 @@ function Get-WcCompletionCatalog {
 
     $script:WcCompletionCatalog = @{
         Initialized   = $false
+        RetryAt       = [datetime]::MinValue
         CommandName   = $null
         Options       = @()
         OptionByToken = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
@@ -57,27 +58,81 @@ function Resolve-WcCommandName {
         return $catalog.CommandName
     }
 
-    $command = Get-Command -Name wc.exe, wc -ErrorAction Ignore | Select-Object -First 1
+    $command = Get-Command -Name wc.exe, wc -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($command) {
-        $catalog.CommandName = if ($command.Source) { $command.Source } else { $command.Name }
+        $catalog.CommandName = $command.Path
     }
 
     $catalog.CommandName
 }
 
 function Invoke-WcCapture {
-    param([string[]]$Arguments)
+    # Runs the resolved wc with stdin closed. One deadline covers both the end of the output
+    # (a descendant holding the pipe open counts) and the exit; output goes into a fixed-size
+    # buffer, so a write past the cap faults the copy instead of growing memory. A tool that
+    # fails, hangs or floods yields no lines (its process tree is then killed).
+    param(
+        [string[]]$Arguments,
+        [int]$TimeoutMs = 3000,
+        [int]$MaximumBytes = 256KB
+    )
 
     $commandName = Resolve-WcCommandName
     if (-not $commandName) {
         return @()
     }
 
+    $text = $null
+    $started = $false
+    $errorCountBefore = $Error.Count
+    $process = [System.Diagnostics.Process]::new()
+    $bytes = [byte[]]::new($MaximumBytes)
+    $buffer = [System.IO.MemoryStream]::new($bytes, $true)
     try {
-        @(& $commandName @Arguments 2>$null | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' })
+        $process.StartInfo = [System.Diagnostics.ProcessStartInfo]::new($commandName)
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardInput = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        foreach ($argument in @($Arguments)) {
+            [void]$process.StartInfo.ArgumentList.Add($argument)
+        }
+
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $started = $process.Start()
+        $process.StandardInput.Close()
+        $copy = $process.StandardOutput.BaseStream.CopyToAsync($buffer)
+        [void]$process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        if ($copy.Wait($TimeoutMs) -and
+            $process.WaitForExit([int][math]::Max(0, $TimeoutMs - $clock.ElapsedMilliseconds))) {
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes, 0, [int]$buffer.Position)
+        }
     } catch {
-        @()
+        $text = $null
+    } finally {
+        if ($started) {
+            try {
+                if (-not $process.HasExited) {
+                    $process.Kill($true)
+                }
+            } catch {
+                $text = $null
+            }
+        }
+
+        $process.Dispose()
+        $buffer.Dispose()
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
     }
+
+    if ($null -eq $text) {
+        return @()
+    }
+
+    @(($text -replace '\e\[[0-9;?]*[ -/]*[@-~]', '') -split '\r?\n')
 }
 
 function Remove-WcOuterQuotes {
@@ -159,6 +214,24 @@ function Get-WcCurrentToken {
         $extent = $element.Extent
         if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
             return $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Get-WcCurrentElementText {
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    # The whole element under the cursor, as typed: the engine replaces all of it, so an
+    # echo of the typed word must be this text, not the part left of the cursor.
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            return $extent.Text
         }
     }
 
@@ -318,12 +391,15 @@ function Add-WcOptionSpec {
 }
 
 function Initialize-WcCompletionCatalog {
+    # Initialized means help yielded at least one option. A missing tool, a failed or hung
+    # capture, or help with no option rows is retried once RetryAt has passed, not never.
     $catalog = Get-WcCompletionCatalog
-    if ($catalog.Initialized) {
+    if ($catalog.Initialized -or [datetime]::UtcNow -lt $catalog.RetryAt) {
         return
     }
 
-    $helpLines = Invoke-WcCapture -Arguments @('--help')
+    $catalog.RetryAt = [datetime]::UtcNow.AddSeconds(60)
+    $helpLines = @(Invoke-WcCapture -Arguments @('--help'))
     $currentKeys = @()
 
     foreach ($line in @($helpLines)) {
@@ -364,7 +440,7 @@ function Initialize-WcCompletionCatalog {
         }
     }
 
-    $catalog.Initialized = $true
+    $catalog.Initialized = @($catalog.Options).Count -gt 0
 }
 
 function Get-WcPathCompletions {
@@ -446,26 +522,10 @@ function Get-WcEnumValueResults {
     }
 }
 
-function Get-WcEnumOrLiteralValueResults {
-    param(
-        [string[]]$Values,
-        [string]$CurrentValue,
-        [string]$Placeholder,
-        [string]$ToolTip,
-        [string]$Prefix = ''
-    )
-
-    $results = @(Get-WcEnumValueResults -Values $Values -CurrentValue $CurrentValue -ToolTip $ToolTip -Prefix $Prefix)
-    if ($results.Count -gt 0) {
-        return $results
-    }
-
-    New-WcLiteralValueResults -CurrentValue $CurrentValue -Placeholder $Placeholder -ToolTip $ToolTip -Prefix $Prefix
-}
-
 function Get-WcPathValueResults {
     param(
         [string]$CurrentValue,
+        [string]$EchoValue,
         [string]$Placeholder,
         [string]$ToolTip,
         [string]$Prefix = '',
@@ -488,13 +548,16 @@ function Get-WcPathValueResults {
         return @($results.ToArray())
     }
 
-    New-WcLiteralValueResults -CurrentValue $typedValue -Placeholder $Placeholder -ToolTip $ToolTip -Prefix $Prefix
+    New-WcLiteralValueResults -CurrentValue $EchoValue -Placeholder $Placeholder -ToolTip $ToolTip -Prefix $Prefix
 }
 
 function Get-WcValueCompletions {
+    # CurrentValue is the typed value left of the cursor and is matched as a prefix;
+    # EchoValue is the whole typed value, inserted unchanged when nothing matches.
     param(
         [pscustomobject]$OptionSpec,
         [string]$CurrentValue,
+        [string]$EchoValue,
         [string]$Prefix = ''
     )
 
@@ -504,13 +567,20 @@ function Get-WcValueCompletions {
 
     switch ($OptionSpec.ValueKind) {
         'Total' {
-            return @(Get-WcEnumOrLiteralValueResults -Values $catalog.TotalValues -CurrentValue (ConvertFrom-WcTypedWord -Value $typedValue) -Placeholder '<when>' -ToolTip $toolTip -Prefix $Prefix)
+            # Match the decoded value, but a miss echoes the word exactly as typed: the
+            # decoded text of 'two words' would insert as two arguments.
+            $results = @(Get-WcEnumValueResults -Values $catalog.TotalValues -CurrentValue (ConvertFrom-WcTypedWord -Value $typedValue) -ToolTip $toolTip -Prefix $Prefix)
+            if ($results.Count -gt 0) {
+                return $results
+            }
+
+            return @(New-WcLiteralValueResults -CurrentValue $EchoValue -Placeholder '<when>' -ToolTip $toolTip -Prefix $Prefix)
         }
         'FilesFrom' {
-            return @(Get-WcPathValueResults -CurrentValue $typedValue -Placeholder '<F>' -ToolTip $toolTip -Prefix $Prefix -AllowStdinSentinel)
+            return @(Get-WcPathValueResults -CurrentValue $typedValue -EchoValue $EchoValue -Placeholder '<F>' -ToolTip $toolTip -Prefix $Prefix -AllowStdinSentinel)
         }
         default {
-            return New-WcLiteralValueResults -CurrentValue $typedValue -Placeholder '<value>' -ToolTip $toolTip -Prefix $Prefix
+            return New-WcLiteralValueResults -CurrentValue $EchoValue -Placeholder '<value>' -ToolTip $toolTip -Prefix $Prefix
         }
     }
 }
@@ -623,18 +693,17 @@ function Get-WcOptionCompletions {
 }
 
 function Get-WcPositionalCompletions {
-    param([string]$CurrentWord)
+    param(
+        [string]$CurrentWord,
+        [string]$EchoWord
+    )
 
     # wc operands are uniformly file paths; the stdin `-` sentinel is also valid here.
-    @(Get-WcPathValueResults -CurrentValue $CurrentWord -Placeholder '<file>' -ToolTip 'File to count (or - for standard input).' -AllowStdinSentinel)
+    @(Get-WcPathValueResults -CurrentValue $CurrentWord -EchoValue $EchoWord -Placeholder '<file>' -ToolTip 'File to count (or - for standard input).' -AllowStdinSentinel)
 }
 
 Register-ArgumentCompleter -Native -CommandName 'wc', 'wc.exe' -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-
-    if ($wordToComplete -isnot [string]) {
-        $wordToComplete = [string]$wordToComplete
-    }
 
     Initialize-WcCompletionCatalog
     $catalog = Get-WcCompletionCatalog
@@ -642,27 +711,35 @@ Register-ArgumentCompleter -Native -CommandName 'wc', 'wc.exe' -ScriptBlock {
     # A cursor on a fresh token after trailing whitespace sits in no element, so the
     # current token is empty and terminal/positional routing runs.
     $currentToken = Get-WcCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $currentElementText = Get-WcCurrentElementText -CommandAst $commandAst -CursorPosition $cursorPosition
     $tokensBeforeCurrent = Get-WcArgumentTokens -CommandAst $commandAst -CursorPosition $cursorPosition
     $context = Get-WcCompletionContext -TokensBeforeCurrent $tokensBeforeCurrent
 
+    # A pending separate value comes first (`--files0-from --total=a` is a file name), and
+    # after a settled `--` every word is a FILE: no option names, no attached values.
+    if ($context.PendingOption) {
+        return @(Get-WcValueCompletions -OptionSpec $context.PendingOption -CurrentValue $currentToken -EchoValue $currentElementText)
+    }
+
+    if ($context.EndOfOptions) {
+        return @(Get-WcPositionalCompletions -CurrentWord $currentToken -EchoWord $currentElementText)
+    }
+
     if ($currentToken -match '^(--[^=]+)=(.*)$') {
+        $attachedPrefix = $matches[1] + '='
         $optionKey = Get-WcCanonicalOptionKey -Token $matches[1]
         $valuePrefix = $matches[2]
         if ($catalog.OptionByToken.ContainsKey($optionKey)) {
             $optionSpec = $catalog.OptionByToken[$optionKey]
             if ($optionSpec.ValueKind) {
-                return @(Get-WcValueCompletions -OptionSpec $optionSpec -CurrentValue $valuePrefix -Prefix ($matches[1] + '='))
+                return @(Get-WcValueCompletions -OptionSpec $optionSpec -CurrentValue $valuePrefix -EchoValue $currentElementText.Substring($attachedPrefix.Length) -Prefix $attachedPrefix)
             }
         }
     }
 
-    if ($context.PendingOption) {
-        return @(Get-WcValueCompletions -OptionSpec $context.PendingOption -CurrentValue $currentToken)
-    }
-
     if ($currentToken.StartsWith('-')) {
-        return @(Get-WcOptionCompletions -CurrentWord $wordToComplete)
+        return @(Get-WcOptionCompletions -CurrentWord $currentToken)
     }
 
-    @(Get-WcPositionalCompletions -CurrentWord $currentToken)
+    @(Get-WcPositionalCompletions -CurrentWord $currentToken -EchoWord $currentElementText)
 }
