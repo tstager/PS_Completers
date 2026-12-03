@@ -144,61 +144,6 @@ function Get-OdCurrentToken {
     ''
 }
 
-function Get-OdPreviousToken {
-    param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
-    )
-
-    $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-    if ($elements.Count -le 1) {
-        return $null
-    }
-
-    if ([string]::IsNullOrEmpty($CurrentWord)) {
-        return $elements[-1]
-    }
-
-    if ($elements[-1] -eq $CurrentWord) {
-        return $elements[-2]
-    }
-
-    return $elements[-1]
-}
-
-function Get-OdValueCompletions {
-    param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
-    )
-
-    $previousToken = Get-OdPreviousToken -commandAst $commandAst -CurrentWord $CurrentWord
-    if ($null -eq $previousToken) {
-        return @()
-    }
-
-    switch ($previousToken) {
-        '--address-radix' { return @(
-            New-OdCompletionResult -CompletionText 'd' -ListItemText 'd' -ResultType 'ParameterValue' -ToolTip 'Decimal address radix.'
-            New-OdCompletionResult -CompletionText 'o' -ListItemText 'o' -ResultType 'ParameterValue' -ToolTip 'Octal address radix.'
-            New-OdCompletionResult -CompletionText 'x' -ListItemText 'x' -ResultType 'ParameterValue' -ToolTip 'Hexadecimal address radix.'
-        ) }
-        '--format' { return @(
-            New-OdCompletionResult -CompletionText 'd' -ListItemText 'd' -ResultType 'ParameterValue' -ToolTip 'Decimal output.'
-            New-OdCompletionResult -CompletionText 'o' -ListItemText 'o' -ResultType 'ParameterValue' -ToolTip 'Octal output.'
-            New-OdCompletionResult -CompletionText 'x' -ListItemText 'x' -ResultType 'ParameterValue' -ToolTip 'Hex output.'
-        ) }
-        '--skip-bytes' { return @(
-            New-OdCompletionResult -CompletionText '<bytes>' -ListItemText '<bytes>' -ResultType 'ParameterValue' -ToolTip 'Number of bytes to skip.'
-        ) }
-        '--read-bytes' { return @(
-            New-OdCompletionResult -CompletionText '<bytes>' -ListItemText '<bytes>' -ResultType 'ParameterValue' -ToolTip 'Number of bytes to read.'
-        ) }
-    }
-
-    return @()
-}
-
 function Get-OdPathCompletions {
     param(
         [string]$InputPath,
@@ -242,16 +187,52 @@ function Get-OdPathCompletions {
     }
 }
 
+function Get-OdPendingOption {
+    # The option whose separate value the cursor word is, read only from arguments that end
+    # before the cursor so text right of the cursor never changes the slot.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    # -w, --width and --strings take an optional value that od only reads when attached
+    # (-w32, --width=32, --strings=3), so the next word is never their value.
+    $separateValueOptions = @('-A', '--address-radix', '-t', '--format', '--endian', '-j', '--skip-bytes', '-N', '--read-bytes', '-S')
+    $pending = $null
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $word = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($null -ne $pending) {
+            $pending = $null
+        } elseif ($separateValueOptions -ccontains $word) {
+            $pending = $word
+        }
+    }
+
+    $pending
+}
+
 function Get-OdOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
+        [string]$PendingOption,
         [string]$CurrentWord
     )
+
+    # A quote opened before the option (`'-tx`) wraps the whole word; decode it to match.
+    $wordQuote = ''
+    if ($CurrentWord -match '^[''"\u2018-\u201E]') {
+        $wordQuote = $CurrentWord.Substring(0, 1)
+        $CurrentWord = ConvertFrom-OdTypedWord -Value $CurrentWord
+    }
 
     $option = $null
     $prefix = $CurrentWord
     $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+    if ($CurrentWord -match '^(?<option>--[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+        # Only long options take `=`; a short `-A=d` would hand od the value `=d`.
         $option = $Matches['option']
         $prefix = $Matches['value']
         $attached = $option + '='
@@ -261,24 +242,18 @@ function Get-OdOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = '-' + $Matches['flags'] + $Matches['option']
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
-
-        # -w, --width and --strings take an optional value that od only reads when attached
-        # (-w32, --width=32, --strings=3), so the next word is never their value.
-        if ($option -cin @('-w', '--width', '--strings')) {
-            $option = $null
-        }
+        $option = $PendingOption
     }
 
     if ([string]::IsNullOrEmpty($option)) {
         return @()
+    }
+
+    # A quote opened at the value (`--format='x`, `-A 'd`) wraps only the value.
+    $valueQuote = ''
+    if (-not $wordQuote -and $prefix -match '^[''"\u2018-\u201E]') {
+        $valueQuote = $prefix.Substring(0, 1)
+        $prefix = ConvertFrom-OdTypedWord -Value $prefix
     }
 
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
@@ -387,7 +362,15 @@ function Get-OdOptionValueCompletions {
     @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-OdCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                $completionText = if ($wordQuote) {
+                    ConvertTo-OdQuotedValue -Value ($attached + $entry.Text) -QuoteChar $wordQuote
+                } elseif ($valueQuote) {
+                    $attached + (ConvertTo-OdQuotedValue -Value $entry.Text -QuoteChar $valueQuote)
+                } else {
+                    $attached + $entry.Text
+                }
+
+                New-OdCompletionResult -CompletionText $completionText -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
@@ -413,17 +396,13 @@ function Complete-Od {
 
     $currentWord = Get-OdCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-OdOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    $pendingOption = Get-OdPendingOption -CommandAst $commandAst -CursorPosition $cursorPosition
+    $optionValues = @(Get-OdOptionValueCompletions -PendingOption $pendingOption -CurrentWord $currentWord)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
-        $valueCompletions = @(Get-OdValueCompletions -commandAst $commandAst -CurrentWord $wordToComplete)
-        if ($valueCompletions.Count -gt 0) {
-            return $valueCompletions
-        }
-
         return @()
     }
 
