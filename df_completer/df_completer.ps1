@@ -188,9 +188,47 @@ function Get-DfPathCompletions {
     }
 }
 
+function Get-DfCommandState {
+    # Settled state from the elements strictly left of the active word: the predecessor,
+    # and whether a '--' that is not a pending option's value has ended the options.
+    # Each element is read by the value df receives: a constant string (either quote
+    # style, backtick escapes) is decoded; anything that would need evaluating keeps its source text.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $separateValueOptions = @('-B', '--block-size', '-t', '--type', '-x', '--exclude-type')
+    $previous = $null
+    $pendingValue = $false
+    $endOfOptions = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        $previous = $text
+        if ($pendingValue) {
+            $pendingValue = $false
+        } elseif (-not $endOfOptions) {
+            if ($text -eq '--') {
+                $endOfOptions = $true
+            } else {
+                $pendingValue = $separateValueOptions -ccontains $text
+            }
+        }
+    }
+
+    [pscustomobject]@{
+        Previous     = $previous
+        EndOfOptions = $endOfOptions
+    }
+}
+
 function Get-DfOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
+        [AllowNull()][string]$Previous,
         [string]$CurrentWord,
         [string]$WordToComplete
     )
@@ -198,7 +236,8 @@ function Get-DfOptionValueCompletions {
     $option = $null
     $prefix = $CurrentWord
     $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+    # '=' separates an attached value only for long options; in '-B=M' it is part of the value.
+    if ($CurrentWord -match '^(?<option>--[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
         $option = $Matches['option']
         $prefix = $Matches['value']
         $attached = $option + '='
@@ -208,14 +247,7 @@ function Get-DfOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
+        $option = $Previous
 
         # --output[=FIELD_LIST] takes its argument only attached; a separate word is an operand.
         if ($option -ceq '--output') {
@@ -360,16 +392,19 @@ function Complete-Df {
 
     $currentWord = Get-DfCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-DfOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -WordToComplete $wordToComplete)
-    if ($optionValues.Count -gt 0) {
-        return $optionValues
+    $state = Get-DfCommandState -CommandAst $commandAst -CursorPosition $cursorPosition
+    if (-not $state.EndOfOptions) {
+        $optionValues = @(Get-DfOptionValueCompletions -Previous $state.Previous -CurrentWord $currentWord -WordToComplete $wordToComplete)
+        if ($optionValues.Count -gt 0) {
+            return $optionValues
+        }
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if (-not $state.EndOfOptions -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-DfCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
