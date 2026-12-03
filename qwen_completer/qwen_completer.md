@@ -144,10 +144,14 @@ Context flags without a hand-written description show their kind in the tooltip
 | --- | --- |
 | Enum flags | Offers the known choices |
 | Path flags (`--telemetry-outfile` · `--mcp-config` · `--json-file` · `--input-file`) | `CompleteFilename` |
-| Dir flags (`--openai-logging-dir` · `--include-directories` · `--add-dir`) | `CompleteFilename` (file system, user filters) |
+| Dir flags (`--openai-logging-dir` · `--include-directories` · `--add-dir`) | `CompleteFilename` filtered to directories (`ProviderContainer`) in both the separate and the `--flag=` form; with no matching directory the typed word is echoed so files are never offered. Quotes and backtick escapes in the typed word are decoded first (`` Sub` t `` finds `Sub two`); a word with a variable (`$HOME\.ag`, `"$env:USERPROFILE\x`) is left to PowerShell's own completion, which expands it |
 | Number flags (`--max-session-turns` · `--json-fd` · `--max-tool-calls` · `--max-subagent-depth`) | `<n>` placeholder to suppress filesystem fallback |
 | A word starting with `-` after a value flag | Completed as a flag, matching yargs (only a negative number is taken as a value) |
 | String / array flags | `<value>` placeholder to suppress filesystem fallback |
+
+A placeholder (`<value>`, `<n>`, `<name>`, ...) is menu text only: `<` is a
+redirection to PowerShell, so accepting one inserts an empty quoted argument
+(`''`) to type the value into.
 
 ### Positional completion
 
