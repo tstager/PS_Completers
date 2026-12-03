@@ -53,16 +53,21 @@ function New-WhereCompletionResult {
     param(
         [string]$CompletionText,
         [string]$ResultType,
-        [string]$ToolTip
+        [string]$ToolTip,
+        [string]$ListItemText
     )
 
     if ([string]::IsNullOrWhiteSpace($ToolTip)) {
         $ToolTip = $CompletionText
     }
 
+    if ([string]::IsNullOrWhiteSpace($ListItemText)) {
+        $ListItemText = $CompletionText
+    }
+
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
-        $CompletionText,
+        $ListItemText,
         $ResultType,
         $ToolTip
     )
@@ -112,25 +117,104 @@ function Get-WhereExpectedValueOption {
     $null
 }
 
-function ConvertTo-WhereQuotedText {
-    param(
-        [string]$Text,
-        [bool]$AlwaysQuote
-    )
+function Get-WhereTypedQuote {
+    # The quote style the user opened the word with ('' when bare). PowerShell reads the
+    # typographic quotes U+2018-U+201B as ' and U+201C-U+201E as ".
+    param([string]$Value)
 
-    if (($AlwaysQuote -or $Text -match '\s') -and -not ($Text.StartsWith('"') -and $Text.EndsWith('"'))) {
-        return '"' + $Text + '"'
+    if ($Value -match '^[''\u2018-\u201B]') {
+        return "'"
     }
 
-    $Text
+    if ($Value -match '^["\u201C-\u201E]') {
+        return '"'
+    }
+
+    ''
+}
+
+function ConvertFrom-WhereTypedWord {
+    # The value of a typed word: the tokenizer drops its quotes and undoes that quote
+    # style's escapes, even while the quote is unterminated. A bare word is kept as typed.
+    param([string]$Value)
+
+    if ([string]::IsNullOrEmpty($Value) -or -not (Get-WhereTypedQuote -Value $Value)) {
+        return [string]$Value
+    }
+
+    $tokens = $null
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens.Count -gt 0 -and $tokens[0] -is [System.Management.Automation.Language.StringToken]) {
+        return $tokens[0].Value
+    }
+
+    $Value.Substring(1)
+}
+
+function ConvertTo-WhereQuotedText {
+    # Renders a discovered name as one literal PowerShell argument: bare only when it holds
+    # no whitespace or argument-mode metacharacter (; | & $ ` # @ , ( ) { } < > quotes,
+    # typographic quotes included), otherwise in the quote the user typed (single by
+    # default). Inside single quotes every single-quote character is doubled; inside double
+    # quotes ` " $ and the typographic double quotes are backtick-escaped, so nothing expands.
+    param(
+        [string]$Text,
+        [string]$Quote = ''
+    )
+
+    if ([string]::IsNullOrEmpty($Text)) {
+        return $Text
+    }
+
+    if (-not $Quote) {
+        if ($Text -notmatch '[\s{}();,|&<>''"`$@#\u2018-\u201E]' -and $Text -notmatch '^[-\u2013-\u2015]') {
+            return $Text
+        }
+
+        $Quote = "'"
+    }
+
+    if ($Quote -eq "'") {
+        return "'" + ($Text -replace '([''\u2018-\u201B])', '$1$1') + "'"
+    }
+
+    '"' + ($Text -replace '([`"$\u201C-\u201E])', '`$1') + '"'
+}
+
+function Test-WhereLocalDirectory {
+    # PATH entries naming a share (\\server\share, //server/share) or a mapped network drive
+    # are rejected from the text and the drive type alone, before any filesystem call.
+    param([string]$Directory)
+
+    if ($Directory -match '^[\\/]{2}') {
+        return $false
+    }
+
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath($Directory)
+    } catch {
+        return $false
+    }
+
+    if ($fullPath -notmatch '^[A-Za-z]:') {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($fullPath.Substring(0, 1)).DriveType -ne [System.IO.DriveType]::Network
 }
 
 function Get-WherePathCompletions {
-    param([string]$InputPath)
+    # InputPath is the typed word left of the cursor and is matched as a prefix; TypedWord
+    # is the whole word, kept unchanged when no directory matches.
+    param(
+        [string]$InputPath,
+        [string]$TypedWord
+    )
 
     # /R takes a directory; keep whatever prefix the user typed (relative stays relative, C:\ stays C:\).
-    $alwaysQuote = -not [string]::IsNullOrEmpty($InputPath) -and $InputPath.StartsWith('"')
-    $cleanInput = if ([string]::IsNullOrWhiteSpace($InputPath)) { '' } else { $InputPath.Trim('"') }
+    $quote = Get-WhereTypedQuote -Value $InputPath
+    $cleanInput = ConvertFrom-WhereTypedWord -Value $InputPath
 
     $separatorIndex = $cleanInput.LastIndexOfAny([char[]]@('\', '/'))
     if ($separatorIndex -ge 0) {
@@ -144,17 +228,39 @@ function Get-WherePathCompletions {
     $parent = if ([string]::IsNullOrEmpty($parentText)) { '.' } else { $parentText }
     $pattern = [System.Management.Automation.WildcardPattern]::Escape($leaf) + '*'
 
-    $directories = @(Get-ChildItem -LiteralPath $parent -Directory -ErrorAction Ignore |
-        Where-Object { $_.Name -like $pattern } |
-        Sort-Object -Property Name)
+    # Only a local filesystem parent is listed: a share or mapped network drive, typed or
+    # reached through the current location, is rejected before any filesystem call.
+    $provider = $null
+    $drive = $null
+    $parentPath = $null
+    if ($parent -notmatch '^[\\/]{2}') {
+        try {
+            $parentPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($parent, [ref]$provider, [ref]$drive)
+        } catch {
+            $parentPath = $null
+        }
+    }
+
+    $directories = @()
+    if ($parentPath -and $provider.Name -eq 'FileSystem' -and (Test-WhereLocalDirectory -Directory $parentPath)) {
+        $directories = @(Get-ChildItem -LiteralPath $parent -Directory -ErrorAction Ignore |
+            Where-Object { $_.Name -like $pattern } |
+            Sort-Object -Property Name)
+    }
 
     if ($directories.Count -eq 0) {
-        return @(New-WhereCompletionResult -CompletionText '<directory>' -ResultType 'ParameterValue' -ToolTip 'Directory to start the recursive search from.')
+        # <directory> is menu text only: accepting it keeps the typed word unchanged. An
+        # empty slot gets no result.
+        if (-not [string]::IsNullOrEmpty($TypedWord)) {
+            New-WhereCompletionResult -CompletionText $TypedWord -ListItemText '<directory>' -ResultType 'ParameterValue' -ToolTip 'Directory to start the recursive search from.'
+        }
+
+        return
     }
 
     foreach ($directory in $directories) {
         $completionText = $parentText + $directory.Name + [System.IO.Path]::DirectorySeparatorChar
-        New-WhereCompletionResult -CompletionText (ConvertTo-WhereQuotedText -Text $completionText -AlwaysQuote $alwaysQuote) -ResultType 'ParameterValue' -ToolTip $directory.FullName
+        New-WhereCompletionResult -CompletionText (ConvertTo-WhereQuotedText -Text $completionText -Quote $quote) -ListItemText $completionText -ResultType 'ParameterValue' -ToolTip $directory.FullName
     }
 }
 
@@ -171,9 +277,10 @@ function Get-WherePathExtensionList {
 }
 
 function Get-WhereExecutableNameList {
-    # Names where.exe can resolve: files on %PATH% whose extension is in %PATHEXT%, cached per PATH value.
+    # Names where.exe can resolve: files on %PATH% whose extension is in %PATHEXT%, cached per
+    # PATH value (an empty list too). Network entries are skipped before any filesystem call.
     $pathValue = [string]$env:PATH
-    if ($script:WhereCompletionCatalog.ExecutablePath -eq $pathValue -and $script:WhereCompletionCatalog.Executables.Count -gt 0) {
+    if ($script:WhereCompletionCatalog.ExecutablePath -ceq $pathValue) {
         return $script:WhereCompletionCatalog.Executables
     }
 
@@ -181,7 +288,7 @@ function Get-WhereExecutableNameList {
     $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in @($pathValue.Split(';'))) {
         $directory = [System.Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
-        if ([string]::IsNullOrWhiteSpace($directory) -or -not [System.IO.Directory]::Exists($directory)) {
+        if ([string]::IsNullOrWhiteSpace($directory) -or -not (Test-WhereLocalDirectory -Directory $directory) -or -not [System.IO.Directory]::Exists($directory)) {
             continue
         }
 
@@ -205,7 +312,8 @@ function Get-WhereExecutableNameList {
 function Get-WhereOperandCompletion {
     param([string]$CurrentWord)
 
-    $cleanWord = if ([string]::IsNullOrEmpty($CurrentWord)) { '' } else { $CurrentWord.Trim('"') }
+    $cleanWord = ConvertFrom-WhereTypedWord -Value $CurrentWord
+    $quote = Get-WhereTypedQuote -Value $CurrentWord
 
     # "$env:pattern", "path:pattern" and explicit paths are left to PowerShell's own completion.
     if ($cleanWord -match '[\\/:$]') {
@@ -225,7 +333,7 @@ function Get-WhereOperandCompletion {
     if (-not [string]::IsNullOrEmpty($cleanWord) -and -not $cleanWord.StartsWith('*')) {
         foreach ($name in Get-WhereExecutableNameList) {
             if ($name.StartsWith($cleanWord, [System.StringComparison]::OrdinalIgnoreCase)) {
-                [void]$results.Add((New-WhereCompletionResult -CompletionText $name -ResultType 'ParameterValue' -ToolTip 'Executable found on %PATH%.'))
+                [void]$results.Add((New-WhereCompletionResult -CompletionText (ConvertTo-WhereQuotedText -Text $name -Quote $quote) -ListItemText $name -ResultType 'ParameterValue' -ToolTip 'Executable found on %PATH%.'))
             }
         }
     }
@@ -283,27 +391,42 @@ function Complete-Where {
 
     Initialize-WhereCompletion
 
-    $allTokens = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-    $tokens = @($allTokens | Select-Object -Skip 1)
     $line = $commandAst.ToString()
     $currentWord = if ([string]::IsNullOrWhiteSpace($wordToComplete)) {
         Get-WhereCurrentToken -Line $line -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
     } else {
         $wordToComplete
     }
-    $hasTrailingSpace = [string]::IsNullOrEmpty($wordToComplete)
 
-    if ($hasTrailingSpace) {
-        $tokensBeforeCurrent = @($tokens)
-    } elseif ($tokens.Count -gt 1) {
-        $tokensBeforeCurrent = @($tokens | Select-Object -First ($tokens.Count - 1))
-    } else {
-        $tokensBeforeCurrent = @()
-    }
+    # Settled words are the elements that end before the active word, located by extent;
+    # a later pattern right of the cursor (`/R Te| *.exe`) never shifts the predecessor.
+    $tokensBeforeCurrent = @(
+        foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+            if ($element.Extent.EndOffset -lt $cursorPosition) {
+                $element.Extent.Text
+            }
+        }
+    )
 
     $expectedValueOption = Get-WhereExpectedValueOption -TokensBeforeCurrent $tokensBeforeCurrent
     if ($expectedValueOption -and ($script:WhereCompletionCatalog.PathOptions -contains $expectedValueOption)) {
-        return @(Get-WherePathCompletions -InputPath $currentWord)
+        # PowerShell replaces the whole word under the cursor, so text kept unchanged is the
+        # whole word, including any part right of the cursor.
+        $typedWord = ''
+        foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+            if ($element.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $element.Extent.EndOffset) {
+                $typedWord = $element.Extent.Text
+            }
+        }
+
+        $directoryResults = @(Get-WherePathCompletions -InputPath $currentWord -TypedWord $typedWord)
+        if ($directoryResults.Count -eq 0 -and $PSVersionTable.PSVersion -ge [version]'7.7') {
+            # PowerShell 7.7+ reads a null result as "no completions" and skips its filename
+            # fallback; older versions list files at an empty position.
+            return $null
+        }
+
+        return $directoryResults
     }
 
     if (-not [string]::IsNullOrEmpty($currentWord) -and $currentWord.StartsWith('/')) {

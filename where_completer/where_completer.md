@@ -59,7 +59,7 @@ Any token the parser finds that is not already in the seeded list is added on to
 
 ### 3. Token and context detection
 
-`Get-WhereCurrentToken` reconstructs the current token from the command line when PowerShell does not provide a usable `$wordToComplete`.
+`Get-WhereCurrentToken` reconstructs the current token from the command line when PowerShell does not provide a usable `$wordToComplete`. The words before it are the command elements that end before the cursor, so a later word right of the cursor (`where.exe /R Te| *.exe`) does not hide the `/R` before it.
 
 `Get-WhereExpectedValueOption` only recognizes one option as value-taking:
 
@@ -71,21 +71,26 @@ When the previous token is `/R`, `Get-WherePathCompletions` uses `Get-ChildItem 
 
 The implementation:
 
-- trims existing quotes,
+- reads a quoted word by its value (either quote style),
 - splits the typed text on its last directory separator instead of using `Split-Path`, so `.\`, `C:\` and a trailing separator all list that directory's children,
 - keeps exactly the prefix the user typed (relative input stays relative),
 - appends a directory separator to every completion,
-- re-adds quotes when the input was already quoted or the completed path contains spaces,
-- offers a `<directory>` placeholder when nothing matches, so PowerShell's file fallback does not offer a file in a directory-only slot.
+- inserts every name as one literal argument (see below),
+- lists only a local filesystem parent: a share (`\\server\share\` or `//server/share/`), a mapped network drive or a non-filesystem location, typed or reached through the current location, is rejected before any filesystem call and treated as no match,
+- when nothing matches, keeps the whole typed word unchanged with `<directory>` as menu text and tooltip only (accepting it never inserts `<directory>`, which PowerShell would read as a redirection), so PowerShell's file fallback does not offer a file in a directory-only slot; an empty slot with no directory returns no result, which PowerShell 7.7 and later read as "no completions" (older versions fall back to listing files there).
 
 ### 5. Pattern operand completion
 
 Any other word is the `pattern` operand. The completer offers, prefix-filtered:
 
 - `*.<ext>` wildcard patterns derived from `%PATHEXT%` (plus `*.dll`, the example from the tool's own help),
-- once at least one character is typed, executable names found on `%PATH%` whose extension is in `%PATHEXT%` (cached per `PATH` value, enumerated once per session).
+- once at least one character is typed, executable names found on `%PATH%` whose extension is in `%PATHEXT%` (cached per `PATH` value, an empty list included, so the directories are enumerated once per `PATH` value). PATH entries that name a share (`\\server\share` or `//server/share`) or sit on a mapped network drive are skipped from their text and drive type alone, before any existence check or enumeration.
 
 Words containing `\`, `/`, `:` or `$` (explicit paths, `path:pattern`, `$env:pattern`) are left to PowerShell's own completion.
+
+### 6. Literal insertion
+
+Directory and executable names are inserted as one literal PowerShell argument. A name with whitespace or an argument-mode metacharacter (`;`, `|`, `&`, `$`, `` ` ``, `#`, `@`, `,`, parentheses, braces, `<`, `>`, quotes, typographic quotes) is quoted, in the quote the user opened the word with or single quotes by default: `Team;West\` becomes `'Team;West\'` and `Tool Box.exe` becomes `'Tool Box.exe'`. Inside double quotes `` ` ``, `"` and `$` are backtick-escaped; inside single quotes single-quote characters are doubled. The menu shows the raw name.
 
 ## Key completion behaviors / supported values
 
