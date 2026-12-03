@@ -108,6 +108,15 @@ slots have a live value source:
 Every other operand slot returns nothing for a bare word, so PowerShell's own
 path completion runs for operands such as `pnpm add ./local-package`.
 
+Settled words are routed by their literal value, so a quoted or backtick-escaped
+command (`pnpm 'run' b`, `pnpm "remove" l`) routes like the bare spelling.
+Nothing is evaluated.
+
+A committed `--` ends pnpm's own option parsing: the words after it are
+forwarded to the script, so `pnpm run build -- --rep` and
+`pnpm run build -- --reporter=s` offer no pnpm options or values, and every word
+after `--` falls to PowerShell's path completion.
+
 ## Import-CompleterScript compatibility
 
 The top level stays inside the `CompleterActions` strict import grammar:
