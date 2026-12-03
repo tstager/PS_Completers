@@ -75,6 +75,48 @@ function Remove-CmdOuterQuotes {
     $Value.Trim([char[]]@([char]34, [char]39))
 }
 
+function ConvertTo-CmdQuotedValue {
+    # Bare when safe and no quote was typed; otherwise in the typed quote style (single by
+    # default). Whitespace and argument-mode metacharacters (typographic quotes included)
+    # end or split a bare word, a leading '@' or '#' starts a splat or a comment, and a
+    # leading dash starts a parameter.
+    param(
+        [string]$Value,
+        [string]$Quote = ''
+    )
+
+    if (-not $Quote) {
+        if ($Value -notmatch '[\s{}();,|&<>''"`$\u2018-\u201E]' -and $Value -notmatch '^[@#\u2013-\u2015-]') {
+            return $Value
+        }
+
+        $Quote = "'"
+    }
+
+    if ($Quote -eq "'") {
+        return "'" + ($Value -replace '([''\u2018-\u201B])', '$1$1') + "'"
+    }
+
+    '"' + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + '"'
+}
+
+function Test-CmdLocalDirectory {
+    # PATH entries naming a share (\\server\share, //server/share) or a mapped network drive
+    # are rejected from the text and the drive type alone, before any filesystem call.
+    param([string]$Directory)
+
+    if ($Directory -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $fullPath = [System.IO.Path]::GetFullPath($Directory)
+    if ($fullPath -notmatch '^[A-Za-z]:') {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($fullPath.Substring(0, 1)).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Test-CmdPathLike {
     param([string]$Value)
 
@@ -197,7 +239,7 @@ function Get-CmdPathCommandList {
     $commands = [System.Collections.Generic.List[object]]::new()
     foreach ($entry in ([string]$env:PATH).Split(';')) {
         $directory = [System.Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
-        if ([string]::IsNullOrWhiteSpace($directory) -or -not [System.IO.Directory]::Exists($directory)) {
+        if ([string]::IsNullOrWhiteSpace($directory) -or -not (Test-CmdLocalDirectory -Directory $directory) -or -not [System.IO.Directory]::Exists($directory)) {
             continue
         }
 
@@ -219,13 +261,14 @@ function Get-CmdCommandCompletions {
     param([string]$CurrentWord)
 
     # A quoted tail word ('cmd /c "dir') is matched without its quotes and the
-    # quote is reinstated on the completion so the command line stays balanced.
-    $quotePrefix = if (-not [string]::IsNullOrEmpty($CurrentWord) -and $CurrentWord.StartsWith('"')) { '"' } else { '' }
+    # completion keeps that quote style; an unquoted name that needs quoting is
+    # single-quoted, so each candidate stays one literal argument.
+    $quote = if ($CurrentWord -match '^[''"]') { $CurrentWord.Substring(0, 1) } else { '' }
     $cleanWord = Remove-CmdOuterQuotes -Value $CurrentWord
 
     foreach ($command in Get-CmdInternalCommands) {
         if (Test-CmdStartsWith -Candidate $command -Prefix $cleanWord) {
-            New-CmdCompletionResult -CompletionText ($quotePrefix + $command + $quotePrefix) -ListItemText $command -ToolTip 'cmd.exe internal command.'
+            New-CmdCompletionResult -CompletionText (ConvertTo-CmdQuotedValue -Value $command -Quote $quote) -ListItemText $command -ToolTip 'cmd.exe internal command.'
         }
     }
 
@@ -236,7 +279,7 @@ function Get-CmdCommandCompletions {
     }
 
     foreach ($command in @(Get-CmdPathCommandList | Where-Object { $_.Name.StartsWith($cleanWord, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 30)) {
-        New-CmdCompletionResult -CompletionText ($quotePrefix + $command.Name + $quotePrefix) -ListItemText $command.Name -ToolTip $command.Source
+        New-CmdCompletionResult -CompletionText (ConvertTo-CmdQuotedValue -Value $command.Name -Quote $quote) -ListItemText $command.Name -ToolTip $command.Source
     }
 
     if ([string]::IsNullOrWhiteSpace($CurrentWord)) {
