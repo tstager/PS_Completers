@@ -278,5 +278,5 @@ bun pm pkg set <TAB>
 - The help parser depends on the general shape of Bun help output, especially `Commands:` and `Flags:` / `Options:` sections. Major formatting changes could reduce dynamic completion quality.
 - The script only adds static value hints for the options listed above. Other option values are available only if Bun's help text exposes them or if the script has special local logic for that position.
 - Package and workspace suggestions are local-only. The completer does not query remote registries or discover packages outside the nearest local manifest and `node_modules`.
-- After `--`, the parser stops offering Bun-specific option and positional suggestions.
+- After a settled `--` (one that is not a pending option's value), the parser stops offering Bun-specific option names, option values (separate or `--opt=value`) and positional suggestions.
 - Command-path parsing is intentionally simple: once a non-option positional argument is consumed for a branch, later non-option tokens are treated as positional values rather than additional subcommands.

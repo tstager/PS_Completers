@@ -2064,6 +2064,12 @@ function Complete-Bun {
                 $_ -is [System.Management.Automation.Language.ErrorExpressionAst])
         }).Count -gt 0
 
+    # A settled -- ends option parsing, so no option name or value (separate or --opt=value)
+    # is offered after it; those words belong to the forwarded or positional text.
+    if ($context.AfterDoubleDash) {
+        return
+    }
+
     if ($assignmentContext -and (Get-BunOptionExpectsValue -Path $path -Option $assignmentContext.Option)) {
         $items = Get-BunOptionValueSuggestions `
             -Path $path `
@@ -2089,7 +2095,7 @@ function Complete-Bun {
 
     $items = New-Object System.Collections.Generic.List[object]
 
-    if (-not $context.AfterDoubleDash -and -not $effectiveWordToComplete.StartsWith('-')) {
+    if (-not $effectiveWordToComplete.StartsWith('-')) {
         if (@($positionals).Count -eq 0) {
             foreach ($item in @(Get-BunCommandSuggestions -Path $path)) {
                 [void]$items.Add($item)
@@ -2103,7 +2109,7 @@ function Complete-Bun {
 
     # bunx takes its own flags only before the package; later flags belong to the package.
     $isBunxPackageArgument = (Get-BunCacheKey -Path $path) -eq 'x' -and @($positionals).Count -gt 0
-    if (-not $context.AfterDoubleDash -and -not $isBunxPackageArgument) {
+    if (-not $isBunxPackageArgument) {
         foreach ($item in @(Get-BunOptionSuggestions -Path $path)) {
             [void]$items.Add($item)
         }
