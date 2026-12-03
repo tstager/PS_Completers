@@ -91,6 +91,20 @@ function ConvertFrom-RealpathTypedWord {
     param([string]$Value)
 
     if ($Value -notmatch '^[''"\u2018-\u201E]') {
+        if ($Value.IndexOf([char]'`') -lt 0) {
+            return $Value
+        }
+
+        # A bare word with backtick escapes (my` dir) is read by the parser in argument mode,
+        # which resolves the escapes without evaluating anything.
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput('realpath ' + $Value, [ref]$null, [ref]$null)
+        $command = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)
+        if ($null -ne $command -and $command.CommandElements.Count -eq 2 -and
+            ($command.CommandElements[1] -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+             $command.CommandElements[1] -is [System.Management.Automation.Language.ExpandableStringExpressionAst])) {
+            return $command.CommandElements[1].Value
+        }
+
         return $Value
     }
 
@@ -231,10 +245,10 @@ function Get-RealpathOptionValueCompletions {
         $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
         if ([string]::IsNullOrEmpty($CurrentWord)) {
             if ($elements.Count -gt 1) {
-                $option = $elements[-1]
+                $option = ConvertFrom-RealpathTypedWord -Value $elements[-1]
             }
         } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
+            $option = ConvertFrom-RealpathTypedWord -Value $elements[-2]
         }
     }
 
@@ -249,7 +263,7 @@ function Get-RealpathOptionValueCompletions {
     if ($spec -is [string] -and $spec -eq 'path') {
         return @(
             foreach ($result in Get-RealpathPathCompletions -InputPath $prefix -Attached:([bool]$attached)) {
-                New-RealpathCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType 'ProviderItem' -ToolTip $result.ToolTip
+                New-RealpathCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip
             }
         )
     }
@@ -284,16 +298,38 @@ function Complete-Realpath {
 
     $currentWord = Get-RealpathCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -Fallback $wordToComplete
 
-    $optionValues = @(Get-RealpathOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
-    if ($optionValues.Count -gt 0) {
-        return $optionValues
+    # After a committed '--' every word is an operand, dash-leading names included. A '--'
+    # right after --relative-to or --relative-base is that option's value, not the terminator.
+    $optionsEnded = $false
+    $valuePending = $false
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $cursorPosition) {
+            break
+        }
+
+        $word = ConvertFrom-RealpathTypedWord -Value $element.Extent.Text
+        if ($valuePending) {
+            $valuePending = $false
+        } elseif ($word -ceq '--') {
+            $optionsEnded = $true
+            break
+        } else {
+            $valuePending = $word -ceq '--relative-to' -or $word -ceq '--relative-base'
+        }
+    }
+
+    if (-not $optionsEnded) {
+        $optionValues = @(Get-RealpathOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+        if ($optionValues.Count -gt 0) {
+            return $optionValues
+        }
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if (-not $optionsEnded -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-RealpathCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {

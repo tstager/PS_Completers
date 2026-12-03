@@ -67,7 +67,9 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
 - Value-bearing options complete their documented values in the separate form (`--opt value`), the attached form (`--opt=value`) and for a partially typed value. Path-valued options use the script's own path completion. See the table below.
-- Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
+- After a committed `--` (bare or quoted) every word is an operand: `realpath -- --q` completes a file named `--q...` (offered as `.\--q...`) instead of the `--quiet` option, and `--relative-to=` is no longer a value slot. A `--` written as the value of `--relative-to` or `--relative-base` does not end the options.
+- Operand slots use filesystem path completion, with wildcard characters in the typed text escaped. Directories are returned as `ProviderContainer` in operand and option-value slots alike.
+- Typed text is read as PowerShell reads it, without evaluating it: quotes are dropped and backtick escapes resolved, so a bare `` my` d `` looks up `my d...`, and a quoted `'--relative-to'` still selects that option's value slot.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
