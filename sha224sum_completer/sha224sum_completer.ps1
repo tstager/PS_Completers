@@ -211,6 +211,55 @@ function Get-Sha224sumOptionDescription {
     'Option for sha224sum.'
 }
 
+function Test-Sha224sumCheckMode {
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    # True when another word on the line selects verify mode: -c, a short cluster containing c,
+    # or --check and its unambiguous abbreviations (--c, --ch, ...). Words after '--' are files.
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($CursorPosition -ge $element.Extent.StartOffset -and $CursorPosition -le $element.Extent.EndOffset) {
+            continue
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($text -ceq '--') {
+            break
+        }
+
+        if (($text -cmatch '^-[A-Za-z]+$' -and $text.Contains('c')) -or ($text.Length -ge 3 -and '--check'.StartsWith($text, [System.StringComparison]::Ordinal))) {
+            return $true
+        }
+    }
+
+    $false
+}
+
+function Test-Sha224sumTerminated {
+    # True when a committed '--' among the elements strictly left of the cursor word ended
+    # option parsing (sha224sum has no option that takes a value).
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        # Read by the value sha224sum receives: '--', "--" and `-- are the bare spelling.
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($text -ceq '--') {
+            return $true
+        }
+    }
+
+    $false
+}
+
 function Complete-Sha224sum {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'wordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; wordToComplete spans past the cursor and unescapes quotes.')]
     param(
@@ -225,10 +274,13 @@ function Complete-Sha224sum {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    # After a committed '--' every word is a FILE operand, never an option.
+    if ($currentWord.StartsWith('-') -and -not (Test-Sha224sumTerminated -CommandAst $commandAst -CursorPosition $cursorPosition)) {
+        # Verify mode rejects the hash-output options, so they are not offered there.
+        $excluded = if (Test-Sha224sumCheckMode -CommandAst $commandAst -CursorPosition $cursorPosition) { @('-c', '--check', '--tag', '-z', '--zero', '-b', '--binary', '-t', '--text') } else { @() }
         return @(
             foreach ($option in Get-Sha224sumCompletionOptions) {
-                if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
+                if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal) -and $option -cnotin $excluded) {
                     New-Sha224sumCompletionResult -CompletionText $option -ListItemText $option -ResultType 'ParameterName' -ToolTip (Get-Sha224sumOptionDescription -Option $option)
                 }
             }
