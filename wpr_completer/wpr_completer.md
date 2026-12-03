@@ -44,7 +44,9 @@ The file keeps its top level compatible with `CompleterActions`:
 
 - `wpr.exe` uses command-like leading `-start`, `-stop`, and `-help` tokens rather than slash switches.
 - `--help` is not real help for `wpr.exe`; `-help`, `/?`, and `-?` are the relevant help forms.
-- Local profile discovery comes from `wpr -profiles` and is cached briefly.
+- Local profile discovery runs the resolved `wpr.exe -profiles` with stdin closed and a 3 second deadline; output larger than 64K characters counts as a failure. The result, including a failure or timeout, is cached for 30 seconds.
+- A profile in a custom definition file (`Demo.wprp!Name`) is not completed: `wpr -profiles` lists only built-in profiles, so the typed `file.wprp!` text is kept as it is.
+- The `-profiledetails`/`-exportprofile` list is one plus-delimited operand (`CPU+DiskIO`). After it is committed, `-profiledetails` offers only `-filemode`.
 - Several value-bearing commands accept free-form strings, so the completer intentionally emits placeholders rather than speculative parsing.
 - File slots (`-stop`, `-merge`, `-profiles`, `-exportprofile`, `-addboot -export`) keep directories in the list so a path can be steered into a subfolder.
 - Command tokens match case-insensitively (`-Stop`, `-HeapTracingConfig`), and the cursor is rebased onto the command so completion works when `wpr` is not the first statement on the line.

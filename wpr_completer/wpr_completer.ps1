@@ -369,6 +369,48 @@ function Get-WprCommandCompletions {
     }
 }
 
+function Invoke-WprProfilesList {
+    $command = Get-Command -Name 'wpr.exe' -CommandType Application -ErrorAction Ignore | Select-Object -First 1
+    if ($null -eq $command) {
+        return ''
+    }
+
+    # Stdin is closed, and one 3 second deadline bounds the wait; output that fills either
+    # buffer counts as a failure.
+    $process = [System.Diagnostics.Process]::new()
+    try {
+        $process.StartInfo = [System.Diagnostics.ProcessStartInfo]::new($command.Source)
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardInput = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        [void]$process.StartInfo.ArgumentList.Add('-profiles')
+
+        $deadline = [datetime]::UtcNow.AddMilliseconds(3000)
+        [void]$process.Start()
+        $process.StandardInput.Close()
+        $buffer = [char[]]::new(65536)
+        $read = $process.StandardOutput.ReadBlockAsync($buffer, 0, $buffer.Length)
+        $errorBuffer = [char[]]::new(4096)
+        [void]$process.StandardError.ReadBlockAsync($errorBuffer, 0, $errorBuffer.Length)
+
+        $exited = $process.WaitForExit([int][Math]::Max(0, ($deadline - [datetime]::UtcNow).TotalMilliseconds))
+        if (-not $exited -or -not $read.Wait([int][Math]::Max(0, ($deadline - [datetime]::UtcNow).TotalMilliseconds)) -or $read.Result -ge $buffer.Length) {
+            try { $process.Kill($true) } catch { }
+            return ''
+        }
+
+        return [string]::new($buffer, 0, $read.Result)
+    }
+    catch {
+        return ''
+    }
+    finally {
+        $process.Dispose()
+    }
+}
+
 function Get-WprProfileNames {
     if (Get-Variable -Name WprProfileCache -Scope Script -ErrorAction Ignore) {
         $cache = $script:WprProfileCache
@@ -378,26 +420,16 @@ function Get-WprProfileNames {
     }
 
     $values = New-Object System.Collections.Generic.List[string]
-    if (Get-Command -Name wpr.exe -ErrorAction Ignore) {
-        try {
-            foreach ($line in @(& wpr.exe -profiles 2>$null)) {
-                $text = [string]$line
-                $match = [regex]::Match($text, '^\s*(?<name>\S+)\s{2,}.+$')
-                if (-not $match.Success) {
-                    continue
-                }
-
-                $name = $match.Groups['name'].Value
-                if ([string]::IsNullOrWhiteSpace($name)) {
-                    continue
-                }
-
-                [void]$values.Add($name)
-                [void]$values.Add($name + '.light')
-                [void]$values.Add($name + '.verbose')
-            }
-        } catch {
+    foreach ($line in @((Invoke-WprProfilesList) -split '\r?\n')) {
+        $match = [regex]::Match($line, '^\s*(?<name>\S+)\s{2,}.+$')
+        if (-not $match.Success) {
+            continue
         }
+
+        $name = $match.Groups['name'].Value
+        [void]$values.Add($name)
+        [void]$values.Add($name + '.light')
+        [void]$values.Add($name + '.verbose')
     }
 
     $result = @($values | Sort-Object -Unique)
@@ -409,24 +441,10 @@ function Get-WprProfileSpecCompletions {
     param([string]$CurrentWord)
 
     $typedValue = ConvertFrom-WprTypedWord -Value $CurrentWord
-    if ($typedValue -match '^(?<path>.+!)(?<profile>[^!]*)$') {
-        $prefix = $matches['path']
-        $profilePrefix = $matches['profile']
-        $quoteChar = Get-WprTypedQuote -Value $CurrentWord
-        $results = New-Object System.Collections.Generic.List[object]
-        foreach ($profile in @(Get-WprProfileNames)) {
-            if (-not [string]::IsNullOrWhiteSpace($profilePrefix) -and -not $profile.StartsWith($profilePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-                continue
-            }
-
-            # The file part of file.wprp!Profile may need quoting like any other path.
-            $completionText = ConvertTo-WprQuotedValue -Value ($prefix + $profile) -QuoteChar $quoteChar
-            [void]$results.Add((New-WprCompletionResult -CompletionText $completionText -ResultType 'ParameterValue' -ToolTip 'WPR profile specification.' -ListItemText ($prefix + $profile)))
-        }
-
-        if ($results.Count -gt 0) {
-            return @($results.ToArray())
-        }
+    if ($typedValue -match '(?i)^.+\.wprp![^!\\/]*$') {
+        # The profiles of file.wprp!Profile are defined in that file, not among the built-in
+        # profiles that `wpr -profiles` lists, so the typed text is kept as it is.
+        return @(New-WprCompletionResult -CompletionText $CurrentWord -ResultType 'ParameterValue' -ToolTip 'Profile defined in the named .wprp file.')
     }
 
     if ($typedValue -match '[\\/]' -or $typedValue.EndsWith('.wprp', [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -780,7 +798,8 @@ function Complete-Wpr {
             return @(Get-WprPathCompletions -CurrentWord $currentWord -Kind 'File' -ToolTip 'Optional .wprp profile definition file.' -Placeholder '<profile.wprp>')
         }
         'ProfileDetails' {
-            if ($tokensAfterCommand.Count -eq 0 -or ($tokensAfterCommand.Count -gt 0 -and -not ($currentWord.StartsWith('-')))) {
+            # The profile list is one plus-delimited operand; once it is committed only options remain.
+            if ($tokensAfterCommand.Count -eq 0) {
                 return @(Get-WprPlusListCompletions -CurrentWord $currentWord)
             }
 
