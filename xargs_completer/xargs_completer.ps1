@@ -144,6 +144,53 @@ function ConvertFrom-XargsHelpText {
     @($specs.ToArray())
 }
 
+function Test-XargsLocalPathEntry {
+    # True for a fully qualified directory on a local drive. Decided from the text and the
+    # local drive table, so a UNC path in either spelling (\\ or //) or a mapped network
+    # drive is ruled out before anything could reach its server.
+    param([string]$Directory)
+
+    if ([string]::IsNullOrWhiteSpace($Directory) -or $Directory -match '^[\\/]{2}' -or
+        -not [System.IO.Path]::IsPathFullyQualified($Directory)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($Directory)).DriveType -ne [System.IO.DriveType]::Network
+}
+
+function Get-XargsLocalPathDirectories {
+    # The PATH directories that are local and exist; a network entry is never tested.
+    @($env:PATH -split ';' | Where-Object { (Test-XargsLocalPathEntry -Directory $_) -and [System.IO.Directory]::Exists($_) })
+}
+
+function Test-XargsLocalDirectory {
+    # True only for a FileSystem location on a local drive. A typed path is resolved as text,
+    # so a UNC path, a mapped network drive, an unknown drive or a non-FileSystem provider is
+    # ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    $provider.Name -eq 'FileSystem' -and (Test-XargsLocalPathEntry -Directory $resolved)
+}
+
 function Get-XargsOptionSpecs {
     # The option table follows the xargs that resolves on PATH (uutils and GNU findutils differ).
     $cache = Get-Variable -Name 'XargsOptionSpecCache' -Scope Script -ErrorAction Ignore
@@ -153,22 +200,15 @@ function Get-XargsOptionSpecs {
         }
     }
 
-    # A PATH scan in PATHEXT order; Get-Command spends seconds searching modules when xargs is absent.
+    # A PATH scan in PATHEXT order for exactly xargs plus an extension (never xargs.preview.exe);
+    # Get-Command spends seconds searching modules when xargs is absent.
     $source = $null
     $extensions = @($env:PATHEXT -split ';' | Where-Object { $_ })
-    foreach ($directory in @($env:PATH -split ';' | Where-Object { $_ })) {
-        if (-not [System.IO.Directory]::Exists($directory)) {
-            continue
-        }
-
-        $candidates = [System.IO.Directory]::GetFiles($directory, 'xargs.*', [System.IO.EnumerationOptions]::new())
-        if ($candidates.Count -eq 0) {
-            continue
-        }
-
+    foreach ($directory in Get-XargsLocalPathDirectories) {
         foreach ($extension in $extensions) {
-            $source = $candidates | Where-Object { [System.IO.Path]::GetExtension($_) -eq $extension } | Select-Object -First 1
-            if ($source) {
+            $candidate = [System.IO.Path]::Combine($directory, 'xargs' + $extension)
+            if ([System.IO.File]::Exists($candidate)) {
+                $source = $candidate
                 break
             }
         }
@@ -182,7 +222,11 @@ function Get-XargsOptionSpecs {
     $specs = @()
     if ($source) {
         $writeTime = [System.IO.File]::GetLastWriteTimeUtc($source)
-        $specs = @(ConvertFrom-XargsHelpText -HelpText (Get-XargsHelpText -CommandPath $source))
+        # Only a native executable is started for help; a script or other file type that
+        # resolves first keeps the static catalog.
+        if ([System.IO.Path]::GetExtension($source) -in @('.exe', '.com')) {
+            $specs = @(ConvertFrom-XargsHelpText -HelpText (Get-XargsHelpText -CommandPath $source))
+        }
     }
 
     if ($specs.Count -eq 0) {
@@ -293,22 +337,27 @@ function Get-XargsCurrentWord {
     )
 
     # PowerShell re-quotes a quoted word it hands over; the parser keeps an unterminated
-    # quoted word as one element, so the word is read from there. The whole element is
-    # read because PowerShell replaces the whole element, text after the cursor included.
+    # quoted word as one element, so the word is read from there. Text is the element up to
+    # the cursor, which candidates are matched against; Whole is the full element, which is
+    # the span PowerShell replaces, text after the cursor included.
     foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
         $extent = $element.Extent
         if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
-            return $extent.Text
+            return [pscustomobject]@{
+                Text  = $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
+                Whole = $extent.Text
+            }
         }
     }
 
-    ''
+    [pscustomobject]@{ Text = ''; Whole = '' }
 }
 
 function Get-XargsPathCompletions {
     param(
         [string]$CurrentValue,
-        [string]$Prefix = ''
+        [string]$Prefix = '',
+        [string]$WholeElement = ''
     )
 
     $results = New-Object System.Collections.Generic.List[object]
@@ -328,6 +377,17 @@ function Get-XargsPathCompletions {
     }
 
     $parent = if ($directory) { $directory } else { '.' }
+
+    # Only a local file system directory is tested and enumerated. A typed nonlocal parent
+    # gets the typed element back unchanged, so PowerShell's own file completion does not
+    # retry it either.
+    if (-not (Test-XargsLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($WholeElement)) {
+            return @()
+        }
+
+        return @(New-XargsCompletionResult -CompletionText $WholeElement -ResultType 'ParameterValue' -ToolTip $WholeElement -ListItemText $WholeElement)
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -357,7 +417,8 @@ function Get-XargsValueSuggestions {
     param(
         [pscustomobject]$OptionSpec,
         [string]$CurrentValue,
-        [string]$Prefix = ''
+        [string]$Prefix = '',
+        [string]$WholeElement = ''
     )
 
     if ($null -eq $OptionSpec) {
@@ -368,7 +429,7 @@ function Get-XargsValueSuggestions {
     $toolTip = if ([string]::IsNullOrWhiteSpace($OptionSpec.Description)) { $OptionSpec.Token } else { $OptionSpec.Description }
 
     if ($OptionSpec.ValueKind -eq 'FilePath') {
-        $results = @(Get-XargsPathCompletions -CurrentValue $typed -Prefix $Prefix)
+        $results = @(Get-XargsPathCompletions -CurrentValue $typed -Prefix $Prefix -WholeElement $WholeElement)
         if ($results.Count -gt 0) {
             return $results
         }
@@ -378,24 +439,25 @@ function Get-XargsValueSuggestions {
         return @()
     }
 
-    $placeholder = switch ($OptionSpec.ValueKind) {
-        'FilePath' { '<arg-file>' }
-        'Delimiter' { '<delimiter>' }
-        'Integer' { '<max>' }
-        'OptionalInteger' { '<max-lines>' }
-        'ReplaceText' { '<R>' }
-        'ReplaceTextAttached' { '<R>' }
-        'EofString' { '<eof-string>' }
-        'VarName' { '<var>' }
-        'Value' { $OptionSpec.Placeholder }
+    # The <placeholder> is menu text only; accepting it inserts an editable example that is
+    # one valid argument, or nothing when no example fits.
+    $hint = switch ($OptionSpec.ValueKind) {
+        'Delimiter' { @{ List = '<delimiter>'; Text = "'\n'" } }
+        'Integer' { @{ List = '<max>'; Text = '1' } }
+        'OptionalInteger' { @{ List = '<max-lines>'; Text = '1' } }
+        'ReplaceText' { @{ List = '<R>'; Text = "'{}'" } }
+        'ReplaceTextAttached' { @{ List = '<R>'; Text = "'{}'" } }
+        'EofString' { @{ List = '<eof-string>'; Text = 'END' } }
+        'VarName' { @{ List = '<var>'; Text = 'SLOT' } }
+        'Value' { @{ List = $OptionSpec.Placeholder; Text = "''" } }
         default { $null }
     }
 
-    if ($null -eq $placeholder) {
+    if ($null -eq $hint -or [string]::IsNullOrEmpty($hint.List)) {
         return @()
     }
 
-    @(New-XargsCompletionResult -CompletionText ($Prefix + $placeholder) -ResultType 'ParameterValue' -ToolTip $toolTip -ListItemText $placeholder)
+    @(New-XargsCompletionResult -CompletionText ($Prefix + $hint.Text) -ResultType 'ParameterValue' -ToolTip $toolTip -ListItemText $hint.List)
 }
 
 function Get-XargsCommandNames {
@@ -404,12 +466,23 @@ function Get-XargsCommandNames {
         return $cache.Value.Names
     }
 
+    # The applications PowerShell would find on PATH (files with a PATHEXT extension), read
+    # from local PATH directories only.
+    $extensions = [System.Collections.Generic.HashSet[string]]::new([string[]]@($env:PATHEXT -split ';' | Where-Object { $_ }), [System.StringComparer]::OrdinalIgnoreCase)
     $names = @(
-        Get-Command -CommandType Application -ErrorAction SilentlyContinue |
-            ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_.Name) } |
-            Where-Object { $_ -and $_ -ne 'xargs' } |
-            Sort-Object -Unique
+        foreach ($directory in Get-XargsLocalPathDirectories) {
+            try {
+                foreach ($file in [System.IO.Directory]::EnumerateFiles($directory)) {
+                    if ($extensions.Contains([System.IO.Path]::GetExtension($file))) {
+                        [System.IO.Path]::GetFileNameWithoutExtension($file)
+                    }
+                }
+            } catch {
+                Write-Debug -Message "xargs PATH scan skipped ${directory}: $($_.Exception.Message)"
+            }
+        }
     )
+    $names = @($names | Where-Object { $_ -and $_ -ne 'xargs' } | Sort-Object -Unique)
     Set-Variable -Name 'XargsCommandCache' -Value @{ Path = $env:PATH; Names = $names } -Scope Script
     $names
 }
@@ -417,24 +490,43 @@ function Get-XargsCommandNames {
 function Get-XargsCommandSuggestions {
     param([string]$CurrentValue)
 
-    $typed = if ($null -eq $CurrentValue) { '' } else { $CurrentValue }
+    $typed = ConvertFrom-XargsTypedWord -Value $CurrentValue
+    if ($null -eq $typed) {
+        return @()
+    }
 
+    $quoteChar = if ($CurrentValue -match '^[''"\u2018-\u201E]') { $CurrentValue.Substring(0, 1) } else { '' }
+
+    # Each name is inserted as one literal argument; the raw name stays the menu text.
     @(
         foreach ($name in Get-XargsCommandNames) {
             if ($name.StartsWith($typed, [System.StringComparison]::OrdinalIgnoreCase)) {
-                New-XargsCompletionResult -CompletionText $name -ResultType 'Command' -ToolTip 'Command to execute' -ListItemText $name
+                New-XargsCompletionResult -CompletionText (ConvertTo-XargsQuotedValue -Value $name -QuoteChar $quoteChar) -ResultType 'Command' -ToolTip 'Command to execute' -ListItemText $name
             }
         }
     )
 }
 
-function Test-XargsCommandOperandSeen {
+function Get-XargsOperandState {
+    # Where the word being completed sits: 'Options' while xargs still reads its own options,
+    # 'Command' when the next word is the child command (after a committed --), and
+    # 'ChildArguments' once the child command is settled; from there the text is the child's.
     param([string[]]$TokensBeforeCurrent)
 
     $skipNext = $false
+    $terminated = $false
     foreach ($token in @($TokensBeforeCurrent)) {
+        if ($terminated) {
+            return 'ChildArguments'
+        }
+
         if ($skipNext) {
             $skipNext = $false
+            continue
+        }
+
+        if ($token -ceq '--') {
+            $terminated = $true
             continue
         }
 
@@ -459,10 +551,14 @@ function Test-XargsCommandOperandSeen {
             continue
         }
 
-        return $true
+        return 'ChildArguments'
     }
 
-    $false
+    if ($terminated) {
+        return 'Command'
+    }
+
+    'Options'
 }
 
 function Get-XargsCompletionContext {
@@ -501,26 +597,36 @@ function Get-XargsCompletionContext {
 Register-ArgumentCompleter -Native -CommandName 'xargs', 'xargs.exe' -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
+    # Settled words are read by their decoded value, so a quoted '--' or '-n' is the same word
+    # xargs receives.
     $tokensBeforeCurrent = @()
     foreach ($element in $commandAst.CommandElements | Select-Object -Skip 1) {
         if ($element.Extent.EndOffset -lt $cursorPosition) {
-            $tokensBeforeCurrent += $element.Extent.Text
+            $tokensBeforeCurrent += if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
         }
     }
 
+    # Options and the terminator are consumed first: once the child command is settled the
+    # rest of the line is its own, and after -- the next word is the child command even when
+    # it starts with a dash.
     $currentWord = Get-XargsCurrentWord -CommandAst $commandAst -CursorPosition $cursorPosition
-    $context = Get-XargsCompletionContext -CurrentToken $currentWord -TokensBeforeCurrent $tokensBeforeCurrent
+    switch (Get-XargsOperandState -TokensBeforeCurrent $tokensBeforeCurrent) {
+        'ChildArguments' {
+            return @()
+        }
+        'Command' {
+            return Get-XargsCommandSuggestions -CurrentValue $currentWord.Text
+        }
+    }
+
+    $context = Get-XargsCompletionContext -CurrentToken $currentWord.Text -TokensBeforeCurrent $tokensBeforeCurrent
     if ($context) {
-        return Get-XargsValueSuggestions -OptionSpec $context.OptionSpec -CurrentValue $context.ValueText -Prefix $context.Prefix
+        return Get-XargsValueSuggestions -OptionSpec $context.OptionSpec -CurrentValue $context.ValueText -Prefix $context.Prefix -WholeElement $currentWord.Whole
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($wordToComplete) -and $wordToComplete.StartsWith('-')) {
-        return Get-XargsOptionSuggestions -CurrentToken $wordToComplete
+    if ($currentWord.Text.StartsWith('-')) {
+        return Get-XargsOptionSuggestions -CurrentToken $currentWord.Text
     }
 
-    if (-not (Test-XargsCommandOperandSeen -TokensBeforeCurrent $tokensBeforeCurrent)) {
-        return Get-XargsCommandSuggestions -CurrentValue $wordToComplete
-    }
-
-    @()
+    Get-XargsCommandSuggestions -CurrentValue $currentWord.Text
 }

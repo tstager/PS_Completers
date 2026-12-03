@@ -21,27 +21,38 @@ The script ends with:
 Register-ArgumentCompleter -Native -CommandName 'xargs', 'xargs.exe' -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
+    # Settled words are read by their decoded value, so a quoted '--' or '-n' is the same word
+    # xargs receives.
     $tokensBeforeCurrent = @()
     foreach ($element in $commandAst.CommandElements | Select-Object -Skip 1) {
         if ($element.Extent.EndOffset -lt $cursorPosition) {
-            $tokensBeforeCurrent += $element.Extent.Text
+            $tokensBeforeCurrent += if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
         }
     }
 
-    $context = Get-XargsCompletionContext -CurrentToken $wordToComplete -TokensBeforeCurrent $tokensBeforeCurrent
+    # Options and the terminator are consumed first: once the child command is settled the
+    # rest of the line is its own, and after -- the next word is the child command even when
+    # it starts with a dash.
+    $currentWord = Get-XargsCurrentWord -CommandAst $commandAst -CursorPosition $cursorPosition
+    switch (Get-XargsOperandState -TokensBeforeCurrent $tokensBeforeCurrent) {
+        'ChildArguments' {
+            return @()
+        }
+        'Command' {
+            return Get-XargsCommandSuggestions -CurrentValue $currentWord.Text
+        }
+    }
+
+    $context = Get-XargsCompletionContext -CurrentToken $currentWord.Text -TokensBeforeCurrent $tokensBeforeCurrent
     if ($context) {
-        return Get-XargsValueSuggestions -OptionSpec $context.OptionSpec -CurrentValue $context.ValueText -Prefix $context.Prefix
+        return Get-XargsValueSuggestions -OptionSpec $context.OptionSpec -CurrentValue $context.ValueText -Prefix $context.Prefix -WholeElement $currentWord.Whole
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($wordToComplete) -and $wordToComplete.StartsWith('-')) {
-        return Get-XargsOptionSuggestions -CurrentToken $wordToComplete
+    if ($currentWord.Text.StartsWith('-')) {
+        return Get-XargsOptionSuggestions -CurrentToken $currentWord.Text
     }
 
-    if (-not (Test-XargsCommandOperandSeen -TokensBeforeCurrent $tokensBeforeCurrent)) {
-        return Get-XargsCommandSuggestions -CurrentValue $wordToComplete
-    }
-
-    @()
+    Get-XargsCommandSuggestions -CurrentValue $currentWord.Text
 }
 ```
 
@@ -57,7 +68,7 @@ It also enables `Set-StrictMode -Version 2.0`.
 
 ### Options
 
-`Get-XargsOptionSpecs` locates `xargs` by scanning `PATH` in `PATHEXT` order, runs `xargs --help` once (stdin closed, output drained asynchronously, killed after 5 s, ANSI-stripped) and parses the option column. Value kinds and tooltips for known options come from the static table; an option the table does not know gets a `<metavar>` placeholder when its help shows a mandatory value. The result is cached per session, keyed on `PATH` and the binary's last-write time, so a cold Tab costs about 150-200 ms and a warm one a few milliseconds. With uutils 0.10.0 that yields:
+`Get-XargsOptionSpecs` locates `xargs` by scanning `PATH` in `PATHEXT` order for a file named exactly `xargs` plus a `PATHEXT` extension (a sibling such as `xargs.preview.exe` never qualifies). A `PATH` entry that is not a fully qualified local directory (a UNC path in either `\\` or `//` spelling, a mapped network drive, a relative entry) is skipped before any existence check. Only a resolved `.exe` or `.com` is started; another file type keeps the static table. It runs `xargs --help` once (stdin closed, output drained asynchronously, killed after 5 s, ANSI-stripped) and parses the option column. Value kinds and tooltips for known options come from the static table; an option the table does not know gets a `<metavar>` placeholder when its help shows a mandatory value. The result is cached per session, keyed on `PATH` and the binary's last-write time, so a cold Tab costs about 150-200 ms and a warm one a few milliseconds. With uutils 0.10.0 that yields:
 
 - `-a`/`--arg-file`, `-d`/`--delimiter`, `-x`/`--exit`, `-n`/`--max-args`, `-L`/`--max-lines`, `-l`, `-P`/`--max-procs`, `-r`/`--no-run-if-empty`, `-0`/`--null`, `-s`/`--max-chars`, `-t`/`--verbose`, `-i`/`--replace`, `-I`, `-E`, `-e`/`--eof`, `-h`/`--help`, `-V`/`--version`
 
@@ -67,12 +78,12 @@ The static fallback (GNU findutils 4.x) is:
 
 ### Value slots
 
-- `-a`/`--arg-file` uses path completion; `--arg-file=to` keeps the prefix and completes `--arg-file=tools\`
-- other value-bearing options show a placeholder such as `<max>`, `<R>` or `<var>` when the slot is empty, and nothing once a value is typed
+- `-a`/`--arg-file` uses path completion; `--arg-file=to` keeps the prefix and completes `--arg-file=tools\`. Matching uses the word up to the cursor, so `--arg-file=alpha^BAD` still finds `alpha file.txt` (PowerShell replaces the whole word). Only a local file system directory is tested or listed: a UNC parent (`\\server\share\` or `//server/share/`), a mapped network drive or another provider gets the typed word back unchanged, so PowerShell's own file completion does not retry it.
+- other value-bearing options list a placeholder such as `<max>`, `<R>` or `<var>` when the slot is empty; the placeholder is menu text only, and accepting it inserts an editable example that is one valid argument: `1` for counts (`<max>`, `<max-lines>`), `'{}'` for `<R>`, `'\n'` for `<delimiter>`, `END` for `<eof-string>`, `SLOT` for `<var>`, and `''` for a value the help names but the static table does not know. Nothing is offered once a value is typed.
 
 ### Command operand
 
-`Test-XargsCommandOperandSeen` scans the completed tokens left to right, consuming each option and its value (attached or separate), and reports whether a command operand has already appeared. Until it has, the current word is the command and `Get-XargsCommandSuggestions` offers application names from a list cached per `PATH` value. After the command, the completer returns nothing so PowerShell's default completion applies to the command's own arguments.
+`Get-XargsOperandState` scans the completed tokens (quoted words decoded to the value xargs receives, so `'--'` and `"-n"` count as `--` and `-n`) left to right, consuming each option and its value (attached or separate) and a committed `--`. Until a command operand has appeared, the current word is the command and `Get-XargsCommandSuggestions` offers application names from a list cached per `PATH` value; after `--` the next word is the command even when it starts with a dash, so `xargs -- to` completes `tool` names and `xargs -- --he` offers no xargs option. A name that needs quoting (whitespace, `$`, `;` and other metacharacters, typographic quotes) is inserted as one single-quoted argument, or in the quote the user typed; the menu shows the raw name. After the command, xargs options and values are no longer offered (`xargs echo --he` offers nothing) and PowerShell's default completion applies to the command's own arguments.
 
 ## Usage examples
 
@@ -94,10 +105,10 @@ Expected behavior:
 ## Dependencies or external command expectations
 
 - The option catalog is read from the resolved `xargs --help` (uutils or GNU findutils); the built-in fallback is authored from `xargs --help` of GNU findutils 4.x.
-- Command-name suggestions depend on `Get-Command -CommandType Application` and are cached until `PATH` changes.
+- Command-name suggestions are the files with a `PATHEXT` extension in the local `PATH` directories (the applications `Get-Command -CommandType Application` would list, without its network entries) and are cached until `PATH` changes.
 
 ## Limitations / notes
 
 - PowerShell does not invoke native completers for an empty word directly after a `{}` script-block token, so `xargs -I {} ` followed by Tab shows nothing until a letter is typed.
-- Option lookup is ordinal, so `-P`/`-p`, `-L`/`-l`, `-I`/`-i` and `-E`/`-e` resolve to their own specs (`xargs -P ` offers `<max>`; with GNU findutils `xargs -p ` offers the command and typing `-p` lists only `-p`).
-- `-i`/`--replace` take R only attached (`-iR`, `--replace=R`; otherwise `{}`), so the token after `-i` is the command: `xargs -i ` offers command names and `xargs -i ls ` does not offer them again. The resolved uutils findutils 0.10.0 consumes the next token for `-e` and `-l` (GNU only accepts those attached), so the completer keeps offering a placeholder in the slot after them.
+- Option lookup is ordinal, so `-P`/`-p`, `-L`/`-l`, `-I`/`-i` and `-E`/`-e` resolve to their own specs (`xargs -P ` lists `<max>`; with GNU findutils `xargs -p ` offers the command and typing `-p` lists only `-p`).
+- `-i`/`--replace` take R only attached (`-iR`, `--replace=R`; otherwise `{}`), so the token after `-i` is the command: `xargs -i ` offers command names and `xargs -i ls ` does not offer them again. The resolved uutils findutils 0.10.0 consumes the next token for `-e` and `-l` (GNU only accepts those attached), so the completer keeps offering a value example in the slot after them.
