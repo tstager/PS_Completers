@@ -194,8 +194,41 @@ function Get-Md5sumOptionDescription {
     'Option for md5sum.'
 }
 
+function Get-Md5sumListSegmentCompletions {
+    # Inside an unquoted comma list (comma,n) PowerShell replaces only the text after the last
+    # comma and passes the joined list to md5sum as one argument. A file name is offered only
+    # when the typed list is its prefix and the rest stays one bare segment; otherwise the typed
+    # segment (EchoText, the whole span PowerShell replaces) is echoed, since no candidate can
+    # replace the whole argument.
+    param(
+        [string]$ListText,
+        [string]$Segment,
+        [string]$EchoText
+    )
+
+    $listPrefix = $ListText.Substring(0, $ListText.Length - $Segment.Length)
+    $results = @(
+        foreach ($result in @(Get-Md5sumPathCompletions -InputPath $ListText)) {
+            $pathText = $result.ListItemText
+            if (-not $pathText.StartsWith($listPrefix, [System.StringComparison]::Ordinal)) {
+                continue
+            }
+
+            $rest = $pathText.Substring($listPrefix.Length)
+            if ($rest -and (ConvertTo-Md5sumQuotedValue -Value $rest) -ceq $rest) {
+                New-Md5sumCompletionResult -CompletionText $rest -ListItemText $pathText -ResultType $result.ResultType -ToolTip $result.ToolTip
+            }
+        }
+    )
+
+    if ($results.Count -eq 0 -and $EchoText) {
+        return @(New-Md5sumCompletionResult -CompletionText $EchoText -ListItemText $EchoText -ResultType 'ParameterValue' -ToolTip 'Quote the whole name to complete a file name that contains a comma.')
+    }
+
+    $results
+}
+
 function Complete-Md5sum {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'wordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; wordToComplete spans past the cursor and unescapes quotes.')]
     param(
         [string]$wordToComplete,
         [System.Management.Automation.Language.CommandAst]$commandAst,
@@ -204,11 +237,35 @@ function Complete-Md5sum {
 
     $currentWord = Get-Md5sumCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
+    # A settled '--' ends option parsing (md5sum has no option that takes a value): every
+    # later word is a FILE, so a dash-leading word completes as a path.
+    # The word under the cursor may be one segment of an unquoted comma list (a,b), even
+    # when the cursor is still in its first segment.
+    $terminated = $false
+    $inCommaList = $false
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $cursorPosition) {
+            $inCommaList = $element.Extent.StartOffset -lt $cursorPosition -and $element -is [System.Management.Automation.Language.ArrayLiteralAst]
+            break
+        }
+
+        $value = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($value -ceq '--') {
+            $terminated = $true
+        }
+    }
+
     if ([string]::IsNullOrEmpty($currentWord)) {
         return Get-Md5sumPathCompletions -InputPath ''
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if ($currentWord -notmatch '^[''"\u2018-\u201E]' -and ($currentWord.Contains(',') -or $inCommaList)) {
+        # The list is read up to the cursor; PowerShell replaces the whole segment under the
+        # cursor, text right of the cursor included, which is what wordToComplete holds.
+        return Get-Md5sumListSegmentCompletions -ListText $currentWord -Segment $currentWord.Substring($currentWord.LastIndexOf(',') + 1) -EchoText $wordToComplete
+    }
+
+    if (-not $terminated -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-Md5sumCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
