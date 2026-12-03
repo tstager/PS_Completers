@@ -349,18 +349,73 @@ function Resolve-CodeInsidersCommandName {
 }
 
 function Invoke-CodeInsidersCapture {
-    param([string[]]$Arguments)
+    param(
+        [string[]]$Arguments,
+        [int]$TimeoutMs = 5000,
+        [int]$MaximumBytes = 1MB
+    )
 
     $commandName = Resolve-CodeInsidersCommandName
     if ([string]::IsNullOrWhiteSpace($commandName)) {
         return @()
     }
 
+    # Stdin is closed so nothing can wait for input. One deadline covers both the end of the
+    # output (a descendant holding the pipe open counts) and the exit; output goes into a
+    # fixed-size stream, so a write past the cap faults the copy instead of growing memory.
+    # On a miss the process tree is killed and the caller caches the empty result briefly.
+    $text = $null
+    $started = $false
+    $errorCountBefore = $Error.Count
+    $process = [System.Diagnostics.Process]::new()
+    $bytes = [byte[]]::new($MaximumBytes)
+    $buffer = [System.IO.MemoryStream]::new($bytes, $true)
     try {
-        @(& $commandName @Arguments 2>$null | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' })
+        $process.StartInfo = [System.Diagnostics.ProcessStartInfo]::new($commandName)
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardInput = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        foreach ($argument in @($Arguments)) {
+            [void]$process.StartInfo.ArgumentList.Add($argument)
+        }
+
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $started = $process.Start()
+        $process.StandardInput.Close()
+        $copy = $process.StandardOutput.BaseStream.CopyToAsync($buffer)
+        [void]$process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        if ($copy.Wait($TimeoutMs) -and
+            $process.WaitForExit([int][math]::Max(0, $TimeoutMs - $clock.ElapsedMilliseconds))) {
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes, 0, [int]$buffer.Position)
+        }
     } catch {
-        @()
+        $text = $null
+    } finally {
+        if ($started) {
+            try {
+                if (-not $process.HasExited) {
+                    $process.Kill($true)
+                }
+            } catch {
+                $text = $null
+            }
+        }
+
+        $process.Dispose()
+        $buffer.Dispose()
+        # A launcher that fails, hangs or floods is a cached miss, not a fault to leave in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
     }
+
+    if ($null -eq $text) {
+        return @()
+    }
+
+    @(($text -replace '\e\[[0-9;?]*[ -/]*[@-~]', '') -split '\r?\n')
 }
 
 function Remove-CodeInsidersOuterQuotes {
@@ -1052,6 +1107,12 @@ function Complete-CodeInsidersNative {
 
     $state = Get-CodeInsidersCommandState -CommandAst $CommandAst -CursorPosition $CursorPosition
 
+    # After the end-of-options marker every remaining argument is a path: no subcommands, no
+    # options and no attached option values ('-- --sync=o' is a path, not --sync's value).
+    if ($state.AfterDoubleDash) {
+        return @(Get-CodeInsidersPathCompletions -InputPath $state.CurrentToken)
+    }
+
     # A quote may open only the value (--file='a b) or the whole word ('--file=a b).
     if ((ConvertFrom-CodeInsidersTypedWord -Value $state.CurrentToken) -match '^(?<option>--[A-Za-z0-9-]+)=(?<value>.*)$') {
         $inlineOptionToken = $matches['option']
@@ -1067,11 +1128,6 @@ function Complete-CodeInsidersNative {
 
     if ($state.PendingValue) {
         return Get-CodeInsidersValueResults -ValueKind $state.PendingValue.Option.ValueKinds[$state.PendingValue.ValueIndex] -CurrentValue $state.CurrentToken -State $state
-    }
-
-    # After the end-of-options marker every remaining argument is a path: no subcommands, no options.
-    if ($state.AfterDoubleDash) {
-        return @(Get-CodeInsidersPathCompletions -InputPath $state.CurrentToken)
     }
 
     if ($state.CurrentToken.StartsWith('-')) {
