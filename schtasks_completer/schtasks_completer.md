@@ -91,7 +91,7 @@ Load it into the current session with:
 On first use, the script initializes `$script:SchtasksCompletionCatalog` by:
 
 - running `schtasks.exe /?`
-- parsing the `Parameter List:` section to discover top-level tokens
+- parsing the option declaration rows to discover top-level tokens: a switch indented by two to eight spaces, then a column gap of two or more spaces (after an argument name such as `system` or `[password]`) before the description. Section headings such as `Parameter List:` are localized, so they are not used; prose that only mentions a switch has no column gap and is ignored, and a help call that exits with an error contributes nothing
 - treating the discovered top-level tokens except `/?` as subcommands
 - running `schtasks.exe <subcommand> /?` for each discovered subcommand
 - parsing each subcommand help page to collect its option tokens
@@ -158,9 +158,9 @@ For `/TN`, the script runs:
 schtasks.exe /Query /FO CSV /NH
 ```
 
-`/NH` suppresses the header row that schtasks otherwise repeats for every task folder. It takes the task names from the first (`TaskName`) column, sorts them uniquely, and caches them for 60 seconds.
+`/NH` suppresses the header row that schtasks otherwise repeats for every task folder. It takes the task names from the first (`TaskName`) column, sorts them uniquely, and caches them for 60 seconds; an empty result is cached the same way.
 
-Task-name suggestions are only returned for `/TN` when the active subcommand is **not** `/Create`. A typed prefix matches with or without the leading `\` (`Mic` finds `\Microsoft\...`).
+Task-name suggestions are only returned for `/TN` when the active subcommand is **not** `/Create` and the line has no `/S`. `/S` counts anywhere on the line, before or after the cursor, and in any spelling that PowerShell reads as `/S` (`"/S"`, `'/s'`). With `/S` the tasks live on another system, which is not queried on Tab: `/TN` keeps what you typed or, on an empty word, inserts `\` (the root task folder, in the quote you opened) under the menu entry `<path\taskname>`; no local task query runs. A typed prefix matches with or without the leading `\` (`Mic` finds `\Microsoft\...`).
 
 ### Path completion
 
@@ -171,9 +171,11 @@ The completer uses filesystem completion for:
 
 Relative input stays relative, a trailing separator lists that directory, and an empty word lists the current directory.
 
+With `/S` on the line, the `/TR` program is on the other system, so local names are not offered: `/TR` keeps what you typed or, on an empty word, inserts `C:\` under the menu entry `<program-path>`. `/XML` keeps local path completion, because `schtasks` reads that file on the local machine.
+
 ### Token parsing behavior
 
-The script derives the current token from the command line text so it can continue suggesting values correctly when the cursor is on a partially typed token or after trailing whitespace. Only command elements that end before the cursor count as already typed, so completing inside an earlier token (for example inside `/Query`) sees the same context as typing it fresh.
+The script derives the current token from the command line text so it can continue suggesting values correctly when the cursor is on a partially typed token or after trailing whitespace. Only command elements that end before the cursor count as already typed, so completing inside an earlier token (for example inside `/Query`) sees the same context as typing it fresh. The one exception is `/S`, which is looked for on the whole line (see Task-name completion).
 
 ## Dependencies or external command expectations
 

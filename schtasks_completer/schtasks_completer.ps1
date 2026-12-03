@@ -22,32 +22,29 @@ function Invoke-SchtasksHelpText {
         return @()
     }
 
-    @($null | & schtasks.exe @Arguments '/?' 2>$null)
+    $lines = @($null | & schtasks.exe @Arguments '/?' 2>$null)
+    # A failed call prints a diagnostic, not a help page.
+    if ($LASTEXITCODE -ne 0) {
+        return @()
+    }
+
+    $lines
 }
 
 function Get-SchtasksParameterMap {
     param([string[]]$Lines)
 
+    # Section headings are localized, so declaration rows are found by their shape: a
+    # switch in the shallow option column, then a column gap (with an argument name such as
+    # 'system' or '[password]' before it) and the description. Usage and example
+    # continuation lines that start with a switch sit deeper (9 or more spaces); usage rows
+    # start with '['; prose that merely mentions a switch has no column gap.
     $result = @{}
-    $inParameterList = $false
     $currentToken = $null
 
     foreach ($line in $Lines) {
-        if ($line -match '^\s*Parameter List:\s*$') {
-            $inParameterList = $true
-            continue
-        }
-
-        if (-not $inParameterList) {
-            continue
-        }
-
-        if ($line -match '^\s*Examples?:\s*$') {
-            break
-        }
-
         # '?' is not a word character, so a \b anchor would drop the '/?' row.
-        if ($line -match '^\s*(/(?:\?|[A-Za-z][A-Za-z0-9]*))(?=\s|$)') {
+        if ($line -match '^ {2,8}(/(?:\?|[A-Za-z][A-Za-z0-9]*))(?:\s*$| {2,}\S| +\S+ {2,}\S)') {
             $currentToken = $matches[1]
             if (-not $result.ContainsKey($currentToken)) {
                 $result[$currentToken] = New-Object System.Collections.Generic.List[string]
@@ -341,19 +338,43 @@ function New-SchtasksCompletionResult {
     param(
         [string]$CompletionText,
         [string]$ResultType,
-        [string]$ToolTip
+        [string]$ToolTip,
+        [string]$ListItemText
     )
 
     if ([string]::IsNullOrWhiteSpace($ToolTip)) {
         $ToolTip = $CompletionText
     }
 
+    if ([string]::IsNullOrEmpty($ListItemText)) {
+        $ListItemText = $CompletionText
+    }
+
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
-        $CompletionText,
+        $ListItemText,
         $ResultType,
         $ToolTip
     )
+}
+
+function New-SchtasksRemoteValueResult {
+    # A value that lives on the /S system, which is not queried on Tab: keep what was typed,
+    # or offer an editable start ('\' for a task path) under the slot's placeholder. Any
+    # result keeps PowerShell's file completion from listing local names.
+    param(
+        [string]$Word,
+        [string]$Example,
+        [string]$Placeholder,
+        [string]$ToolTip
+    )
+
+    $quote = if ($Word -match '^[''"]') { $Word.Substring(0, 1) } else { '' }
+    if ($Word.Trim('"', "'").Length -gt 0) {
+        return New-SchtasksCompletionResult -CompletionText $Word -ResultType 'ParameterValue' -ToolTip $ToolTip
+    }
+
+    New-SchtasksCompletionResult -CompletionText ($quote + $Example + $quote) -ResultType 'ParameterValue' -ToolTip $ToolTip -ListItemText $Placeholder
 }
 
 function Get-SchtasksPathCompletions {
@@ -400,7 +421,7 @@ function Update-SchtasksTaskNameCache {
     $lastUpdated = $script:SchtasksCompletionCatalog.TaskNameCacheUpdated
     if ($null -ne $lastUpdated) {
         $cacheAge = (Get-Date) - $lastUpdated
-        if ($cacheAge.TotalSeconds -lt 60 -and $script:SchtasksCompletionCatalog.TaskNameCache.Count -gt 0) {
+        if ($cacheAge.TotalSeconds -lt 60) {
             return
         }
     }
@@ -497,7 +518,9 @@ function Get-SchtasksValueSlotCompletionList {
         [string]$Option,
         [string]$Subcommand,
         [string]$CurrentWord,
-        [string[]]$TokensBeforeCurrent
+        [string[]]$TokensBeforeCurrent,
+        # /S names another system anywhere on the line: its tasks and program paths are not local.
+        [bool]$RemoteSystem
     )
 
     $word = if ($null -eq $CurrentWord) { '' } else { $CurrentWord }
@@ -505,6 +528,10 @@ function Get-SchtasksValueSlotCompletionList {
 
     switch ($Slot.Kind) {
         'TaskName' {
+            if ($RemoteSystem) {
+                return @(New-SchtasksRemoteValueResult -Word $word -Example '\' -Placeholder $Slot.Placeholder -ToolTip $Slot.ToolTip)
+            }
+
             $names = @()
             if ($Subcommand -and -not $Subcommand.Equals('/Create', [System.StringComparison]::OrdinalIgnoreCase)) {
                 $names = @(Get-SchtasksTaskNameCompletions -WordToComplete $word)
@@ -521,6 +548,11 @@ function Get-SchtasksValueSlotCompletionList {
             return @()
         }
         'Path' {
+            # The /TR program runs on the /S system; a /XML file is still read locally.
+            if ($RemoteSystem -and $Option -eq '/tr') {
+                return @(New-SchtasksRemoteValueResult -Word $word -Example 'C:\' -Placeholder '<program-path>' -ToolTip $Slot.ToolTip)
+            }
+
             return @(Get-SchtasksPathCompletions -InputPath $word -AllowedExtensions $Slot.Extensions |
                 ForEach-Object { New-SchtasksCompletionResult -CompletionText $_ -ResultType 'ParameterValue' -ToolTip $_ })
         }
@@ -591,6 +623,18 @@ Register-ArgumentCompleter -Native -CommandName 'schtasks', 'schtasks.exe' -Scri
             ForEach-Object { $_.Extent.Text }
     )
 
+    # /S anywhere on the line but under the cursor, by its decoded value ("/S", '/s'),
+    # selects another system.
+    $remoteSystem = @(
+        $commandAst.CommandElements |
+            Select-Object -Skip 1 |
+            Where-Object {
+                ($_.Extent.EndOffset -lt $cursorPosition -or $_.Extent.StartOffset -gt $cursorPosition) -and
+                $_ -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                $_.Value -eq '/s'
+            }
+    ).Count -gt 0
+
     $activeSubcommand = Get-SchtasksActiveSubcommand -Tokens $tokensBeforeCurrent -KnownSubcommands $script:SchtasksCompletionCatalog.Subcommands
     $expectedValueOption = Get-SchtasksExpectedValueOption -TokensBeforeCurrent $tokensBeforeCurrent -KnownSubcommands $script:SchtasksCompletionCatalog.Subcommands
 
@@ -599,7 +643,7 @@ Register-ArgumentCompleter -Native -CommandName 'schtasks', 'schtasks.exe' -Scri
         $yieldsToSwitch = $slot -and $slot.ContainsKey('Optional') -and $slot.Optional -and $currentWord.StartsWith('/')
         if ($slot -and -not $yieldsToSwitch) {
             # A value slot is terminal: never fall through to the option-name list.
-            return @(Get-SchtasksValueSlotCompletionList -Slot $slot -Option $expectedValueOption -Subcommand $activeSubcommand -CurrentWord $currentWord -TokensBeforeCurrent $tokensBeforeCurrent)
+            return @(Get-SchtasksValueSlotCompletionList -Slot $slot -Option $expectedValueOption -Subcommand $activeSubcommand -CurrentWord $currentWord -TokensBeforeCurrent $tokensBeforeCurrent -RemoteSystem $remoteSystem)
         }
     }
 
