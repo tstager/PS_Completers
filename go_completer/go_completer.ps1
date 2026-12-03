@@ -667,6 +667,43 @@ function ConvertTo-GoQuotedValue {
     $QuoteCharacter + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + $QuoteCharacter
 }
 
+function New-GoTypedTextResult {
+    # A name slot with nothing to offer: the placeholder is only the menu label.
+    # Accepting it keeps the typed word as one literal argument, or inserts an
+    # empty quoted one when nothing is typed. A bare word with backtick escapes
+    # is read as PowerShell reads it (a`;b is a;b) and single-quoted, so a
+    # decoded leading dash stays part of the value; nothing is evaluated.
+    param(
+        [string]$WordToComplete,
+        [string]$ListItemText,
+        [string]$ToolTip
+    )
+
+    $quoteCharacter = Get-GoQuoteCharacter -InputText $WordToComplete
+    $value = ConvertFrom-GoTypedWord -InputText $WordToComplete
+    if ($null -eq $quoteCharacter -and $value.Contains('`')) {
+        $command = [System.Management.Automation.Language.Parser]::ParseInput("go $value", [ref]$null, [ref]$null).Find(
+            { $args[0] -is [System.Management.Automation.Language.CommandAst] }, $false)
+        if ($command -and $command.CommandElements.Count -eq 2 -and $command.CommandElements[1].Extent.Text -ceq $value) {
+            $element = $command.CommandElements[1]
+            if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+                ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and @($element.NestedExpressions).Count -eq 0)) {
+                $value = $element.Value
+                $quoteCharacter = "'"
+            }
+        }
+    }
+
+    $completionText = if ([string]::IsNullOrEmpty($value)) {
+        $quote = if ($quoteCharacter) { $quoteCharacter } else { "'" }
+        $quote + $quote
+    } else {
+        ConvertTo-GoQuotedValue -Value $value -QuoteCharacter $quoteCharacter
+    }
+
+    New-GoCompletionResult -CompletionText $completionText -ListItemText $ListItemText -ToolTip $ToolTip
+}
+
 function Get-GoPathCompletions {
     param(
         [string]$InputText,
@@ -832,6 +869,7 @@ function Get-GoCommandContext {
     $testArgsSeen = $false
     $operandCount = 0
     $flagModel = $null
+    $terminated = $false
 
     foreach ($token in $Tokens) {
         if ($pendingOption) {
@@ -868,6 +906,17 @@ function Get-GoCommandContext {
 
         if ($commandName -eq 'test' -and $baseName -eq '-args') {
             $testArgsSeen = $true
+            continue
+        }
+
+        # A settled `--` ends go's flag parsing; every later word is an operand.
+        if ($terminated) {
+            $operandCount++
+            continue
+        }
+
+        if ($token -ceq '--') {
+            $terminated = $true
             continue
         }
 
@@ -912,6 +961,7 @@ function Get-GoCommandContext {
         EnvMode       = $envMode
         TestArgsSeen  = $testArgsSeen
         OperandCount  = $operandCount
+        Terminated    = $terminated
         FlagModel     = $flagModel
     }
 }
@@ -1063,7 +1113,7 @@ function Get-GoEnvNameCompletions {
         return $results
     }
 
-    New-GoCompletionResult -CompletionText '<NAME>' -ToolTip 'Go environment variable name'
+    New-GoTypedTextResult -WordToComplete $WordToComplete -ListItemText '<NAME>' -ToolTip 'Go environment variable name'
 }
 
 function Get-GoPackagePatternCompletions {
@@ -1250,13 +1300,13 @@ Register-ArgumentCompleter -Native -CommandName @('go', 'go.exe') -ScriptBlock {
     # go parses a command's flags only up to its first operand; later dashed
     # words are operands ('malformed import path "-race"'), and go run hands
     # them to the program. go test reads flags anywhere, and help and tool
-    # operands are a topic or a tool name.
-    $flagsClosed = $context.OperandCount -gt 0 -and @('test', 'help', 'tool') -notcontains $context.Command
-    if ($flagsClosed -and $context.Command -eq 'run') {
+    # operands are a topic or a tool name. A settled `--` closes flags for every command.
+    $flagsClosed = $context.Terminated -or ($context.OperandCount -gt 0 -and @('test', 'help', 'tool') -notcontains $context.Command)
+    if ($context.OperandCount -gt 0 -and $context.Command -eq 'run') {
         return
     }
 
-    if ($currentWord -like '-*=*') {
+    if ($currentWord -like '-*=*' -and -not $flagsClosed) {
         $equalsIndex = $currentWord.IndexOf('=')
         $flagPart = Get-GoOptionBaseName -Token $currentWord.Substring(0, $equalsIndex)
         $valuePart = $currentWord.Substring($equalsIndex + 1)
@@ -1362,7 +1412,7 @@ Register-ArgumentCompleter -Native -CommandName @('go', 'go.exe') -ScriptBlock {
         if ($toolResults) {
             $toolResults | Get-GoUniqueCompletions
         } else {
-            New-GoCompletionResult -CompletionText '<tool-name>' -ToolTip 'go tool name'
+            New-GoTypedTextResult -WordToComplete $currentWord -ListItemText '<tool-name>' -ToolTip 'go tool name'
         }
 
         return
