@@ -63,18 +63,34 @@ Register-ArgumentCompleter -Native -CommandName 'netsh', 'netsh.exe' -ScriptBloc
                 return
             }
             'Text' {
-                # Free-form remote machine / user name: a placeholder (and the local
-                # machine name for -r) instead of the command tree or the filesystem.
-                $candidates = @($expectedOption.Placeholder)
+                # Free-form remote machine / user name: an editable example listed under its
+                # <placeholder> (and the local machine name for -r) instead of the command tree
+                # or the filesystem. A typed name that matches none is kept as typed. A quoted
+                # name is matched on its decoded text and the result keeps the typed quote.
+                $candidates = @([pscustomobject]@{ Text = $expectedOption.Example; List = $expectedOption.Placeholder })
                 if ($expectedOption.Token -eq '-r' -and -not [string]::IsNullOrWhiteSpace($env:COMPUTERNAME)) {
-                    $candidates = @($env:COMPUTERNAME) + $candidates
+                    $candidates = @([pscustomobject]@{ Text = $env:COMPUTERNAME; List = $env:COMPUTERNAME }) + $candidates
                 }
 
-                foreach ($candidate in $candidates) {
-                    if ([string]::IsNullOrWhiteSpace($currentWord) -or $candidate -like ([System.Management.Automation.WildcardPattern]::Escape($currentWord) + '*')) {
-                        New-NetshCompletionResult -CompletionText $candidate -ResultType 'ParameterValue' -ToolTip $expectedOption.ToolTip
+                $word = ConvertFrom-NetshTypedWord -Text (Get-NetshCursorWord -CommandAst $commandAst -CursorPosition $cursorPosition).Text
+                $matched = @(
+                    foreach ($candidate in $candidates) {
+                        if ([string]::IsNullOrWhiteSpace($word.Value) -or $candidate.Text -like ([System.Management.Automation.WildcardPattern]::Escape($word.Value) + '*')) {
+                            [System.Management.Automation.CompletionResult]::new((ConvertTo-NetshArgumentText -Value $candidate.Text -Quote $word.Quote), $candidate.List, 'ParameterValue', $expectedOption.ToolTip)
+                        }
+                    }
+                )
+
+                if ($matched.Count -eq 0) {
+                    $element = $commandAst.CommandElements |
+                        Where-Object { $_.Extent.StartOffset -lt $cursorPosition -and $_.Extent.EndOffset -ge $cursorPosition } |
+                        Select-Object -First 1
+                    if ($element) {
+                        $matched = @([System.Management.Automation.CompletionResult]::new($element.Extent.Text, $element.Extent.Text, 'ParameterValue', $expectedOption.ToolTip))
                     }
                 }
+
+                $matched
                 return
             }
             default {
@@ -84,18 +100,46 @@ Register-ArgumentCompleter -Native -CommandName 'netsh', 'netsh.exe' -ScriptBloc
     }
 
     $parsedState = Get-NetshParsedState -Tokens $tokensBeforeCurrent
-    Ensure-NetshPathLoaded -PathTokens $parsedState.ContextTokens
-    $resolved = Resolve-NetshCommandPath -BasePathTokens $parsedState.ContextTokens -Tokens $parsedState.CommandTokens
+
+    # A -c context is walked one catalog level at a time, so help is only requested for
+    # known paths. A context with an unknown component starts no process: an empty or option
+    # word still gets the global options, and any other typed word is kept as typed, so
+    # PowerShell does not fall back to file names.
+    $contextPath = Resolve-NetshCommandPath -BasePathTokens @() -Tokens $parsedState.ContextTokens
+    if ($contextPath.Remaining.Count -gt 0) {
+        $unknownContextResults = @(
+            if ([string]::IsNullOrEmpty($currentWord) -or $currentWord -like '-*' -or $currentWord -like '/*') {
+                foreach ($item in (Get-NetshGlobalOptionSuggestions -WordToComplete $currentWord)) {
+                    New-NetshCompletionResult -CompletionText $item.CompletionText -ResultType $item.ResultType -ToolTip $item.ToolTip
+                }
+            }
+        )
+
+        if ($unknownContextResults.Count -eq 0) {
+            $element = $commandAst.CommandElements |
+                Select-Object -Skip 1 |
+                Where-Object { $_.Extent.StartOffset -lt $cursorPosition -and $_.Extent.EndOffset -ge $cursorPosition } |
+                Select-Object -First 1
+            if ($element) {
+                $unknownContextResults = @([System.Management.Automation.CompletionResult]::new($element.Extent.Text, $element.Extent.Text, 'ParameterValue', 'Command in an unknown netsh context.'))
+            }
+        }
+
+        return $unknownContextResults
+    }
+
+    $resolved = Resolve-NetshCommandPath -BasePathTokens $contextPath.PathTokens -Tokens $parsedState.CommandTokens
     Ensure-NetshPathLoaded -PathTokens $resolved.PathTokens
     $activeNode = Get-NetshNode -PathTokens $resolved.PathTokens
     if (-not $activeNode) {
         $activeNode = Get-NetshNode -PathTokens $resolved.PathTokens -Create
     }
 
-    # Machine-state and path values for tags such as name=, scenario=, program=.
+    # Machine-state and path values for tags such as name=, scenario=, program=. They
+    # describe this machine, so a remote target (-r) gets only the help-derived hints.
     $tagValueSource = $null
     $tagValue = Get-NetshCursorTagValue -CommandAst $commandAst -CursorPosition $cursorPosition
-    if ($tagValue) {
+    if ($tagValue -and -not $parsedState.Remote) {
         $commandWords = @($resolved.PathTokens) + @($resolved.Remaining | Where-Object { $_ -notmatch '=' })
         $tagValueSource = Get-NetshTagValueSource -CommandWords $commandWords -Tag $tagValue.Tag
     }
@@ -202,15 +246,16 @@ Key helpers:
 The registered completer:
 - reconstructs the current token with `Get-NetshCurrentToken`; option values (`-a`, `-f`, `-c`) and attached tag values instead take the parser's word under the cursor (`Get-NetshCursorWord`) and decode it with `ConvertFrom-NetshTypedWord`, which keeps the opening quote (ASCII or typographic) and resolves doubled quotes and backtick escapes through the tokenizer
 - finds prior tokens with `Get-NetshTokensBeforeCurrent`, which keeps only the command elements whose extent ends before the cursor, so mid-token, end-of-token and trailing-space cursors behave the same and a command after another statement on the line still resolves
-- offers the global options (`-a`, `-c`, `-r`, `-u`, `-p`, `-f`, `/?`, `-?`) for a `-` or `/` prefixed word or before any context is typed; `-r` and `-u` complete a `<RemoteMachine>` (plus the local machine name) or `<DomainName\UserName>` placeholder rather than the command tree
-- separates root global-option state from command tokens with `Get-NetshParsedState`
+- offers the global options (`-a`, `-c`, `-r`, `-u`, `-p`, `-f`, `/?`, `-?`) for a `-` or `/` prefixed word or before any context is typed; `-r` and `-u` complete the editable examples `RemoteMachine` (after the local machine name) and `DomainName\UserName`, listed as `<RemoteMachine>` and `<DomainName\UserName>`, rather than the command tree. A typed name that matches neither is returned unchanged, so PowerShell does not fall back to file names. A quoted name (`-r "Rem`) is matched on its decoded text and the example keeps the typed quote (`"RemoteMachine"`)
+- separates root global-option state from command tokens with `Get-NetshParsedState`, which also records a remote target (`-r host`)
+- resolves a `-c` context one catalog level at a time with `Resolve-NetshCommandPath`, so help is only requested for paths the catalog already lists, plus the working context `interface ip` (the legacy alias of `interface ipv4`), which `netsh interface /?` does not list. A context with an unknown component (`-c "bogus ctx"`) starts no `netsh` process: an empty, `-` or `/` word gets the global options, and any other typed word is returned unchanged, so PowerShell does not fall back to file names
 - resolves the deepest known command path with `Resolve-NetshCommandPath`
 - loads the active path on demand before returning suggestions
 
 This lets the completer keep command phrases and argument tags separate from free-form values.
 
 ## Live tag values
-When the word under the cursor is an attached `tag=value`, `Get-NetshTagValueSource` maps the command path and tag to a local source. The word is read from the parser (`Get-NetshCursorTagValue`), so an open quote such as `name="Ethernet 2` stays one word.
+When the word under the cursor is an attached `tag=value`, `Get-NetshTagValueSource` maps the command path and tag to a local source. The word is read from the parser (`Get-NetshCursorTagValue`), so an open quote such as `name="Ethernet 2` stays one word. A quote opened before the tag (`"name=Wi`) is decoded the same way, and the accepted word is wrapped whole in that quote (`"name=Wi-Fi 2"`).
 
 | Command path | Tag | Source |
 | --- | --- | --- |
@@ -228,6 +273,8 @@ When the word under the cursor is an attached `tag=value`, `Get-NetshTagValueSou
 - Any other unquoted tag value keeps a comma as part of the value (`name=Ethernet,`). PowerShell still replaces only the text after the comma, so a live name matching the full value is offered as its remainder, an unmatched remainder is echoed back, and an empty remainder offers the command's tags. None of these cases fall through to the filesystem.
 - `program=` and `traceFile=` complete paths once part of the path is typed. An empty value (or a lone quote) returns the bare tag, so the current directory is not listed.
 - Firewall rule names (`show|set|delete rule name=`) are not completed: `Get-NetFirewallRule` takes seconds on a typical machine.
+- With a remote target (`-r host`) none of these sources is used: interfaces, profiles, scenarios, services and paths describe this machine, so only the help-derived `tag=value` hints are offered and no listing runs.
+- Help-derived enum hints (`admin=ENABLED`) match a quoted value too: `admin="ena` offers `admin="ENABLED"`, and a quote opened before the tag (`"admin=ena`) wraps the whole word (`"admin=ENABLED"`).
 
 ## Global option handling
 The completer includes special handling for root options:
