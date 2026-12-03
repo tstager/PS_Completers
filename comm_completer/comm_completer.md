@@ -61,12 +61,14 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
 - Value-bearing options complete their documented values in the separate form (`--opt value`), the attached form (`--opt=value`) and for a partially typed value. Path-valued options use the script's own path completion. See the table below.
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
+- A `--` before the cursor ends option parsing, also when quoted (`'--'`, `"--"`), since comm receives the same word: later words, including dash-prefixed ones, complete as file operands. A `--` given as the value of `--output-delimiter` is that value, not the terminator.
+- The value slot is found from the word just before the cursor, so editing a value in the middle of a line (`comm --output-delimiter | README.md`) still completes it.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Option values
 
-- `--output-delimiter`: `<string>`
+- `--output-delimiter`: `<string>`. The delimiter is free text: a typed value that does not start the placeholder is kept as typed, so no filename is offered in its place.
 
 ## Representative validation scenarios
 

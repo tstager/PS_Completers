@@ -145,6 +145,37 @@ function Get-CommCurrentToken {
     ''
 }
 
+function Test-CommOptionsEnded {
+    # True when a '--' left of the active word ends option parsing. A '--' given as the
+    # separate value of --output-delimiter is that option's argument, not the terminator.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $pendingValue = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        # A constant word is compared by the value comm receives, so '--' and "--" count too.
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($pendingValue) {
+            $pendingValue = $false
+            continue
+        }
+
+        if ($text -ceq '--') {
+            return $true
+        }
+
+        $pendingValue = $text -ceq '--output-delimiter'
+    }
+
+    $false
+}
+
 function Get-CommPathCompletions {
     param([string]$InputPath)
 
@@ -192,7 +223,8 @@ function Get-CommPathCompletions {
 function Get-CommOptionValueCompletions {
     param(
         [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
+        [string]$CurrentWord,
+        [int]$CursorPosition
     )
 
     $option = $null
@@ -203,13 +235,11 @@ function Get-CommOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
+        # The option owning the slot is the word that ends before the cursor, not the line's
+        # last word, so a value slot followed by a later operand still completes its values.
+        $before = @($commandAst.CommandElements | Where-Object { $_.Extent.EndOffset -lt $CursorPosition } | ForEach-Object { $_.Extent.Text })
+        if ($before.Count -gt 1) {
+            $option = $before[-1]
         }
     }
 
@@ -231,13 +261,26 @@ function Get-CommOptionValueCompletions {
     }
 
     $values = if ($spec -is [scriptblock]) { @(& $spec) } else { @($spec) }
-    @(
+    $results = @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
                 New-CommCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
+    if ($results.Count -gt 0) {
+        return $results
+    }
+
+    # The slot is free text owned by the option: echo the whole typed word so PowerShell's
+    # filename fallback cannot offer a file in its place.
+    foreach ($element in $commandAst.CommandElements) {
+        if ($element.Extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $element.Extent.EndOffset) {
+            return @(New-CommCompletionResult -CompletionText $element.Extent.Text -ResultType 'ParameterValue' -ToolTip @($values)[0].Tip)
+        }
+    }
+
+    @()
 }
 
 function Get-CommOptionDescription {
@@ -261,7 +304,11 @@ function Complete-Comm {
 
     $currentWord = Get-CommCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-CommOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    if (Test-CommOptionsEnded -CommandAst $commandAst -CursorPosition $cursorPosition) {
+        return Get-CommPathCompletions -InputPath $currentWord
+    }
+
+    $optionValues = @(Get-CommOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -CursorPosition $cursorPosition)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
