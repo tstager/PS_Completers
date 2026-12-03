@@ -919,7 +919,9 @@ function Get-GawkPathCompletions {
     param(
         [string]$InputText,
         [string]$AttachedPrefix = '',
-        [string[]]$PreferredExtensions = @()
+        [string[]]$PreferredExtensions = @(),
+        # Text of the same argument that precedes the path inside the typed quote ('AWKPATH=').
+        [string]$LiteralPrefix = ''
     )
 
     $text = if ($null -eq $InputText) { '' } else { $InputText }
@@ -979,7 +981,7 @@ function Get-GawkPathCompletions {
 
         # A whole-word name starting with a dash would parse as a parameter: lead with '.\'
         # as PowerShell's own file completion does.
-        if (-not $AttachedPrefix -and -not $prefixText -and $item.Name -match '^[-\u2013-\u2015]') {
+        if (-not $AttachedPrefix -and -not $LiteralPrefix -and -not $prefixText -and $item.Name -match '^[-\u2013-\u2015]') {
             $pathText = '.' + [System.IO.Path]::DirectorySeparatorChar + $pathText
         }
 
@@ -987,7 +989,10 @@ function Get-GawkPathCompletions {
             $pathText += [System.IO.Path]::DirectorySeparatorChar
         }
 
-        $completionText = ConvertTo-GawkArgumentText -Text $pathText -QuoteCharacter $quoteCharacter
+        # Attached to a short option (-f, -vAWKPATH=) PowerShell ends the parameter token at '.'
+        # and other symbols ('-fprog.awk' reaches gawk as '-fprog' '.awk'): quote all but a plain word.
+        $pathQuote = if (-not $quoteCharacter -and $AttachedPrefix -match '^-[^-]' -and $pathText -notmatch '^[A-Za-z0-9_-]+$') { "'" } else { $quoteCharacter }
+        $completionText = ConvertTo-GawkArgumentText -Text ($LiteralPrefix + $pathText) -QuoteCharacter $pathQuote
 
         $tooltip = if ($item.PSIsContainer) {
             'Directory: {0}' -f $item.FullName
@@ -995,7 +1000,7 @@ function Get-GawkPathCompletions {
             $item.FullName
         }
 
-        New-GawkCompletionResult -CompletionText ($AttachedPrefix + $completionText) -ListItemText ($AttachedPrefix + $pathText) -ResultType 'ParameterValue' -ToolTip $tooltip
+        New-GawkCompletionResult -CompletionText ($AttachedPrefix + $completionText) -ListItemText ($AttachedPrefix + $LiteralPrefix + $pathText) -ResultType 'ParameterValue' -ToolTip $tooltip
     }
 }
 
@@ -1009,9 +1014,19 @@ function Get-GawkAssignmentCompletions {
     $equalsIndex = $word.IndexOf('=')
     if ($equalsIndex -ge 0) {
         # 'NAME=' is complete; offer the values the catalog knows for that variable.
-        $variableName = $word.Substring(0, $equalsIndex).Trim('"', "'").ToUpperInvariant()
-        $valueText = $word.Substring($equalsIndex + 1)
-        $valuePrefix = $AttachedPrefix + $word.Substring(0, $equalsIndex + 1)
+        $variableName = $word.Substring(0, $equalsIndex).ToUpperInvariant()
+        if ($word -match '^[''"\u2018-\u201E]') {
+            # A quote opened before NAME= encloses the whole assignment: render NAME=value inside it.
+            $valueText = $word.Substring(0, 1) + $word.Substring($equalsIndex + 1)
+            $valuePrefix = $AttachedPrefix
+            $literalPrefix = $word.Substring(1, $equalsIndex)
+            $variableName = $variableName.Substring(1)
+        } else {
+            $valueText = $word.Substring($equalsIndex + 1)
+            $valuePrefix = $AttachedPrefix + $word.Substring(0, $equalsIndex + 1)
+            $literalPrefix = ''
+        }
+
         $catalogValues = $script:GawkCompletionCatalog.AssignmentValues
         if (-not $catalogValues.ContainsKey($variableName)) {
             return @()
@@ -1020,13 +1035,13 @@ function Get-GawkAssignmentCompletions {
         $valueSource = $catalogValues[$variableName]
         if ($valueSource -is [string]) {
             if ($valueSource -eq 'Path') {
-                return @(Get-GawkPathCompletions -InputText $valueText -AttachedPrefix $valuePrefix)
+                return @(Get-GawkPathCompletions -InputText $valueText -AttachedPrefix $valuePrefix -LiteralPrefix $literalPrefix)
             }
 
             $valueSource = $script:GawkCompletionCatalog[$valueSource]
         }
 
-        return @(Get-GawkSimpleValueCompletions -Values $valueSource -CurrentWord $valueText -AttachedPrefix $valuePrefix)
+        return @(Get-GawkSimpleValueCompletions -Values $valueSource -CurrentWord $valueText -AttachedPrefix $valuePrefix -LiteralPrefix $literalPrefix)
     }
 
     $results = New-Object System.Collections.Generic.List[System.Management.Automation.CompletionResult]
@@ -1054,17 +1069,26 @@ function Get-GawkSimpleValueCompletions {
     param(
         [object[]]$Values,
         [string]$CurrentWord,
-        [string]$AttachedPrefix = ''
+        [string]$AttachedPrefix = '',
+        # Text of the same argument that precedes the value inside the typed quote ('FS=' in "FS=).
+        [string]$LiteralPrefix = ''
     )
 
     $word = if ($null -eq $CurrentWord) { '' } else { $CurrentWord }
+    $quoteCharacter = if ($word -match '^[''"\u2018-\u201E]') { $word.Substring(0, 1) } else { '' }
+    $word = ConvertFrom-GawkTypedWord -Text $word
 
     foreach ($value in @($Values)) {
         $text = if ($value -is [string]) { $value } else { $value.Text }
         $toolTip = if ($value -is [string]) { $value } else { $value.Tooltip }
 
-        if (($AttachedPrefix + $text).StartsWith($AttachedPrefix + $word, [System.StringComparison]::OrdinalIgnoreCase)) {
-            New-GawkCompletionResult -CompletionText ($AttachedPrefix + $text) -ResultType 'ParameterValue' -ToolTip $toolTip
+        if ($text.StartsWith($word, [System.StringComparison]::OrdinalIgnoreCase)) {
+            # Separators such as | ; , are shell syntax: insert the value as one literal. Attached to
+            # a short option (-F, -vFS=) PowerShell ends the parameter token at symbols such as
+            # [ and . ('-F[' splits in two, '-F:' is colon syntax), so only a plain word stays bare.
+            $valueQuote = if (-not $quoteCharacter -and $AttachedPrefix -match '^-[^-]' -and $text -notmatch '^[A-Za-z0-9_-]+$') { "'" } else { $quoteCharacter }
+            $completionText = $AttachedPrefix + (ConvertTo-GawkArgumentText -Text ($LiteralPrefix + $text) -QuoteCharacter $valueQuote)
+            New-GawkCompletionResult -CompletionText $completionText -ListItemText ($AttachedPrefix + $LiteralPrefix + $text) -ResultType 'ParameterValue' -ToolTip $toolTip
         }
     }
 }
@@ -1240,14 +1264,11 @@ function Get-GawkPositionalCompletions {
         return @()
     }
 
-    if ($State.AssignmentsAllowed -and -not [string]::IsNullOrWhiteSpace($CurrentWord) -and ($CurrentWord -match '^[A-Za-z_][A-Za-z0-9_]*$')) {
-        return @(Get-GawkAssignmentCompletions -CurrentWord $CurrentWord)
-    }
-
-    if ($State.AssignmentsAllowed -and [string]::IsNullOrWhiteSpace($CurrentWord)) {
+    # An operand that could still be a variable name may also be a file: offer both.
+    if ($State.AssignmentsAllowed -and ([string]::IsNullOrWhiteSpace($CurrentWord) -or $CurrentWord -match '^[A-Za-z_][A-Za-z0-9_]*$')) {
         return @(
-            (Get-GawkAssignmentCompletions -CurrentWord $CurrentWord) +
-            (Get-GawkPathCompletions -InputText $CurrentWord)
+            @(Get-GawkAssignmentCompletions -CurrentWord $CurrentWord) +
+            @(Get-GawkPathCompletions -InputText $CurrentWord)
         )
     }
 
@@ -1267,9 +1288,11 @@ function Complete-GawkNative {
 
     # Tokenise the raw command text up to the cursor instead of using
     # CommandElements: the parser drops a bare comma ('-F,'), and text after
-    # the cursor must not influence the parse state.
-    $commandText = $CommandAst.Extent.Text
-    $relativeCursor = [Math]::Max(0, [Math]::Min($CursorPosition - $CommandAst.Extent.StartOffset, $commandText.Length))
+    # the cursor must not influence the parse state. The text starts at the
+    # command name, so an invocation operator ('& gawk') is not a token.
+    $commandStart = $CommandAst.CommandElements[0].Extent.StartOffset
+    $commandText = $CommandAst.Extent.Text.Substring($commandStart - $CommandAst.Extent.StartOffset)
+    $relativeCursor = [Math]::Max(0, [Math]::Min($CursorPosition - $commandStart, $commandText.Length))
     $prefixText = $commandText.Substring(0, $relativeCursor)
     [object[]]$rawTokens = @([regex]::Matches($prefixText, '(?:["\u201C-\u201E][^"\u201C-\u201E]*["\u201C-\u201E]?|[''\u2018-\u201B][^''\u2018-\u201B]*[''\u2018-\u201B]?|[^\s"''\u2018-\u201E]+)+') | ForEach-Object { $_.Value })
     if ($rawTokens.Count -eq 0) {
@@ -1292,17 +1315,45 @@ function Complete-GawkNative {
     }
 
     $state = Update-GawkParseState -CompletedTokens $completedTokens
+    $results = @(Get-GawkWordCompletions -State $state -CurrentWord $currentWord)
 
-    if ($state.PendingSeparateOption) {
-        $definition = Get-GawkOptionDefinition -CanonicalOption $state.PendingSeparateOption
-        return @(Get-GawkValueCompletions -Definition $definition -CurrentWord $currentWord)
+    # PowerShell replaces only $WordToComplete. Where it ends a parameter token inside the word
+    # ('-F:' is colon syntax, '-F[' and '-vFS=[' end the token at '['), the head stays on the line:
+    # emit only the text after it, and drop a candidate that does not start with it ('-F:' has no
+    # insertion that yields a separator argument).
+    $head = ''
+    if (-not $cursorAfterWhitespace -and $null -ne $WordToComplete -and $currentWord.Length -gt $WordToComplete.Length -and
+        $currentWord.EndsWith($WordToComplete, [System.StringComparison]::Ordinal)) {
+        $head = $currentWord.Substring(0, $currentWord.Length - $WordToComplete.Length)
     }
 
-    if (-not $state.EndOfOptions -and $currentWord.StartsWith('--')) {
-        $equalsIndex = $currentWord.IndexOf('=')
+    if ($head -notmatch '^-[^''"\u2018-\u201E]*$') {
+        return $results
+    }
+
+    foreach ($result in $results) {
+        if ($result.CompletionText.Length -gt $head.Length -and $result.CompletionText.StartsWith($head, [System.StringComparison]::Ordinal)) {
+            [System.Management.Automation.CompletionResult]::new($result.CompletionText.Substring($head.Length), $result.ListItemText, $result.ResultType, $result.ToolTip)
+        }
+    }
+}
+
+function Get-GawkWordCompletions {
+    param(
+        [hashtable]$State,
+        [string]$CurrentWord
+    )
+
+    if ($State.PendingSeparateOption) {
+        $definition = Get-GawkOptionDefinition -CanonicalOption $State.PendingSeparateOption
+        return @(Get-GawkValueCompletions -Definition $definition -CurrentWord $CurrentWord)
+    }
+
+    if (-not $State.EndOfOptions -and $CurrentWord.StartsWith('--')) {
+        $equalsIndex = $CurrentWord.IndexOf('=')
         if ($equalsIndex -ge 0) {
-            $left = $currentWord.Substring(0, $equalsIndex)
-            $right = $currentWord.Substring($equalsIndex + 1)
+            $left = $CurrentWord.Substring(0, $equalsIndex)
+            $right = $CurrentWord.Substring($equalsIndex + 1)
             $canonical = Resolve-GawkLongOption -Token $left
             if ($canonical) {
                 $definition = Get-GawkOptionDefinition -CanonicalOption $canonical
@@ -1313,30 +1364,30 @@ function Complete-GawkNative {
             }
         }
 
-        return @(Get-GawkOptionCompletions -CurrentWord $currentWord)
+        return @(Get-GawkOptionCompletions -CurrentWord $CurrentWord)
     }
 
-    if (-not $state.EndOfOptions -and $currentWord.StartsWith('-') -and ($currentWord -ne '-')) {
-        if ($currentWord.Length -ge 2) {
-            $shortToken = $currentWord.Substring(0, 2)
+    if (-not $State.EndOfOptions -and $CurrentWord.StartsWith('-') -and ($CurrentWord -ne '-')) {
+        if ($CurrentWord.Length -ge 2) {
+            $shortToken = $CurrentWord.Substring(0, 2)
             if ($script:GawkCompletionCatalog.ShortOptionMap.ContainsKey($shortToken)) {
                 $canonical = $script:GawkCompletionCatalog.ShortOptionMap[$shortToken]
                 $definition = Get-GawkOptionDefinition -CanonicalOption $canonical
                 if ($definition.ValueMode -eq 'Required' -or $definition.ValueMode -eq 'Optional') {
-                    $attachedValue = if ($currentWord.Length -gt 2) { $currentWord.Substring(2) } else { '' }
-                    return @(Get-GawkValueCompletions -Definition $definition -CurrentWord $attachedValue -AttachedPrefix $currentWord.Substring(0, 2))
+                    $attachedValue = if ($CurrentWord.Length -gt 2) { $CurrentWord.Substring(2) } else { '' }
+                    return @(Get-GawkValueCompletions -Definition $definition -CurrentWord $attachedValue -AttachedPrefix $CurrentWord.Substring(0, 2))
                 }
             }
         }
 
-        return @(Get-GawkOptionCompletions -CurrentWord $currentWord)
+        return @(Get-GawkOptionCompletions -CurrentWord $CurrentWord)
     }
 
-    if (-not $state.EndOfOptions -and ($currentWord -eq '-')) {
-        return @(Get-GawkOptionCompletions -CurrentWord $currentWord)
+    if (-not $State.EndOfOptions -and ($CurrentWord -eq '-')) {
+        return @(Get-GawkOptionCompletions -CurrentWord $CurrentWord)
     }
 
-    @(Get-GawkPositionalCompletions -State $state -CurrentWord $currentWord)
+    @(Get-GawkPositionalCompletions -State $State -CurrentWord $CurrentWord)
 }
 
 Register-ArgumentCompleter -Native -CommandName @('gawk', 'gawk.exe', 'awk', 'awk.exe') -ScriptBlock {

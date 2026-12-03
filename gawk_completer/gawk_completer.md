@@ -83,7 +83,7 @@ This lets the completer recognize safe GNU-style long-option abbreviations witho
 
 ### 4. Parse-state tracking
 
-`Complete-GawkNative` tokenises the raw command text up to the cursor itself (quoted segments kept whole) rather than using `CommandElements`, because the PowerShell parser drops a bare comma such as the one in `-F,` and because text after the cursor must not influence the parse state when editing mid-line.
+`Complete-GawkNative` tokenises the raw command text from the command name up to the cursor itself (quoted segments kept whole; a leading `&` is skipped) rather than using `CommandElements`, because the PowerShell parser drops a bare comma such as the one in `-F,` and because text after the cursor must not influence the parse state when editing mid-line.
 
 `Update-GawkParseState` walks the already completed tokens and keeps a small state object:
 
@@ -133,11 +133,14 @@ Important semantics handled by the parser:
   - suggests the extensions the resolved gawk can actually load: bare names for libraries on gawk's effective `AWKLIBPATH`, the full path without the suffix for install-local libraries that are not on it (see below)
 - `FieldSeparator`
   - `-F`, `--field-separator`
-  - suggests `,`, `:`, `;`, `|`, `\t`, and `[[:space:]]+`
+  - suggests `,`, `:`, `;`, `|`, `\t`, and `[[:space:]]+`; a separator PowerShell would read as syntax is inserted quoted (`'|'`, `-F'|'`, `FS=';'`), so the value reaches gawk as one argument
 - `Assignment`
   - `-v`, `--assign`
   - suggests `name=` and the assignable gawk variables (`FS=`, `OFS=`, `RS=`, `ORS=`, `IGNORECASE=`, `BINMODE=`, `CONVFMT=`, `OFMT=`, `FIELDWIDTHS=`, `FPAT=`, `SUBSEP=`, `LINT=`, `PREC=`, `ROUNDMODE=`, `TEXTDOMAIN=`, `AWKPATH=`, `AWKLIBPATH=`)
   - after the `=`, completes the value for variables with a known value set: separators for `FS`/`OFS`/`RS`/`ORS`, `0`/`1` for `IGNORECASE`, lint modes for `LINT`, `BINMODE` and `ROUNDMODE` modes, and paths for `AWKPATH`/`AWKLIBPATH`; the same applies to trailing `name=value` operands
+  - a quote typed before the name (`-v "FS=`, `'FS=`) encloses the whole assignment, so the value is completed inside it (`"FS=|"`)
+
+A value attached to a short option (`-F`, `-f`, `-vFS=`) shares PowerShell's parameter token, which ends at symbols such as `[` and `.` (`-fprog.awk` reaches gawk as `-fprog` and `.awk`). Every attached value except a plain word is therefore inserted quoted (`-F':'`, `-vFS='[[:space:]]+'`, `-f'prog.awk'`). When the typed word is already split there (`-F[`, `-vFS=[`), only the text PowerShell replaces is emitted (`-F[<TAB>` gives `-F'[[:space:]]+'`); after colon syntax (`-F:`) no insertion yields one argument, so the completer offers nothing.
 
 The completer also supports:
 
