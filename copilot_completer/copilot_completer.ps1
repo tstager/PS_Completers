@@ -745,8 +745,14 @@ function Resolve-CopilotCommandName {
         }
     }
 
-    if ($spec.ContainsKey('Aliases') -and $spec.Aliases.ContainsKey($Token)) {
-        return $spec.Aliases[$Token]
+    # Alias tables are hashtable literals, which match keys case-insensitively; compare
+    # ordinally, as for canonical names, because copilot's command names are case-sensitive.
+    if ($spec.ContainsKey('Aliases')) {
+        foreach ($alias in $spec.Aliases.Keys) {
+            if ($alias.Equals($Token, [System.StringComparison]::Ordinal)) {
+                return $spec.Aliases[$alias]
+            }
+        }
     }
 
     $null
@@ -1178,7 +1184,7 @@ function Get-CopilotValueCandidates {
                 New-CopilotCompletionResult -CompletionText ($Prefix + 'owner/repo') -ToolTip 'Install directly from a GitHub repository.'
                 New-CopilotCompletionResult -CompletionText ($Prefix + 'owner/repo:path/to/plugin') -ToolTip 'Install from a repository subdirectory.'
                 New-CopilotCompletionResult -CompletionText ($Prefix + 'https://example.com/plugin.git') -ToolTip 'Install from a git URL.'
-            ) | Where-Object { $_.CompletionText -like "$Prefix$typedValue*" }
+            ) | Where-Object { $_.CompletionText.StartsWith($Prefix + $typedValue, [System.StringComparison]::OrdinalIgnoreCase) }
         }
         'MarketplaceSource' {
             if (Test-CopilotLooksLikePath -Token $typedValue) {
@@ -1189,13 +1195,13 @@ function Get-CopilotValueCandidates {
                 New-CopilotCompletionResult -CompletionText ($Prefix + 'owner/repo') -ToolTip 'Add a marketplace from a GitHub repository.'
                 New-CopilotCompletionResult -CompletionText ($Prefix + 'https://example.com/marketplace.git') -ToolTip 'Add a marketplace from a URL.'
                 New-CopilotCompletionResult -CompletionText ($Prefix + '.\path\to\marketplace') -ToolTip 'Add a marketplace from a local path.'
-            ) | Where-Object { $_.CompletionText -like "$Prefix$typedValue*" }
+            ) | Where-Object { $_.CompletionText.StartsWith($Prefix + $typedValue, [System.StringComparison]::OrdinalIgnoreCase) }
         }
         'Host' {
             $results = @(
                 New-CopilotCompletionResult -CompletionText ($Prefix + 'https://github.com') -ToolTip 'Default GitHub host.'
                 New-CopilotCompletionResult -CompletionText ($Prefix + 'https://example.ghe.com') -ToolTip 'Example GitHub Enterprise Cloud data residency host.'
-            ) | Where-Object { $_.CompletionText -like "$Prefix$typedValue*" }
+            ) | Where-Object { $_.CompletionText.StartsWith($Prefix + $typedValue, [System.StringComparison]::OrdinalIgnoreCase) }
 
             if (@($results).Count -gt 0) {
                 return $results
