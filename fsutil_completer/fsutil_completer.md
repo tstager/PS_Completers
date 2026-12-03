@@ -48,7 +48,8 @@ Every leaf whose usage line was captured from the installed binary (10.0.26100) 
 The value layer favors:
 - drive / volume path suggestions such as `C:` and `C:\`
 - file and directory path completion for true path slots
-- literal enums such as `0|1`, `0-3`, `NTFS|ReFS`, `/D`, `/N`, `$corrupt`, `$verify`, `/TrNH`, `CSV|XML|EVTX|TXT|No`
+- literal enums such as `0|1`, `0-3`, `NTFS|ReFS`, `/D`, `/N`, `$corrupt`, `$verify`, `/TrNH`, `CSV|XML|EVTX|TXT|No`; the repair log names are inserted quoted (`'$corrupt'`) so PowerShell does not read them as variables
+- operand counting that skips option values: in `fsutil 8dot3name scan /l log.txt <TAB>` the log file belongs to `/l`, so the directory operand is still offered
 - safe placeholders or examples for IDs, GUIDs, USNs, offsets, lengths, clusters, and similar numeric values
 
 ## Examples
