@@ -32,7 +32,7 @@ Register-ArgumentCompleter -Native -CommandName @('wtcli', 'wtcli.exe') -ScriptB
 | `-t` / `--target` (capture-pane, get-pane-context, pane-status, split-pane, kill-pane, send-keys, focus-pane, wait-for, listen), `send-event -p` / `--pane` | This pane's `$env:WT_SESSION`, then every pane's session GUID with window, tab, title and pid in the tooltip (live); otherwise `<session-guid>` |
 | `-w` / `--window-id` (list-tabs, list-panes, new-tab) | Live window ids with title and focus; `new-tab` also offers `0` (the most recent window); otherwise `<window-id>` |
 | `list-panes -t` / `--tab-id` | Live tab ids of the window named by `-w` on the line, or of every window; otherwise `<tab-id>` |
-| `-p` / `--profile` (new-tab, split-pane) | Live profile names and `{GUID}`s from `list-profiles`, quoted as needed (`'Command Prompt'`); otherwise `<profile>` |
+| `-p` / `--profile` (new-tab, split-pane) | Live profile names and `{GUID}`s from `list-profiles`, quoted as one literal argument as needed (`'Command Prompt'`, `'Lab <dev>'`); otherwise `<profile>` |
 | `--agent-provider` | `copilot`, `claude`, `codex`, `gemini`, `opencode`, `antigravity` (`BuiltinNativeProfileAgents` in `src/cascadia/inc/AgentRegistry.h`), live agent-profile ids such as `custom:mine`, and `custom:<name>` |
 | `agent-hook -c` / `--cli-source` | `copilot`, `claude`, `codex`, `gemini`, `opencode`, `antigravity` (the official `wt-agent-hooks` bundles) |
 | `agent-hook -e` / `--event` | The hook topics: `agent.session.start`, `.end`, `.unbind`, `.renamed`, `agent.prompt.submit`, `agent.tool.starting`, `.finished`, `.failed`, `agent.stop`, `agent.subagent.stop`, `agent.notification`, `agent.error` |
@@ -51,8 +51,8 @@ wtcli finds Terminal through `WT_COM_CLSID`, which only an Intelligent Terminal 
 Inside a pane:
 
 - Queries are `wtcli --json list-windows`, `list-tabs -w <id>`, `list-panes -w <id> -t <id>` and `list-profiles`: read-only, with stdin closed and a 1.5 second timeout.
-- `list-panes` covers one tab, so the session-GUID slot walks every window and tab, stopping after 2.5 seconds; the whole result is cached for 5 seconds. Window and tab lists are cached for 5 seconds and profiles for 30 seconds.
-- A failed or malformed query (non-zero exit, timeout, output that is not the documented JSON) yields the placeholder and is not retried for 10 seconds, so a stopped server costs one Tab, not every Tab.
+- `list-panes` covers one tab, so the session-GUID slot walks every window and tab. The window, tab and pane lists share one 2.5 second deadline: each query waits at most 1.5 seconds and never longer than the time left, and no query starts once the deadline has passed. A tab-id slot's window and tab lists share a deadline the same way. A walk that reaches the deadline returns the panes it found so far and is not cached, so the next Tab walks again and reuses the window and tab lists already cached; a complete pane result is cached for 5 seconds. Window and tab lists are cached for 5 seconds and profiles for 30 seconds.
+- A failed or malformed query (non-zero exit, timeout, output that is not the documented JSON) yields the placeholder and is not retried for 10 seconds, so a stopped server costs one Tab, not every Tab. A query that fails under a wait the deadline shortened is not cached that way; the next walk retries it.
 - Upstream `AGENTS.md` routes agent-requested Terminal mutations through the confirmation-gated session MCP path; the protocol server that answers wtcli (`TerminalPage.Protocol.cpp`) has no confirmation step, so these reads do not prompt.
 
 ## Safety
