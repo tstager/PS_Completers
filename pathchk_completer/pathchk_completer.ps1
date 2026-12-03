@@ -9,7 +9,7 @@ function Get-PathchkCompletionOptions {
         return $cache.Value
     }
 
-    $fallbackOptions = @('-p', '--portability', '--help', '--version')
+    $fallbackOptions = @('-p', '-P', '--portability', '--help', '--version')
     $commandCandidates = @('pathchk.exe', 'pathchk')
     foreach ($candidate in $commandCandidates) {
         $command = Get-Command -Name $candidate -ErrorAction Ignore
@@ -117,39 +117,62 @@ function Get-PathchkCurrentToken {
 
     # The parser already resolved quoting and escapes: take the argument element
     # that holds the cursor (an unterminated quote is one element running to the
-    # cursor) and report its unescaped text plus the quote the user typed.
+    # cursor) and report its unescaped text plus the quote the user typed. The word is cut at
+    # the cursor, so 'pathchk --v^zzz' matches on '--v'. A '--' left of the word
+    # ends option parsing, which AfterTerminator reports.
     $elements = @($CommandAst.CommandElements)
+    $afterTerminator = $false
     for ($index = 1; $index -lt $elements.Count; $index++) {
         $element = $elements[$index]
-        if ($element.Extent.StartOffset -ge $CursorPosition -or $element.Extent.EndOffset -lt $CursorPosition) {
+        if ($element.Extent.EndOffset -lt $CursorPosition) {
+            if (($element -is [System.Management.Automation.Language.CommandParameterAst] -and $element.Extent.Text -eq '--') -or
+                ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $element.Value -eq '--')) {
+                $afterTerminator = $true
+            }
             continue
+        }
+
+        if ($element.Extent.StartOffset -ge $CursorPosition) {
+            break
         }
 
         # A word the parser split at a paren or sub-expression ('p(1)\' is 'p', '(1)', '\') is
         # not a path: the fragment under the cursor touches the element before or after it.
         if ($element.Extent.StartOffset -eq $elements[$index - 1].Extent.EndOffset -or
             ($index + 1 -lt $elements.Count -and $elements[$index + 1].Extent.StartOffset -eq $element.Extent.EndOffset)) {
-            return [pscustomobject]@{ Text = $element.Extent.Text; Quote = ''; Fragment = $true }
+            return [pscustomobject]@{ Text = $element.Extent.Text; Quote = ''; Fragment = $true; AfterTerminator = $afterTerminator }
         }
 
+        $typedPrefix = $element.Extent.Text.Substring(0, $CursorPosition - $element.Extent.StartOffset)
         if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $element -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
             $quote = switch ($element.StringConstantType) {
                 'SingleQuoted' { "'" }
                 'DoubleQuoted' { '"' }
                 default { '' }
             }
-            return [pscustomobject]@{ Text = $element.Value; Quote = $quote; Fragment = $false }
+            $text = $typedPrefix
+            if ($quote -ne '' -or $element.Value -cne $element.Extent.Text) {
+                # A quoted or escaped word is matched on the decoded text left of the cursor ("'rea^zzz'" on 'rea').
+                $prefixAst = [System.Management.Automation.Language.Parser]::ParseInput('pathchk ' + $typedPrefix, [ref]$null, [ref]$null)
+                $prefixCommand = $prefixAst.Find({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)
+                $prefixElements = if ($null -ne $prefixCommand) { @($prefixCommand.CommandElements) } else { @() }
+                if ($prefixElements.Count -eq 2 -and
+                    ($prefixElements[1] -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $prefixElements[1] -is [System.Management.Automation.Language.ExpandableStringExpressionAst])) {
+                    $text = $prefixElements[1].Value
+                }
+            }
+            return [pscustomobject]@{ Text = $text; Quote = $quote; Fragment = $false; AfterTerminator = $afterTerminator }
         }
 
         if ($element -is [System.Management.Automation.Language.CommandParameterAst]) {
-            return [pscustomobject]@{ Text = $element.Extent.Text; Quote = ''; Fragment = $false }
+            return [pscustomobject]@{ Text = $typedPrefix; Quote = ''; Fragment = $false; AfterTerminator = $afterTerminator }
         }
 
         # A paren, sub-expression, variable or array element is not a path either.
         break
     }
 
-    [pscustomobject]@{ Text = ''; Quote = ''; Fragment = $false }
+    [pscustomobject]@{ Text = ''; Quote = ''; Fragment = $false; AfterTerminator = $afterTerminator }
 }
 
 function Get-PathchkPathCompletions {
@@ -180,13 +203,17 @@ function Get-PathchkPathCompletions {
     $items = @(Get-ChildItem -LiteralPath $parent -ErrorAction SilentlyContinue)
     $items = $items | Where-Object { $_.Name -like ([System.Management.Automation.WildcardPattern]::Escape($leaf) + '*') } | Sort-Object -Property Name
 
+    # Keep the typed directory text verbatim: Split-Path turns '.\-s' into parent '.', and
+    # dropping that '.\' would turn a dash-leading name into option-shaped text. A dash-leading
+    # name with no typed directory gets '.\' so neither PowerShell nor pathchk reads it as an option.
+    $separatorIndex = $InputPath.LastIndexOfAny([char[]]@('\', '/', ':'))
+    $typedDirectory = if ($separatorIndex -ge 0) { $InputPath.Substring(0, $separatorIndex + 1) } else { '' }
+    $dashes = [char[]]@('-', [char]0x2013, [char]0x2014, [char]0x2015)
+
     foreach ($item in $items) {
-        $pathText = if ($parent -eq '.' -or [string]::IsNullOrWhiteSpace($InputPath)) {
-            $item.Name
-        } elseif ([System.IO.Path]::IsPathRooted($InputPath)) {
-            Join-Path -Path $parent -ChildPath $item.Name
-        } else {
-            Join-Path -Path $parent -ChildPath $item.Name
+        $pathText = $typedDirectory + $item.Name
+        if ($typedDirectory -eq '' -and $item.Name.IndexOfAny($dashes) -eq 0) {
+            $pathText = '.\' + $item.Name
         }
 
         if ($item.PSIsContainer -and -not $pathText.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
@@ -234,7 +261,7 @@ function Complete-Pathchk {
         return @(New-PathchkCompletionResult -CompletionText $currentWord -ResultType 'ParameterValue' -ToolTip 'PowerShell splits an unquoted word at ( ) and $( ); quote the path to complete it.')
     }
 
-    if ($token.Quote -eq '' -and $currentWord.StartsWith('-')) {
+    if ($token.Quote -eq '' -and -not $token.AfterTerminator -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-PathchkCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
