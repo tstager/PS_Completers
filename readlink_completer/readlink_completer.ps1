@@ -238,7 +238,16 @@ function Complete-Readlink {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    # After a committed '--' every word is an operand, dash-leading names included.
+    $optionsEnded = $false
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -lt $cursorPosition -and (ConvertFrom-ReadlinkTypedWord -Value $element.Extent.Text) -eq '--') {
+            $optionsEnded = $true
+            break
+        }
+    }
+
+    if (-not $optionsEnded -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-ReadlinkCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
