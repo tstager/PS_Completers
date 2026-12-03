@@ -39,12 +39,12 @@ function Initialize-PsExecCompletionCatalog {
             [pscustomobject]@{ Token = '/?'; Description = 'Display PsExec help.'; TakesValue = $false; Terminal = $true }
         )
         TimeoutHints = @('1', '2', '5', '10', '30', '60')
-        SessionHints = @('0', '1', '2', '<session-id>')
-        GroupHints   = @('0', '1', '<group-id>')
+        SessionHints = @('0', '1', '2')
+        GroupHints   = @('0', '1')
         # Help: 'Separate processors ... with commas where 1 is the lowest
         # numbered CPU. For example, to run the application on CPU 2 and CPU 4,
         # enter: "-a 2,4"'. CPU 0 does not exist in that numbering.
-        AffinityHints = @(@(1..([Math]::Min([Environment]::ProcessorCount, 8)) | ForEach-Object { [string]$_ }) + @('2,4', '<cpu-list>'))
+        AffinityHints = @(@(1..([Math]::Min([Environment]::ProcessorCount, 8)) | ForEach-Object { [string]$_ }) + @('2,4'))
     }
 }
 
@@ -55,7 +55,10 @@ function Expand-PsExecHint {
     $matched = @(
         foreach ($hint in $Hints) {
             if ([string]::IsNullOrWhiteSpace($typed) -or $hint.StartsWith($typed, [System.StringComparison]::OrdinalIgnoreCase)) {
-                New-PsExecCompletionResult -CompletionText $hint -ResultType 'ParameterValue' -ToolTip $ToolTip
+                # A '<name>' hint is menu text only: '<' is a redirection, so an empty
+                # quoted value is inserted for the user to fill in.
+                $hintText = if ($hint.StartsWith('<')) { "''" } else { $hint }
+                New-PsExecCompletionResult -CompletionText $hintText -ListItemText $hint -ResultType 'ParameterValue' -ToolTip $ToolTip
             }
         }
     )
@@ -226,6 +229,34 @@ function Get-PsExecArgumentState {
     }
 }
 
+function Test-PsExecLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') { return $false }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) { $Error.RemoveAt(0) }
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') { return $false }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) { return $false }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-PsExecAtFileCompletions {
     param([string]$CurrentWord, [string]$SpanText, [bool]$StrandedAt = $false)
 
@@ -236,7 +267,7 @@ function Get-PsExecAtFileCompletions {
     $parent = $parts.Parent
     $leaf = $parts.Leaf
     $filter = if ([string]::IsNullOrWhiteSpace($leaf)) { '*' } else { "$leaf*" }
-    $items = @(Get-ChildItem -LiteralPath $parent -Filter $filter -ErrorAction Ignore)
+    $items = if (Test-PsExecLocalDirectory -Path $parent) { @(Get-ChildItem -LiteralPath $parent -Filter $filter -ErrorAction Ignore) } else { @() }
     $quote = Get-PsExecTypedQuote -Value $CurrentWord
     $results = New-Object System.Collections.Generic.List[object]
 
@@ -275,8 +306,8 @@ function Get-PsExecExecutableCompletions {
         }
     }
 
-    if ($trimmed.StartsWith('\\')) {
-        # A UNC copy source is never enumerated: resolving the share blocks the
+    if ($trimmed -match '^[\\/]{2}') {
+        # A UNC copy source (\\ or //) is never enumerated: resolving the share blocks the
         # completion thread on SMB name resolution for seconds when the host is
         # unknown, and leaves a Get-ChildItem record in $Error.
         [void]$results.Add((New-PsExecCompletionResult -CompletionText $SpanText -ResultType 'ParameterValue' -ToolTip 'Network path to copy with -c; UNC paths are not enumerated during completion.'))
@@ -288,7 +319,8 @@ function Get-PsExecExecutableCompletions {
         $parent = $parts.Parent
         $leaf = $parts.Leaf
         $filter = if ([string]::IsNullOrWhiteSpace($leaf)) { '*' } else { "$leaf*" }
-        foreach ($item in @(Get-ChildItem -LiteralPath $parent -Filter $filter -ErrorAction Ignore)) {
+        $items = if (Test-PsExecLocalDirectory -Path $parent) { @(Get-ChildItem -LiteralPath $parent -Filter $filter -ErrorAction Ignore) } else { @() }
+        foreach ($item in $items) {
             $completionPath = Get-PsExecCompletionPath -Typed $trimmed -Leaf $leaf -Item $item -WholeWord
             [void]$results.Add((New-PsExecCompletionResult -CompletionText (ConvertTo-PsExecQuotedValue -Value $completionPath -Quote $quote) -ResultType $(if ($item.PSIsContainer) { 'ProviderContainer' } else { 'ParameterValue' }) -ToolTip $item.FullName))
         }
@@ -299,9 +331,8 @@ function Get-PsExecExecutableCompletions {
     }
 
     if ($results.Count -eq 0) {
-        $completion = if ([string]::IsNullOrWhiteSpace($SpanText)) { '<local-command>' } else { $SpanText }
         return @(
-            New-PsExecCompletionResult -CompletionText $completion -ResultType 'ParameterValue' -ToolTip 'Local executable or script to copy and run with -c.'
+            New-PsExecCompletionResult -CompletionText $SpanText -ResultType 'ParameterValue' -ToolTip 'Local executable or script to copy and run with -c.'
         )
     }
 
@@ -350,6 +381,12 @@ function Complete-PsExec {
         $token = $tokensBeforeCurrent[$i]
         $key = $token.ToLowerInvariant()
 
+        # Everything after the child command is its argument text, never a PsExec switch.
+        if ($commandToken) {
+            $commandTail += $token
+            continue
+        }
+
         if ($switchLookup.ContainsKey($key)) {
             $usedSwitches[$key] = $true
             $spec = $switchLookup[$key]
@@ -379,34 +416,41 @@ function Complete-PsExec {
             continue
         }
 
-        if (-not $commandToken) {
-            $commandToken = $token
-            continue
-        }
+        $commandToken = $token
+    }
 
-        $commandTail += $token
+    # Help ends the command line: PsExec prints usage and ignores the rest, so nothing
+    # more is offered and a typed word is kept as it is. An empty word gets a single space,
+    # so the engine does not fall back to file names.
+    if ($usedSwitches.ContainsKey('-?') -or $usedSwitches.ContainsKey('/?')) {
+        $helpText = if ([string]::IsNullOrEmpty($spanText)) { ' ' } else { $spanText }
+        return @(New-PsExecCompletionResult -CompletionText $helpText -ResultType 'ParameterValue' -ToolTip 'PsExec help ignores further arguments.')
     }
 
     switch ($valueContext) {
         'User' {
-            return @(Expand-PsExecHint -Hints @('<username>', '<domain\user>', "$env:USERDOMAIN\$env:USERNAME") -CurrentWord $currentWord -SpanText $spanText -ToolTip 'Remote user name, Domain\User syntax when network access is needed.')
+            return @(Expand-PsExecHint -Hints @('<username>', "$env:USERDOMAIN\$env:USERNAME") -CurrentWord $currentWord -SpanText $spanText -ToolTip 'Remote user name, Domain\User syntax when network access is needed.')
         }
         'Password' {
-            $value = if ([string]::IsNullOrWhiteSpace($spanText)) { '<password>' } else { $spanText }
-            return @(New-PsExecCompletionResult -CompletionText $value -ResultType 'ParameterValue' -ToolTip 'Remote password value.')
+            if ([string]::IsNullOrWhiteSpace($spanText)) {
+                return @(New-PsExecCompletionResult -CompletionText "''" -ListItemText '<password>' -ResultType 'ParameterValue' -ToolTip 'Remote password value.')
+            }
+            return @(New-PsExecCompletionResult -CompletionText $spanText -ResultType 'ParameterValue' -ToolTip 'Remote password value.')
         }
         'Timeout' {
             return @(Expand-PsExecHint -Hints $script:PsExecCompletionCatalog.TimeoutHints -CurrentWord $currentWord -SpanText $spanText -ToolTip 'Remote connection timeout in seconds.')
         }
         'ServiceName' {
-            return @(Expand-PsExecHint -Hints @('PSEXESVC', '<service-name>') -CurrentWord $currentWord -SpanText $spanText -ToolTip 'Remote service name for PsExec (PSEXESVC is the default).')
+            return @(Expand-PsExecHint -Hints @('PSEXESVC') -CurrentWord $currentWord -SpanText $spanText -ToolTip 'Remote service name for PsExec (PSEXESVC is the default).')
         }
         'Session' {
             return @(Expand-PsExecHint -Hints $script:PsExecCompletionCatalog.SessionHints -CurrentWord $currentWord -SpanText $spanText -ToolTip 'Interactive session number for -i.')
         }
         'RemoteDirectory' {
-            $value = if ([string]::IsNullOrWhiteSpace($spanText)) { '<remote-directory>' } else { $spanText }
-            return @(New-PsExecCompletionResult -CompletionText $value -ResultType 'ParameterValue' -ToolTip 'Remote working directory path for -w.')
+            if ([string]::IsNullOrWhiteSpace($spanText)) {
+                return @(New-PsExecCompletionResult -CompletionText "''" -ListItemText '<remote-directory>' -ResultType 'ParameterValue' -ToolTip 'Remote working directory path for -w.')
+            }
+            return @(New-PsExecCompletionResult -CompletionText $spanText -ResultType 'ParameterValue' -ToolTip 'Remote working directory path for -w.')
         }
         'ProcessorGroup' {
             return @(Expand-PsExecHint -Hints $script:PsExecCompletionCatalog.GroupHints -CurrentWord $currentWord -SpanText $spanText -ToolTip 'Processor group number for -g.')
@@ -425,12 +469,11 @@ function Complete-PsExec {
     }
 
     if ($commandToken) {
-        if ($copyMode -and -not $commandTail) {
-            return Get-PsExecExecutableCompletions -CurrentWord $currentWord -SpanText $spanText
+        # '<argument>' is menu text only; an empty quoted argument is inserted to fill in.
+        if ([string]::IsNullOrWhiteSpace($spanText)) {
+            return @(New-PsExecCompletionResult -CompletionText "''" -ListItemText '<argument>' -ResultType 'ParameterValue' -ToolTip 'Command tail is intentionally conservative and non-enumerating.')
         }
-
-        $argumentValue = if ([string]::IsNullOrWhiteSpace($spanText)) { '<argument>' } else { $spanText }
-        return @(New-PsExecCompletionResult -CompletionText $argumentValue -ResultType 'ParameterValue' -ToolTip 'Command tail is intentionally conservative and non-enumerating.')
+        return @(New-PsExecCompletionResult -CompletionText $spanText -ResultType 'ParameterValue' -ToolTip 'Command tail is intentionally conservative and non-enumerating.')
     }
 
     if (-not [string]::IsNullOrWhiteSpace($currentWord) -and
@@ -443,10 +486,7 @@ function Complete-PsExec {
             return Get-PsExecExecutableCompletions -CurrentWord $currentWord -SpanText $spanText
         }
 
-        return @(
-            New-PsExecCompletionResult -CompletionText $spanText -ResultType 'ParameterValue' -ToolTip 'Remote command or command path.'
-            New-PsExecCompletionResult -CompletionText '<command>' -ResultType 'ParameterValue' -ToolTip 'Remote command or command path.'
-        )
+        return @(New-PsExecCompletionResult -CompletionText $spanText -ResultType 'ParameterValue' -ToolTip 'Remote command or command path.')
     }
 
     $results = New-Object System.Collections.Generic.List[object]
@@ -454,7 +494,10 @@ function Complete-PsExec {
     if (-not $remoteTarget) {
         foreach ($target in @('\\<computer>', "\\$env:COMPUTERNAME", '\\localhost', '\\*', '@file')) {
             if ([string]::IsNullOrWhiteSpace($currentWord) -or $target.StartsWith($typedTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
-                [void]$results.Add((New-PsExecCompletionResult -CompletionText $target -ResultType 'ParameterValue' -ToolTip 'PsExec remote target placeholder.'))
+                # A bare '@file' would be a splat; '@file' stays the label and the quoted
+                # start of a local @file path is inserted, which a second Tab completes.
+                $targetText = if ($target -eq '@file') { "'@.\'" } else { $target }
+                [void]$results.Add((New-PsExecCompletionResult -CompletionText $targetText -ListItemText $target -ResultType 'ParameterValue' -ToolTip 'PsExec remote target placeholder.'))
             }
         }
     }
