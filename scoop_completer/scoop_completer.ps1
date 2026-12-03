@@ -67,7 +67,9 @@ function New-ScoopCommandSpec {
         [string]$Description,
         [string[]]$Subcommands,
         [object[]]$Options,
-        [string[]]$Positionals
+        [string[]]$Positionals,
+        # The last positional repeats (scoop install <app>...); otherwise operands stop at the last slot.
+        [switch]$Variadic
     )
 
     [pscustomobject]@{
@@ -76,6 +78,7 @@ function New-ScoopCommandSpec {
         Subcommands = @($Subcommands)
         Options     = @($Options)
         Positionals = @($Positionals)
+        Variadic    = [bool]$Variadic
     }
 }
 
@@ -173,59 +176,59 @@ function Get-ScoopCompletionCache {
             New-ScoopCommandSpec -Path 'bucket known' -Description 'List known buckets.' -Subcommands @() -Options @() -Positionals @()
             New-ScoopCommandSpec -Path 'bucket rm' -Description 'Remove a bucket.' -Subcommands @() -Options @() -Positionals @('CurrentBucket')
             New-ScoopCommandSpec -Path 'cache' -Description 'Show or clear the download cache.' -Subcommands @('show', 'rm') -Options @() -Positionals @()
-            New-ScoopCommandSpec -Path 'cache show' -Description 'Show cache entries.' -Subcommands @() -Options @() -Positionals @('CacheApp')
+            New-ScoopCommandSpec -Path 'cache show' -Description 'Show cache entries.' -Subcommands @() -Options @() -Positionals @('CacheApp') -Variadic
             New-ScoopCommandSpec -Path 'cache rm' -Description 'Remove cached entries.' -Subcommands @() -Options @(
                 New-ScoopOptionSpec -Tokens @('-a', '--all') -Description 'Remove all cached entries.'
-            ) -Positionals @('CacheAppOrAll')
+            ) -Positionals @('CacheAppOrAll') -Variadic
             New-ScoopCommandSpec -Path 'cat' -Description 'Show manifest content for an app.' -Subcommands @() -Options @() -Positionals @('ManifestApp')
             New-ScoopCommandSpec -Path 'checkup' -Description 'Run diagnostic checks.' -Subcommands @() -Options @() -Positionals @()
-            New-ScoopCommandSpec -Path 'cleanup' -Description 'Remove old app versions.' -Subcommands @() -Options $cleanupOptions -Positionals @('InstalledAppOrAll')
+            New-ScoopCommandSpec -Path 'cleanup' -Description 'Remove old app versions.' -Subcommands @() -Options $cleanupOptions -Positionals @('InstalledAppOrAll') -Variadic
             New-ScoopCommandSpec -Path 'config' -Description 'Get or set Scoop configuration.' -Subcommands @('rm') -Options @() -Positionals @('ConfigKey', 'ConfigValue')
             New-ScoopCommandSpec -Path 'config rm' -Description 'Remove a Scoop configuration value.' -Subcommands @() -Options @() -Positionals @('ConfigKey')
             New-ScoopCommandSpec -Path 'create' -Description 'Create a custom app manifest.' -Subcommands @() -Options @() -Positionals @('Url')
             New-ScoopCommandSpec -Path 'depends' -Description 'List app dependencies.' -Subcommands @() -Options @(
                 New-ScoopOptionSpec -Tokens @('-a', '--arch') -Description 'Use the specified architecture.' -ValueKind 'Arch'
             ) -Positionals @('ManifestApp')
-            New-ScoopCommandSpec -Path 'download' -Description 'Download apps into the cache.' -Subcommands @() -Options $downloadOptions -Positionals @('InstallTarget')
+            New-ScoopCommandSpec -Path 'download' -Description 'Download apps into the cache.' -Subcommands @() -Options $downloadOptions -Positionals @('InstallTarget') -Variadic
             New-ScoopCommandSpec -Path 'export' -Description 'Export installed apps and buckets.' -Subcommands @() -Options @(
                 New-ScoopOptionSpec -Tokens @('-c', '--config') -Description 'Export the Scoop configuration file too.'
             ) -Positionals @()
             New-ScoopCommandSpec -Path 'help' -Description 'Show help for a command.' -Subcommands @() -Options @() -Positionals @('HelpTopic')
-            New-ScoopCommandSpec -Path 'hold' -Description 'Hold an app to disable updates.' -Subcommands @() -Options $holdOptions -Positionals @('InstalledApp')
+            New-ScoopCommandSpec -Path 'hold' -Description 'Hold an app to disable updates.' -Subcommands @() -Options $holdOptions -Positionals @('InstalledApp') -Variadic
             New-ScoopCommandSpec -Path 'home' -Description 'Open an app homepage.' -Subcommands @() -Options @() -Positionals @('ManifestApp')
             New-ScoopCommandSpec -Path 'import' -Description 'Import apps and buckets from a Scoopfile.' -Subcommands @() -Options @() -Positionals @('ScoopFile')
             New-ScoopCommandSpec -Path 'info' -Description 'Display information about an app.' -Subcommands @() -Options @(
                 New-ScoopOptionSpec -Tokens @('-v', '--verbose') -Description 'Show full paths and URLs.'
             ) -Positionals @('ManifestApp')
-            New-ScoopCommandSpec -Path 'install' -Description 'Install apps.' -Subcommands @() -Options $installOptions -Positionals @('InstallTarget')
+            New-ScoopCommandSpec -Path 'install' -Description 'Install apps.' -Subcommands @() -Options $installOptions -Positionals @('InstallTarget') -Variadic
             New-ScoopCommandSpec -Path 'list' -Description 'List installed apps.' -Subcommands @() -Options @() -Positionals @('InstalledAppQuery')
             New-ScoopCommandSpec -Path 'prefix' -Description 'Return the path to an app.' -Subcommands @() -Options @() -Positionals @('InstalledApp')
             New-ScoopCommandSpec -Path 'reset' -Description 'Reset an app or switch active version.' -Subcommands @() -Options @(
                 New-ScoopOptionSpec -Tokens @('-a', '--all') -Description 'Reset all apps.'
-            ) -Positionals @('InstalledAppOrAll')
+            ) -Positionals @('InstalledAppOrAll') -Variadic
             New-ScoopCommandSpec -Path 'search' -Description 'Search available apps.' -Subcommands @() -Options @() -Positionals @('Query')
             New-ScoopCommandSpec -Path 'shim' -Description 'Manipulate Scoop shims.' -Subcommands @('add', 'rm', 'list', 'info', 'alter') -Options @() -Positionals @()
-            New-ScoopCommandSpec -Path 'shim add' -Description 'Add a custom shim.' -Subcommands @() -Options $shimOptions -Positionals @('ShimNameNew', 'CommandPath', 'PassthroughArg')
-            New-ScoopCommandSpec -Path 'shim rm' -Description 'Remove one or more shims.' -Subcommands @() -Options $shimOptions -Positionals @('ShimName')
-            New-ScoopCommandSpec -Path 'shim list' -Description 'List shims.' -Subcommands @() -Options $shimOptions -Positionals @('ShimName')
+            New-ScoopCommandSpec -Path 'shim add' -Description 'Add a custom shim.' -Subcommands @() -Options $shimOptions -Positionals @('ShimNameNew', 'CommandPath', 'PassthroughArg') -Variadic
+            New-ScoopCommandSpec -Path 'shim rm' -Description 'Remove one or more shims.' -Subcommands @() -Options $shimOptions -Positionals @('ShimName') -Variadic
+            New-ScoopCommandSpec -Path 'shim list' -Description 'List shims.' -Subcommands @() -Options $shimOptions -Positionals @('ShimName') -Variadic
             New-ScoopCommandSpec -Path 'shim info' -Description 'Show shim information.' -Subcommands @() -Options $shimOptions -Positionals @('ShimName')
             New-ScoopCommandSpec -Path 'shim alter' -Description 'Alternate a shim target source.' -Subcommands @() -Options $shimOptions -Positionals @('ShimName')
             New-ScoopCommandSpec -Path 'status' -Description 'Show status and check for updates.' -Subcommands @() -Options @(
                 New-ScoopOptionSpec -Tokens @('-l', '--local') -Description 'Check only locally installed apps and skip remote checks.'
             ) -Positionals @()
-            New-ScoopCommandSpec -Path 'unhold' -Description 'Unhold an app.' -Subcommands @() -Options $holdOptions -Positionals @('InstalledApp')
+            New-ScoopCommandSpec -Path 'unhold' -Description 'Unhold an app.' -Subcommands @() -Options $holdOptions -Positionals @('InstalledApp') -Variadic
             New-ScoopCommandSpec -Path 'uninstall' -Description 'Uninstall an app.' -Subcommands @() -Options @(
                 New-ScoopOptionSpec -Tokens @('-g', '--global') -Description 'Uninstall a globally installed app.'
                 New-ScoopOptionSpec -Tokens @('-p', '--purge') -Description 'Remove all persistent data.'
-            ) -Positionals @('InstalledApp')
-            New-ScoopCommandSpec -Path 'update' -Description 'Update apps or Scoop itself.' -Subcommands @() -Options $updateOptions -Positionals @('InstalledAppOrAll')
+            ) -Positionals @('InstalledApp') -Variadic
+            New-ScoopCommandSpec -Path 'update' -Description 'Update apps or Scoop itself.' -Subcommands @() -Options $updateOptions -Positionals @('InstalledAppOrAll') -Variadic
             New-ScoopCommandSpec -Path 'virustotal' -Description 'Look up app hashes or URLs on VirusTotal.' -Subcommands @() -Options @(
                 New-ScoopOptionSpec -Tokens @('-a', '--all') -Description 'Check all installed apps.'
                 New-ScoopOptionSpec -Tokens @('-s', '--scan') -Description 'Send unknown packages for analysis.'
                 New-ScoopOptionSpec -Tokens @('-n', '--no-depends') -Description 'Do not include dependencies.'
                 New-ScoopOptionSpec -Tokens @('-u', '--no-update-scoop') -Description 'Do not update Scoop before checking.'
                 New-ScoopOptionSpec -Tokens @('-p', '--passthru') -Description 'Return reports as objects.'
-            ) -Positionals @('InstalledAppOrAll')
+            ) -Positionals @('InstalledAppOrAll') -Variadic
             New-ScoopCommandSpec -Path 'which' -Description 'Locate a Scoop shim or executable.' -Subcommands @() -Options @() -Positionals @('ShimName')
         )
 
@@ -368,7 +371,8 @@ function ConvertTo-ScoopQuotedValue {
     }
 
     if (-not $QuoteChar) {
-        if ($Value -notmatch '[\s{}();,|&<>''"`$@#\u2018-\u201E]') {
+        # Only a leading '@' splats; the one in 'app@version' is literal.
+        if ($Value -notmatch '[\s{}();,|&<>''"`$#\u2018-\u201E]|^@') {
             return $Value
         }
 
@@ -899,10 +903,16 @@ function Get-ScoopStringValueResults {
         [string]$Placeholder,
         [string]$ToolTip,
         [switch]$SuggestWhenEmpty,
-        [string]$Prefix = ''
+        [string]$Prefix = '',
+        # The values are command text to insert as written: the config booleans '$true' and
+        # '$false' are PowerShell expressions that pass a [bool], not the strings '$true'.
+        [switch]$Verbatim
     )
 
     $typedValue = ConvertFrom-ScoopTypedWord -Value $CurrentValue
+    # Names found on disk ('demo tool', 'pay$day') are inserted as one literal argument, in the
+    # quote the user typed; the menu shows the raw name.
+    $quoteChar = [regex]::Match([string]$CurrentValue, '[''"\u2018-\u201E]').Value
     $results = New-Object System.Collections.Generic.List[object]
 
     if ([string]::IsNullOrWhiteSpace($typedValue)) {
@@ -915,7 +925,8 @@ function Get-ScoopStringValueResults {
                 if ([string]::IsNullOrWhiteSpace($value)) {
                     continue
                 }
-                [void]$results.Add((New-ScoopCompletionResult -CompletionText ($Prefix + $value) -ToolTip $ToolTip -ListItemText $value))
+                $text = if ($Verbatim) { $value } else { ConvertTo-ScoopQuotedValue -Value $value -QuoteChar $quoteChar }
+                [void]$results.Add((New-ScoopCompletionResult -CompletionText ($Prefix + $text) -ToolTip $ToolTip -ListItemText $value))
             }
         }
 
@@ -928,7 +939,8 @@ function Get-ScoopStringValueResults {
         }
 
         if ($value.StartsWith($typedValue, [System.StringComparison]::OrdinalIgnoreCase)) {
-            [void]$results.Add((New-ScoopCompletionResult -CompletionText ($Prefix + $value) -ToolTip $ToolTip -ListItemText $value))
+            $text = if ($Verbatim) { $value } else { ConvertTo-ScoopQuotedValue -Value $value -QuoteChar $quoteChar }
+            [void]$results.Add((New-ScoopCompletionResult -CompletionText ($Prefix + $text) -ToolTip $ToolTip -ListItemText $value))
         }
     }
 
@@ -987,11 +999,14 @@ function Get-ScoopAppAtVersionResult {
 
     $base = $matches['base']
     $suffix = $matches['suffix']
+    $quoteChar = [regex]::Match([string]$CurrentValue, '[''"\u2018-\u201E]').Value
     $results = New-Object System.Collections.Generic.List[object]
 
     foreach ($version in @(Get-ScoopAppVersionList -AppName $base)) {
         if ($version.StartsWith($suffix, [System.StringComparison]::OrdinalIgnoreCase)) {
-            [void]$results.Add((New-ScoopCompletionResult -CompletionText ($Prefix + $base + '@' + $version) -ToolTip ('Version ' + $version + ' of ' + $base + '.') -ListItemText ($base + '@' + $version)))
+            # A version directory name ('3.0 beta') is inserted with its app as one literal argument.
+            $text = ConvertTo-ScoopQuotedValue -Value ($base + '@' + $version) -QuoteChar $quoteChar
+            [void]$results.Add((New-ScoopCompletionResult -CompletionText ($Prefix + $text) -ToolTip ('Version ' + $version + ' of ' + $base + '.') -ListItemText ($base + '@' + $version)))
         }
     }
 
@@ -1091,7 +1106,7 @@ function Get-ScoopConfigValueResults {
 
     if (@($spec.Values).Count -gt 0) {
         $results = New-Object System.Collections.Generic.List[object]
-        foreach ($item in @(Get-ScoopStringValueResults -Values $spec.Values -CurrentValue $CurrentValue -Placeholder $spec.Placeholder -ToolTip $spec.Hint -SuggestWhenEmpty)) {
+        foreach ($item in @(Get-ScoopStringValueResults -Values $spec.Values -CurrentValue $CurrentValue -Placeholder $spec.Placeholder -ToolTip $spec.Hint -SuggestWhenEmpty -Verbatim)) {
             [void]$results.Add($item)
         }
         return @(Get-ScoopDistinctResults -Results @($results.ToArray()))
@@ -1122,7 +1137,8 @@ function Get-ScoopValueResults {
                 return Get-ScoopStringValueResults -Values (Get-ScoopInstalledApps) -CurrentValue $CurrentValue -Placeholder '<app>' -ToolTip 'Scoop app name.' -SuggestWhenEmpty -Prefix $Prefix
             }
 
-            $combined = Get-ScoopUniqueStrings -Items ((Get-ScoopInstalledApps) + (Get-ScoopManifestAppNames))
+            # One installed app comes back as a bare string: '+' would concatenate it with the manifest list.
+            $combined = Get-ScoopUniqueStrings -Items (@(Get-ScoopInstalledApps) + @(Get-ScoopManifestAppNames))
             return Get-ScoopAppNameResult -Values $combined -CurrentValue $CurrentValue -Placeholder '<app>' -ToolTip 'Scoop app name.' -Prefix $Prefix
         }
         'InstallTarget' { return Get-ScoopInstallTargetResults -CurrentValue $CurrentValue }
@@ -1236,6 +1252,10 @@ function Write-ScoopOperandResults {
 
     $positionIndex = $State.Positionals.Count
     if ($positionIndex -ge $spec.Positionals.Count -and $spec.Positionals.Count -gt 0) {
+        if (-not $spec.Variadic) {
+            return @()
+        }
+
         $positionIndex = $spec.Positionals.Count - 1
     }
 
