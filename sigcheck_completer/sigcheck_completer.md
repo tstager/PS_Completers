@@ -115,7 +115,11 @@ This completer does not invoke `sigcheck` during completion.
 It only depends on:
 
 - PowerShell native argument completer support
-- local filesystem access for file/path positions
+- local filesystem access for file/path positions: only a local file system
+  directory is enumerated, and a UNC path (two leading slashes in any mix, such
+  as `\\server\share`, `//server/share` or `/\server\share`), a mapped network drive or another provider is echoed back
+  as typed, so neither the completer nor PowerShell's own file completion
+  touches it
 - local certificate provider access for store-name hints
 
 ## Usage / loading example
@@ -136,4 +140,4 @@ sigcheck .\<TAB>
 - The completer does not perform any VirusTotal queries.
 - Policy completion uses a placeholder/sample GUID plus local path hints rather than live policy discovery.
 - Store-name hints are local-only.
-- The cursor is rebased on the command's start offset before tokenizing, so a mid-line cursor is classified from the text to its left.
+- Words are read from the parsed command, so a mid-line cursor is classified from the words to its left. A settled word counts by its value (`'-o'` selects offline mode like `-o`), and a space inside an open quote (`-o 'Alpha `) or after a backtick (``-o Alpha` F``) stays part of the word being completed.

@@ -110,7 +110,8 @@ function Remove-SigcheckOuterQuotes {
         return $inner -replace '`(.)', '$1'
     }
 
-    $Value
+    # In a bare word a backtick escapes the next character (Alpha` File is one word).
+    $Value -replace '`(.)', '$1'
 }
 
 function ConvertTo-SigcheckQuotedValue {
@@ -141,77 +142,37 @@ function ConvertTo-SigcheckQuotedValue {
     "'" + ($Value -replace '([''\u2018-\u201B])', '$1$1') + "'"
 }
 
-function Get-SigcheckTokenState {
+function Get-SigcheckArgumentState {
+    # The words as the PowerShell parser split them. Settled words (ending before the cursor)
+    # are read by the value sigcheck receives: a quoted or escaped constant by its value ('-o'
+    # is -o), anything else by its text; nothing is evaluated. The active word is the element
+    # under the cursor, cut at the cursor, so a space inside an open quote or after a backtick
+    # stays part of it.
     param(
-        [string]$Line,
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
         [int]$CursorPosition
     )
 
-    if ($null -eq $Line) {
-        $Line = ''
-    }
-
-    $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
-    $prefix = $Line.Substring(0, $safeCursor)
-    $tokens = New-Object System.Collections.Generic.List[string]
-    $builder = New-Object System.Text.StringBuilder
-    $quoteChar = [char]0
-
-    foreach ($character in $prefix.ToCharArray()) {
-        if (($character -eq [char]34) -or ($character -eq [char]39)) {
-            if ($quoteChar -eq [char]0) {
-                $quoteChar = $character
-            } elseif ($quoteChar -eq $character) {
-                $quoteChar = [char]0
-            }
-
-            [void]$builder.Append($character)
+    $before = New-Object System.Collections.Generic.List[string]
+    $current = ''
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.EndOffset -lt $CursorPosition) {
+            $value = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $extent.Text }
+            $before.Add($value)
             continue
         }
 
-        if ([char]::IsWhiteSpace($character) -and $quoteChar -eq [char]0) {
-            if ($builder.Length -gt 0) {
-                $tokens.Add($builder.ToString())
-                [void]$builder.Clear()
-            }
-
-            continue
+        if ($extent.StartOffset -lt $CursorPosition) {
+            $current = $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
         }
 
-        [void]$builder.Append($character)
-    }
-
-    $hasTrailingSpace = $prefix -match '\s$'
-    if ($builder.Length -gt 0) {
-        $tokens.Add($builder.ToString())
-    }
-
-    if ($hasTrailingSpace) {
-        return [pscustomobject]@{
-            TokensBeforeCurrent = @($tokens)
-            CurrentToken        = ''
-        }
-    }
-
-    if ($tokens.Count -gt 0) {
-        return [pscustomobject]@{
-            TokensBeforeCurrent = @($tokens | Select-Object -First ($tokens.Count - 1))
-            CurrentToken        = $tokens[$tokens.Count - 1]
-        }
+        break
     }
 
     [pscustomobject]@{
-        TokensBeforeCurrent = @()
-        CurrentToken        = ''
-    }
-}
-
-function Get-SigcheckArgumentsFromTokenState {
-    param([pscustomobject]$TokenState)
-
-    [pscustomobject]@{
-        ArgumentsBeforeCurrent = @($TokenState.TokensBeforeCurrent | Select-Object -Skip 1)
-        CurrentArgument        = $TokenState.CurrentToken
+        ArgumentsBeforeCurrent = @($before.ToArray())
+        CurrentArgument        = $current
     }
 }
 
@@ -236,6 +197,43 @@ function Get-SigcheckUniqueCompletions {
     @($unique.ToArray())
 }
 
+function Test-SigcheckLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-SigcheckPathCompletions {
     param(
         [string]$CurrentWord,
@@ -255,7 +253,9 @@ function Get-SigcheckPathCompletions {
     $leaf = $typedValue.Substring($typedParent.Length)
     $parentPath = if ($typedParent) { $typedParent } else { '.' }
 
-    $items = @(Get-ChildItem -LiteralPath $parentPath -ErrorAction Ignore)
+    # Only a local file system directory is enumerated; anything else falls through to the
+    # typed-word echo below, so PowerShell's own file completion does not retry it either.
+    $items = if (Test-SigcheckLocalDirectory -Path $parentPath) { @(Get-ChildItem -LiteralPath $parentPath -ErrorAction Ignore) } else { @() }
 
     $seenPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($seedPath in $Seed) {
@@ -456,15 +456,7 @@ function Complete-Sigcheck {
         [int]$CursorPosition
     )
 
-    $line = if ($CommandAst.Extent -and $null -ne $CommandAst.Extent.Text) { $CommandAst.Extent.Text } else { $CommandAst.ToString() }
-    # $CursorPosition indexes the whole input line; $line is command-relative.
-    $relativeCursor = $CursorPosition - $CommandAst.Extent.StartOffset
-    if ($relativeCursor -gt $line.Length) {
-        $line = $line.PadRight($relativeCursor)
-    }
-    $relativeCursor = [Math]::Min([Math]::Max($relativeCursor, 0), $line.Length)
-    $tokenState = Get-SigcheckTokenState -Line $line -CursorPosition $relativeCursor
-    $argumentsState = Get-SigcheckArgumentsFromTokenState -TokenState $tokenState
+    $argumentsState = Get-SigcheckArgumentState -CommandAst $CommandAst -CursorPosition $CursorPosition
     $state = Get-SigcheckCommandState -ArgumentsBeforeCurrent $argumentsState.ArgumentsBeforeCurrent
     $currentWord = $argumentsState.CurrentArgument
 
@@ -499,7 +491,9 @@ function Complete-Sigcheck {
 
     $results = New-Object System.Collections.Generic.List[object]
 
-    if (-not $currentWord.StartsWith('-') -and -not $currentWord.StartsWith('/')) {
+    # A word opening with // or /\ is a UNC path, not a /switch, so it takes the guarded path route.
+    $isSwitchWord = $currentWord.StartsWith('-') -or ($currentWord.StartsWith('/') -and $currentWord -notmatch '^/[\\/]')
+    if (-not $isSwitchWord) {
         switch ($state.Mode) {
             'store' {
                 Update-SigcheckStoreNames
@@ -535,7 +529,7 @@ function Complete-Sigcheck {
         }
     }
 
-    $wantsSwitches = [string]::IsNullOrEmpty($currentWord) -or $currentWord.StartsWith('-') -or $currentWord.StartsWith('/')
+    $wantsSwitches = [string]::IsNullOrEmpty($currentWord) -or $isSwitchWord
     if ($wantsSwitches) {
         # Sysinternals accepts /x for every -x switch, so a '/'-prefixed word
         # completes the whole catalog in its slash spelling.
