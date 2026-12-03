@@ -26,16 +26,21 @@ function New-PsKillCompletionResult {
     param(
         [string]$CompletionText,
         [string]$ResultType,
-        [string]$ToolTip
+        [string]$ToolTip,
+        [string]$ListItemText
     )
 
     if ([string]::IsNullOrWhiteSpace($ToolTip)) {
         $ToolTip = $CompletionText
     }
 
+    if ([string]::IsNullOrWhiteSpace($ListItemText)) {
+        $ListItemText = $CompletionText
+    }
+
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
-        $CompletionText,
+        $ListItemText,
         $ResultType,
         $ToolTip
     )
@@ -70,18 +75,21 @@ function Get-PsKillCurrentToken {
     $Fallback
 }
 
-function Remove-PsKillOuterQuotes {
-    param([string]$Value)
+function Get-PsKillElementValue {
+    # The value PsKill receives for a settled element: a quoted or backtick-escaped constant
+    # reads like the bare word. Anything that would need evaluating keeps its source text and
+    # is never run.
+    param([System.Management.Automation.Language.Ast]$Element)
 
-    if ([string]::IsNullOrEmpty($Value)) {
-        return ''
+    if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $Element.Value
     }
 
-    if ($Value.Length -ge 2 -and $Value.StartsWith('"') -and $Value.EndsWith('"')) {
-        return $Value.Substring(1, $Value.Length - 2)
+    if ($Element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $Element.NestedExpressions.Count -eq 0) {
+        return $Element.Value
     }
 
-    $Value.TrimStart('"')
+    $Element.Extent.Text
 }
 
 function Update-PsKillProcessCache {
@@ -130,9 +138,11 @@ function New-PsKillLiteralValueResults {
         [string]$ToolTip
     )
 
+    # The '<name>' placeholder is menu text only: '<' is a redirection, so an empty quoted
+    # value is inserted for the user to fill in.
     if ([string]::IsNullOrWhiteSpace($CurrentValue)) {
         return @(
-            New-PsKillCompletionResult -CompletionText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
+            New-PsKillCompletionResult -CompletionText "''" -ListItemText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
         )
     }
 
@@ -167,11 +177,13 @@ function ConvertTo-PsKillArgument {
     )
 
     if ($Quote -eq '"') {
-        return '"' + $Value.Replace('`', '``').Replace('"', '`"').Replace('$', '`$') + '"'
+        return '"' + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + '"'
     }
 
-    if ($Quote -eq "'" -or $Value -match '[\s{}();,|&<>''"`$]' -or $Value -match '^[@#]') {
-        return "'" + $Value.Replace("'", "''") + "'"
+    # A bare value with whitespace, PowerShell syntax or a typographic quote (U+2018-U+201E)
+    # would not reach PsKill as one argument, so it is single-quoted.
+    if ($Quote -eq "'" -or $Value -match '[\s{}();,|&<>''"`$\u2018-\u201E]' -or $Value -match '^[@#]') {
+        return "'" + ($Value -replace "(['\u2018-\u201B])", '$1$1') + "'"
     }
 
     $Value
@@ -300,7 +312,7 @@ function Get-PsKillUserCompletions {
     }
 
     if ([string]::IsNullOrWhiteSpace($CurrentWord)) {
-        $results.Add((New-PsKillCompletionResult -CompletionText '<username>' -ResultType 'ParameterValue' -ToolTip 'Remote user name.'))
+        $results.AddRange(@(New-PsKillLiteralValueResults -CurrentValue '' -Placeholder '<username>' -ToolTip 'Remote user name.'))
     }
 
     if ($results.Count -eq 0) {
@@ -315,13 +327,15 @@ function Get-PsKillProcessCompletions {
 
     Update-PsKillProcessCache
 
-    $typedValue = Remove-PsKillOuterQuotes -Value $CurrentWord
+    # Each name is inserted as one literal argument ('Alpha Process'), in the quote the user
+    # typed; the raw name stays the list text.
+    $typed = ConvertFrom-PsKillTypedValue -Value $CurrentWord
     $results = $script:PsKillCompletionCatalog.ProcessEntries |
         Where-Object {
-            [string]::IsNullOrWhiteSpace($typedValue) -or $_.CompletionText.StartsWith($typedValue, [System.StringComparison]::OrdinalIgnoreCase)
+            [string]::IsNullOrWhiteSpace($typed.Text) -or $_.CompletionText.StartsWith($typed.Text, [System.StringComparison]::OrdinalIgnoreCase)
         } |
         ForEach-Object {
-            New-PsKillCompletionResult -CompletionText $_.CompletionText -ResultType $_.ResultType -ToolTip $_.ToolTip
+            New-PsKillCompletionResult -CompletionText (ConvertTo-PsKillArgument -Value $_.CompletionText -Quote $typed.Quote) -ListItemText $_.CompletionText -ResultType $_.ResultType -ToolTip $_.ToolTip
         }
 
     if (@($results).Count -gt 0) {
@@ -439,38 +453,33 @@ function Complete-PsKill {
     )
 
     $line = $commandAst.ToString()
-    $safeCursor = [Math]::Min([Math]::Max($cursorPosition - $commandAst.Extent.StartOffset, 0), $line.Length)
-    $linePrefix = $line.Substring(0, $safeCursor)
-    $commandTokens = @([regex]::Matches($linePrefix, '"[^"]*"|\S+') | ForEach-Object { $_.Value })
-    [object[]]$argumentTokens = if ($commandTokens.Count -gt 1) {
-        @($commandTokens | Select-Object -Skip 1)
-    } else {
-        @()
-    }
-    $argumentTokens = @($argumentTokens)
-
     $currentWord = if ([string]::IsNullOrEmpty($wordToComplete)) {
         Get-PsKillCurrentToken -Line $line -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
     } else {
         $wordToComplete
     }
 
-    $hasTrailingSpace = [string]::IsNullOrEmpty($currentWord) -and (($linePrefix -match '\s$') -or (($cursorPosition - $commandAst.Extent.StartOffset) -gt $line.Length))
-    [object[]]$tokensBeforeCurrent = if ($hasTrailingSpace) {
-        @($argumentTokens)
-    } elseif ($argumentTokens.Count -gt 0) {
-        @($argumentTokens | Select-Object -First ($argumentTokens.Count - 1))
-    } else {
-        @()
+    # Settled words are the elements that end before the word under the cursor, read by the
+    # value PsKill receives, so a quoted '\\host' or "-u" counts like the bare word. The
+    # list is collected directly, so no words leaves it truly empty.
+    $settled = [System.Collections.Generic.List[object]]::new()
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $cursorPosition) {
+            break
+        }
+
+        $settled.Add((Get-PsKillElementValue -Element $element))
     }
-    $tokensBeforeCurrent = @($tokensBeforeCurrent)
+    $tokensBeforeCurrent = $settled.ToArray()
 
     $state = Get-PsKillCommandState -TokensBeforeCurrent $tokensBeforeCurrent
 
+    # Help ends the command line: PsKill prints usage and ignores the rest, so nothing more
+    # is offered and a typed word is kept as it is. An empty word gets a single space, so the
+    # engine does not fall back to file names.
     if ($state.HelpRequested) {
-        return @(
-            New-PsKillCompletionResult -CompletionText '-?' -ResultType 'ParameterName' -ToolTip 'Display pskill help.'
-        )
+        $helpText = if ([string]::IsNullOrEmpty($currentWord)) { ' ' } else { $currentWord }
+        return @(New-PsKillCompletionResult -CompletionText $helpText -ResultType 'ParameterValue' -ToolTip 'PsKill help ignores further arguments.')
     }
 
     switch ($state.ValueContext) {
@@ -498,8 +507,7 @@ function Complete-PsKill {
 
         if (-not $state.ProcessTarget) {
             if ($state.RemoteTarget) {
-                $results.Add((New-PsKillCompletionResult -CompletionText '<process-name>' -ResultType 'ParameterValue' -ToolTip 'Remote process name.'))
-                $results.Add((New-PsKillCompletionResult -CompletionText '<pid>' -ResultType 'ParameterValue' -ToolTip 'Remote process ID.'))
+                $results.AddRange(@(New-PsKillLiteralValueResults -CurrentValue '' -Placeholder '<process-or-pid>' -ToolTip 'Remote process name or PID.'))
             } else {
                 foreach ($item in @(Get-PsKillHostCompletions -CurrentWord '')) {
                     $results.Add($item)
