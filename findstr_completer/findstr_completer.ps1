@@ -219,8 +219,12 @@ function Get-FindStrTokenState {
     # the next character.
     $quoteClass = ''
     $escapeNext = $false
+    # Only an unquoted, unescaped whitespace character ends a word: a space inside an open quote
+    # or after a backtick belongs to the word at the cursor.
+    $endsWithSeparator = $false
 
     foreach ($character in $prefix.ToCharArray()) {
+        $endsWithSeparator = $false
         if ($escapeNext) {
             $escapeNext = $false
             [void]$builder.Append($character)
@@ -246,6 +250,7 @@ function Get-FindStrTokenState {
         }
 
         if ([char]::IsWhiteSpace($character) -and -not $quoteClass) {
+            $endsWithSeparator = $true
             if ($builder.Length -gt 0) {
                 $tokens.Add($builder.ToString())
                 [void]$builder.Clear()
@@ -257,7 +262,7 @@ function Get-FindStrTokenState {
         [void]$builder.Append($character)
     }
 
-    $hasTrailingSpace = $prefix -match '\s$'
+    $hasTrailingSpace = $endsWithSeparator
     if ($builder.Length -gt 0) {
         $tokens.Add($builder.ToString())
     }
@@ -615,6 +620,16 @@ function Complete-FindStr {
         [System.Management.Automation.Language.CommandAst]$commandAst,
         [int]$cursorPosition
     )
+
+    # A cursor inside a quoted word (/C:"a | b") completes that whole word: PowerShell replaces the
+    # whole element, so a result cut at the cursor would drop the tail and the closing quote.
+    foreach ($element in $commandAst.CommandElements) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $cursorPosition -and $cursorPosition -lt $extent.EndOffset -and $extent.Text -match '[''"\u2018-\u201E]') {
+            $cursorPosition = $extent.EndOffset
+            break
+        }
+    }
 
     $tokenState = Get-FindStrTokenState -Line $commandAst.ToString() -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset)
     $argumentState = Get-FindStrArgumentsFromTokenState -TokenState $tokenState
