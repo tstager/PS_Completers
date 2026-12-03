@@ -60,11 +60,13 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - Path completions are quoted when the name contains whitespace or an argument-mode metacharacter (`{ } ( ) ; , | & < > ' " `` ` `` $`, typographic quotes, or a leading `@` or `#`). Single quotes are used by default and embedded single quotes are doubled (`'its''s.txt'`); when the word was started with a double quote, double quotes are kept and `` ` ``, `"` and `$` are backtick-escaped (`"cost `$x.txt"`).
 - A typed directory part such as `.\`, `./` or `..\` is kept exactly as typed. A name that starts with a dash (`-`, en dash, em dash or horizontal bar) and has no directory typed is offered as `.\-dash.txt`, so PowerShell does not parse it as a parameter.
 - The current word is the command element under the cursor as the PowerShell parser sees it, so an unterminated quote is one word running to the cursor (`'sub dir` completes `sub dir\`), doubled quotes are decoded, and completion works when the command is not the first statement on the line.
-- The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
+- Only a local file system directory is enumerated: a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server/share` or `/\server\share`), a mapped network drive or another provider is echoed back as typed, so neither the completer nor PowerShell's own file completion touches it.
+- The value slot and a committed `--` are read from the words left of the cursor, so `tac -s <Tab> file` still completes the separator. After a standalone `--` (other than the separator's own value) every word is an operand: `tac -- --h` completes the file `.\--help.txt`.
+- Help is read only from the resolved `tac` application, with standard input closed, a 3-second deadline and a 256 KB output cap; a tool that hangs, floods or fails leaves the static fallback in place for 60 seconds, after which help is asked again; a successful parse is kept for the session. The cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Option values
 
-- `-s`, `--separator`: `<string>`
+- `-s`, `--separator`: free text. The menu shows `<string>` and accepting it inserts the editable example `','`; any other typed separator is echoed back, so a file name is never offered in its place.
 
 ## Representative validation scenarios
 
