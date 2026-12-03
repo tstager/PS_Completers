@@ -19,8 +19,8 @@ Instead, it completes the documented PsFile syntax with remote placeholders, rem
     `psfile [\\RemoteComputer [-u Username [-p Password]]] [[Id | path] [-c]]`
     forbids a remote target after the identifier or after `-c`
 - Remote auth:
-  - `-u` -> `<username>`, `<domain\user>`
-  - `-p` -> `<password>`
+  - `-u` -> `<username>`, `<domain\user>` for an empty word; a typed user name is kept as it is
+  - `-p` -> `<password>`; the switch is offered only after `-u` and its user name, since the password belongs to that user
 - Identifier slot:
   - `<file-id>`
   - `<path>`
@@ -36,6 +36,10 @@ Every suggestion goes through one emitter that applies a single case-insensitive
 prefix filter and de-duplicates by completion text, so a partially typed
 identifier or path is never rewritten into an unrelated switch. Any token that
 starts with `-` or `/` is treated as a switch, never as the file identifier.
+
+Only the words left of the word under the cursor decide the slot, so `psfile -| 123`
+does not offer `-c` for the later identifier. Those words are read by the value PsFile
+receives, so a quoted `'\\host'` or `"-u"` counts like the bare word.
 
 ## Registration
 

@@ -38,34 +38,42 @@ function Get-PsFileSwitchKey {
     $Token.Substring(1).ToLowerInvariant()
 }
 
-function Get-PsFileCurrentToken {
-    param([string]$Line, [int]$CursorPosition, [string]$Fallback)
-    if ([string]::IsNullOrWhiteSpace($Line)) { return $Fallback }
-    $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
-    $prefix = $Line.Substring(0, $safeCursor)
-    if ($prefix -match '\s$') { return '' }
-    $parts = @([regex]::Matches($prefix, '"[^"]*"|\S+') | ForEach-Object { $_.Value })
-    if ($parts.Count -gt 0) { return $parts[-1] }
-    $Fallback
+function Get-PsFileElementValue {
+    # The value PsFile receives for a settled element: a quoted or backtick-escaped constant
+    # ('\\host', "-u") reads like the bare word. Anything that would need evaluating keeps its
+    # source text and is never run.
+    param([System.Management.Automation.Language.Ast]$Element)
+
+    if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { return $Element.Value }
+    if ($Element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $Element.NestedExpressions.Count -eq 0) { return $Element.Value }
+    $Element.Extent.Text
 }
 
 function Get-PsFileArgumentState {
-    param([System.Management.Automation.Language.CommandAst]$CommandAst, [string]$WordToComplete, [int]$CursorPosition)
-    $relativeCursor = $CursorPosition - $CommandAst.Extent.StartOffset
-    $currentWord = if ([string]::IsNullOrEmpty($WordToComplete)) {
-        ''
-    } else {
-        Get-PsFileCurrentToken -Line $CommandAst.Extent.Text -CursorPosition $relativeCursor -Fallback $WordToComplete
-    }
-    $tokens = @($CommandAst.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.Extent.Text })
-    $tokensBeforeCurrent = @($tokens)
-    if (-not [string]::IsNullOrEmpty($currentWord) -and $tokensBeforeCurrent.Count -gt 0 -and $tokensBeforeCurrent[-1] -eq $currentWord) {
-        $tokensBeforeCurrent = @($tokensBeforeCurrent | Select-Object -First ($tokensBeforeCurrent.Count - 1))
+    param([System.Management.Automation.Language.CommandAst]$CommandAst, [int]$CursorPosition)
+
+    # The word under the cursor is the element that contains it, cut at the cursor (an open
+    # quote with a space in it is one element); SpanText is the whole element, which the
+    # engine replaces. Settled state comes only from elements that end before that word, so
+    # text right of the cursor never changes the slot.
+    $currentWord = ''
+    $spanText = ''
+    $tokensBeforeCurrent = New-Object System.Collections.Generic.List[string]
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $extent.EndOffset -ge $CursorPosition) {
+            $currentWord = $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
+            $spanText = $extent.Text
+            break
+        }
+        if ($extent.EndOffset -ge $CursorPosition) { break }
+        [void]$tokensBeforeCurrent.Add((Get-PsFileElementValue -Element $element))
     }
 
     [pscustomobject]@{
         CurrentWord         = $currentWord
-        TokensBeforeCurrent = $tokensBeforeCurrent
+        SpanText            = $spanText
+        TokensBeforeCurrent = $tokensBeforeCurrent.ToArray()
     }
 }
 
@@ -88,14 +96,16 @@ function Add-PsFileResult {
 }
 
 function Complete-PsFile {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'WordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; a registered completer receives WordToComplete with $name expanded.')]
     param(
         [string]$WordToComplete,
         [System.Management.Automation.Language.CommandAst]$CommandAst,
         [int]$CursorPosition
     )
 
-    $state = Get-PsFileArgumentState -CommandAst $CommandAst -WordToComplete $WordToComplete -CursorPosition $CursorPosition
+    $state = Get-PsFileArgumentState -CommandAst $CommandAst -CursorPosition $CursorPosition
     $currentWord = $state.CurrentWord
+    $spanText = $state.SpanText
     $tokensBeforeCurrent = @($state.TokensBeforeCurrent)
     $used = @{}
     $valueContext = $null
@@ -141,13 +151,17 @@ function Complete-PsFile {
 
     switch ($valueContext) {
         'User' {
+            # A typed user name is kept as it is; the placeholders are only for an empty word.
+            if (-not [string]::IsNullOrWhiteSpace($spanText)) {
+                return @(New-PsFileCompletionResult -CompletionText $spanText -ResultType 'ParameterValue' -ToolTip 'Remote user name.')
+            }
             return @(
                 New-PsFileCompletionResult -CompletionText '<username>' -ResultType 'ParameterValue' -ToolTip 'Remote user name.'
                 New-PsFileCompletionResult -CompletionText '<domain\user>' -ResultType 'ParameterValue' -ToolTip 'Remote user name in Domain\User syntax.'
             )
         }
         'Password' {
-            $value = if ([string]::IsNullOrWhiteSpace($currentWord)) { '<password>' } else { $currentWord }
+            $value = if ([string]::IsNullOrWhiteSpace($spanText)) { '<password>' } else { $spanText }
             return @(New-PsFileCompletionResult -CompletionText $value -ResultType 'ParameterValue' -ToolTip 'Remote password value.')
         }
     }
@@ -166,6 +180,8 @@ function Complete-PsFile {
     foreach ($switchSpec in Get-PsFileSwitchCatalog) {
         if ($used.ContainsKey((Get-PsFileSwitchKey -Token $switchSpec.Token))) { continue }
         if ($switchSpec.NeedsRemote -and -not $remoteTarget) { continue }
+        # -p is the password for the user name given with -u.
+        if ($switchSpec.Token -eq '-p' -and -not $used.ContainsKey('u')) { continue }
         if ($switchSpec.NeedsIdentifier -and -not $identifier) { continue }
         if ($switchSpec.SlashOnly -and -not $currentWord.StartsWith('/')) { continue }
         Add-PsFileResult -Results $results -Seen $seen -CurrentWord $currentWord -CompletionText $switchSpec.Token -ResultType 'ParameterName' -ToolTip $switchSpec.Description
