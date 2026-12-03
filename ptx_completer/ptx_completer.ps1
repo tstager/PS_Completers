@@ -9,7 +9,9 @@ function Get-PtxCompletionOptions {
         return $cache.Value
     }
 
-    $fallbackOptions = @('--format', '--gnu', '--output', '--width', '--indent', '--no-indent', '--ignore-case', '--references', '--break-file', '--file-prefix', '--output-file', '--silent', '--help', '--version', '-F', '-G', '-M', '-R', '-S', '-T', '-b', '-f', '-g', '-i', '-m', '-o', '-r', '-s', '-t', '-w')
+    # The options documented in the companion guide: the installed build's --help list plus the
+    # --format long form it also accepts.
+    $fallbackOptions = @('-A', '--auto-reference', '-G', '--traditional', '-F', '--flag-truncation', '-M', '--macro-name', '-O', '--format', '-R', '--right-side-refs', '-S', '--sentence-regexp', '-T', '-W', '--word-regexp', '-b', '--break-file', '-f', '--ignore-case', '-g', '--gap-size', '-i', '--ignore-file', '-o', '--only-file', '-r', '--references', '-t', '--typeset-mode', '-w', '--width', '-h', '--help', '-V', '--version')
     $commandCandidates = @('ptx.exe', 'ptx')
     foreach ($candidate in $commandCandidates) {
         $command = Get-Command -Name $candidate -ErrorAction Ignore
@@ -189,6 +191,7 @@ function Get-PtxPathCompletions {
 function Get-PtxOptionValueCompletions {
     param(
         [System.Management.Automation.Language.CommandAst]$commandAst,
+        [int]$CursorPosition,
         [string]$CurrentWord,
         [ref]$IsValueSlot
     )
@@ -201,13 +204,11 @@ function Get-PtxOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
+        # The option owning this slot is the last argument that ends before the active word;
+        # text right of the cursor ('--width 8^0 tail') does not move the slot.
+        $settled = @($commandAst.CommandElements | Select-Object -Skip 1 | Where-Object { $_.Extent.EndOffset -lt $CursorPosition })
+        if ($settled.Count -gt 0) {
+            $option = $settled[-1].Extent.Text
         }
     }
 
@@ -308,7 +309,7 @@ function Complete-Ptx {
     $currentWord = Get-PtxCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
     $isValueSlot = $false
-    $optionValues = @(Get-PtxOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -IsValueSlot ([ref]$isValueSlot))
+    $optionValues = @(Get-PtxOptionValueCompletions -commandAst $commandAst -CursorPosition $cursorPosition -CurrentWord $currentWord -IsValueSlot ([ref]$isValueSlot))
     if ($isValueSlot) {
         return $optionValues
     }
