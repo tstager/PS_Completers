@@ -102,12 +102,18 @@ function Get-CompactArgumentState {
     )
 
     # The parser keeps an unterminated quoted word as one element running to the cursor.
+    # Settled words are kept as the value compact receives: quotes and backtick escapes of a
+    # constant word are decoded by the parser, so '/?' and /? route the same way.
     $argumentsBeforeCurrent = New-Object System.Collections.Generic.List[string]
     $currentArgument = ''
     foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
         $extent = $element.Extent
         if ($extent.EndOffset -lt $CursorPosition) {
-            $argumentsBeforeCurrent.Add($extent.Text)
+            if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                $argumentsBeforeCurrent.Add($element.Value)
+            } else {
+                $argumentsBeforeCurrent.Add($extent.Text)
+            }
         } elseif ($extent.StartOffset -lt $CursorPosition) {
             $currentArgument = $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
         }
