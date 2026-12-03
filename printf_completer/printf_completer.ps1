@@ -326,6 +326,14 @@ function Get-PrintfOptionDescription {
     'Option for printf.'
 }
 
+function Test-PrintfTerminator {
+    # Whether an element reaches printf as '--', judged by its decoded value.
+    param([System.Management.Automation.Language.Ast]$Element)
+
+    $value = if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $Element.Value } else { $Element.Extent.Text }
+    $value -ceq '--'
+}
+
 function Get-PrintfFormatContext {
     param(
         [System.Management.Automation.Language.CommandAst]$CommandAst,
@@ -334,7 +342,7 @@ function Get-PrintfFormatContext {
 
     # FORMAT is the first operand; GNU printf and uutils both skip a leading '--'.
     $elements = $CommandAst.CommandElements
-    $formatIndex = if ($elements.Count -gt 2 -and $elements[1].Extent.Text -eq '--') { 2 } else { 1 }
+    $formatIndex = if ($elements.Count -gt 2 -and (Test-PrintfTerminator -Element $elements[1])) { 2 } else { 1 }
     if ($elements.Count -le $formatIndex) {
         return $null
     }
@@ -390,6 +398,8 @@ function Get-PrintfFormatContext {
         return $null
     }
 
+    # The engine replaces the whole element, so the text right of the cursor is kept and
+    # spliced back after the inserted conversion.
     [pscustomobject]@{
         Kind      = $kind
         Spec      = $tail
@@ -397,6 +407,8 @@ function Get-PrintfFormatContext {
         Quote     = $quote
         Raw       = $raw
         Value     = $value
+        Typed     = $typed
+        Suffix    = $element.Extent.Text.Substring($CursorPosition - $element.Extent.StartOffset)
     }
 }
 
@@ -406,14 +418,21 @@ function ConvertTo-PrintfFormatArgument {
         [string]$Insert
     )
 
-    # Keep the user's quote and typed text, escaping only what is appended; a bare word
-    # is single-quoted once the result needs it.
+    # Keep the user's quote and typed text on both sides of the cursor, escaping only what
+    # is inserted; the typed suffix carries its own closing quote, if any. A bare word with
+    # text right of the cursor keeps both sides as typed source and backtick-escapes the
+    # insert; without such text it is single-quoted once the result needs it.
+    $closing = if ($Context.Suffix) { $Context.Suffix } else { $Context.Quote }
     if ($Context.TokenKind -eq 'StringLiteral') {
-        return $Context.Quote + $Context.Raw + ($Insert -replace '([''\u2018-\u201B])', '$1$1') + $Context.Quote
+        return $Context.Quote + $Context.Raw + ($Insert -replace '([''\u2018-\u201B])', '$1$1') + $closing
     }
 
     if ($Context.TokenKind -eq 'StringExpandable') {
-        return $Context.Quote + $Context.Raw + ($Insert -replace '([`"$\u201C-\u201E])', '`$1') + $Context.Quote
+        return $Context.Quote + $Context.Raw + ($Insert -replace '([`"$\u201C-\u201E])', '`$1') + $closing
+    }
+
+    if ($Context.Suffix) {
+        return $Context.Typed + ($Insert -replace '([\s{}();,|&<>''"`$@#\u2018-\u201E])', '`$1') + $Context.Suffix
     }
 
     ConvertTo-PrintfQuotedValue -Value ($Context.Value + $Insert)
@@ -462,7 +481,11 @@ function Complete-Printf {
         return @(Get-PrintfFormatCompletion -Context $format)
     }
 
-    if ($currentWord.StartsWith('-')) {
+    # A leading '--' (by value, so '--' and `-- count too) ends option parsing: later dash
+    # words are operands.
+    $elements = $commandAst.CommandElements
+    $terminated = $elements.Count -gt 1 -and (Test-PrintfTerminator -Element $elements[1]) -and $cursorPosition -gt $elements[1].Extent.EndOffset
+    if ($currentWord.StartsWith('-') -and -not $terminated) {
         return @(
             foreach ($option in Get-PrintfCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
