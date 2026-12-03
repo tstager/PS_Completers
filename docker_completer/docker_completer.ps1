@@ -142,42 +142,146 @@ function ConvertFrom-DockerQuotedToken {
 function Get-DockerRootSetting {
     param([string[]]$Tokens)
 
-    # Global options sit before the first command word: -H/--host, -c/--context
-    # and --config decide which daemon and which context store a query would use.
-    $setting = @{ Host = ''; Context = ''; Config = '' }
+    # -H/--host, -c/--context and --config decide which daemon and which context
+    # store a query would use. They are resolved from the same decoded words that
+    # are forwarded to 'docker __complete', the way the CLI's flag parser reads
+    # them: only before the first command word, in the separate, '--name=value',
+    # attached short ('-Hvalue', '-H=value') and clustered short ('-DH value')
+    # forms. Every other root option must be on the known list of options that do
+    # not choose an endpoint (an option such as '--cloud' selects one of its own).
+    # A spelling that is not resolved exactly (a missing value, a root option or
+    # short flag off that list, a first word that is not a command, or one of the
+    # endpoint names after the command word that the command does not define
+    # itself) marks the setting Ambiguous, and no process may be started for it.
+    $setting = @{ Host = ''; Context = ''; Config = ''; Ambiguous = $false }
+    # Ordinal: -h is --help, not -H.
+    $settingByName = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+    $settingByName['-H'] = 'Host'
+    $settingByName['--host'] = 'Host'
+    $settingByName['-c'] = 'Context'
+    $settingByName['--context'] = 'Context'
+    $settingByName['--config'] = 'Config'
+    $endpointNeutral = @('-D', '--debug', '-l', '--log-level', '--tls', '--tlscacert', '--tlscert', '--tlskey', '--tlsverify', '-v', '--version', '-h', '--help')
     $rootCatalog = Get-DockerCommandCatalog -Segments @()
-    $tokenList = @($Tokens)
+    $catalog = $rootCatalog
+    $path = New-Object System.Collections.Generic.List[string]
+    $rootOptions = $true
+    $words = @(@($Tokens) | ForEach-Object { ConvertFrom-DockerQuotedToken -Token $_ })
 
-    for ($index = 0; $index -lt $tokenList.Count; $index++) {
-        $token = $tokenList[$index]
-        if (-not $token.StartsWith('-')) {
+    for ($index = 0; $index -lt $words.Count; $index++) {
+        $word = $words[$index]
+        if ($word -ceq '--') {
             break
         }
 
-        $name = $token
-        $value = $null
-        if ($token -match '^(?<name>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
-            $name = $Matches.name
-            $value = $Matches.value
-        } else {
-            $option = Find-DockerOption -Catalog $rootCatalog -Name $token
-            if ($null -ne $option -and $option.TakesValue -and $index + 1 -lt $tokenList.Count) {
-                $index++
-                $value = $tokenList[$index]
+        if (-not $word.StartsWith('-') -or $word -ceq '-') {
+            $rootOptions = $false
+            $isCommand = $false
+            foreach ($command in @($catalog.Commands)) {
+                if ($command.Name -ceq $word) {
+                    $isCommand = $true
+                    [void]$path.Add($word)
+                    $catalog = Get-DockerCommandCatalog -Segments @($path.ToArray())
+                    break
+                }
             }
-        }
 
-        if ($null -eq $value) {
+            # A first word that is no command leaves the rest of the line unparsed by any known command.
+            if (-not $isCommand -and $path.Count -eq 0) {
+                $setting.Ambiguous = $true
+                break
+            }
+
             continue
         }
 
-        $value = ConvertFrom-DockerQuotedToken -Token $value
-        if ($name -ceq '-H' -or $name -ceq '--host') {
-            $setting.Host = $value
-        } elseif ($name -ceq '-c' -or $name -ceq '--context') {
-            $setting.Context = $value
-        } elseif ($name -ceq '--config') {
-            $setting.Config = $value
+        $name = $word
+        $value = $null
+        if ($word -cmatch '^(?<name>--[^=]+)=(?<value>.*)$') {
+            $name = $Matches.name
+            $value = $Matches.value
+        }
+
+        if (-not $rootOptions) {
+            # Past the command word an option keeps the command's own meaning ('run -c' is --cpu-shares).
+            $option = Find-DockerOption -Catalog $catalog -Name $name
+            if ($null -ne $option) {
+                if ($option.TakesValue -and $null -eq $value) {
+                    $index++
+                }
+            } elseif ($settingByName.ContainsKey($name) -or $word -cmatch '^-[^-]*[Hc]' -or
+                ($null -ne (Find-DockerOption -Catalog $rootCatalog -Name $name) -and $endpointNeutral -cnotcontains $name)) {
+                $setting.Ambiguous = $true
+            }
+
+            continue
+        }
+
+        if ($name.StartsWith('--')) {
+            if ($settingByName.ContainsKey($name)) {
+                if ($null -eq $value) {
+                    $index++
+                    $value = if ($index -lt $words.Count) { $words[$index] } else { $null }
+                }
+
+                if ($null -eq $value) {
+                    $setting.Ambiguous = $true
+                } else {
+                    $setting[$settingByName[$name]] = $value
+                }
+
+                continue
+            }
+
+            $option = Find-DockerOption -Catalog $catalog -Name $name
+            if ($null -eq $option -or $endpointNeutral -cnotcontains $name) {
+                $setting.Ambiguous = $true
+                break
+            }
+
+            if ($option.TakesValue -and $null -eq $value) {
+                $index++
+            }
+
+            continue
+        }
+
+        # A short cluster: boolean flags, then at most one value-taking flag whose
+        # value is the rest of the word (a leading '=' dropped) or the next word.
+        for ($at = 1; $at -lt $word.Length; $at++) {
+            $flag = '-' + $word[$at]
+            $isSetting = $settingByName.ContainsKey($flag)
+            $option = Find-DockerOption -Catalog $catalog -Name $flag
+            if (-not $isSetting -and ($null -eq $option -or $endpointNeutral -cnotcontains $flag)) {
+                $setting.Ambiguous = $true
+                break
+            }
+
+            if (-not $isSetting -and -not $option.TakesValue) {
+                continue
+            }
+
+            $value = $word.Substring($at + 1)
+            if ($value.StartsWith('=')) {
+                $value = $value.Substring(1)
+            } elseif ($value.Length -eq 0) {
+                $index++
+                $value = if ($index -lt $words.Count) { $words[$index] } else { $null }
+            }
+
+            if ($isSetting) {
+                if ($null -eq $value) {
+                    $setting.Ambiguous = $true
+                } else {
+                    $setting[$settingByName[$flag]] = $value
+                }
+            }
+
+            break
+        }
+
+        if ($setting.Ambiguous) {
+            break
         }
     }
 
@@ -247,6 +351,10 @@ function Test-DockerLocalDaemon {
     # Same precedence as the CLI: --context, then --host, then DOCKER_HOST, then
     # DOCKER_CONTEXT, then the store's current context.
     $setting = Get-DockerRootSetting -Tokens $Tokens
+    if ($setting.Ambiguous) {
+        return $false
+    }
+
     $endpoint = ''
     $contextName = ''
 
@@ -359,8 +467,9 @@ function Get-DockerLiveCandidate {
         }
     }
 
+    # The gate reads the exact arguments that would be forwarded.
     if ($allowed -and ($path.Count -eq 0 -or $path[0] -cne 'compose')) {
-        $allowed = Test-DockerLocalDaemon -Tokens $Context.Tokens
+        $allowed = Test-DockerLocalDaemon -Tokens $argumentList
     }
 
     $output = if ($allowed) { Invoke-DockerProcess -Arguments $processArguments.ToArray() -WorkingDirectory $workingDirectory } else { $null }
@@ -634,7 +743,8 @@ function Get-DockerUsageOperand {
         }
 
         foreach ($token in ($Matches.rest -split '\s+')) {
-            $name = $token.Trim().Trim('[', ']', '|').TrimEnd('.')
+            $bare = $token.Trim().Trim('[', ']', '|')
+            $name = $bare.TrimEnd('.')
             if ([string]::IsNullOrWhiteSpace($name)) {
                 continue
             }
@@ -650,9 +760,11 @@ function Get-DockerUsageOperand {
             }
 
             if ($name -cmatch '^[A-Z][A-Z0-9_]*$' -and $name -notin @('OPTIONS', 'SUBCOMMAND')) {
+                # 'CONTAINER [CONTAINER...]': a trailing '...' repeats the operand.
                 [void]$operands.Add([pscustomobject]@{
-                        Name   = $name
-                        IsPath = ($name -match '(?i)(PATH|URL|FILE|DIR|DIRECTORY)$')
+                        Name       = $name
+                        IsPath     = ($name -match '(?i)(PATH|URL|FILE|DIR|DIRECTORY)$')
+                        IsVariadic = $bare.EndsWith('...')
                     })
             }
         }
@@ -1026,8 +1138,13 @@ function Complete-DockerCommand {
     # placeholder when there are none, so the slot does not silently fill with
     # unrelated file names.
     $operands = @($context.Catalog.Operands)
-    if ($context.OperandCount -lt $operands.Count) {
-        $operand = $operands[$context.OperandCount]
+    $operandIndex = $context.OperandCount
+    if ($operandIndex -ge $operands.Count -and $operands.Count -gt 0 -and $operands[$operands.Count - 1].IsVariadic) {
+        $operandIndex = $operands.Count - 1
+    }
+
+    if ($operandIndex -lt $operands.Count) {
+        $operand = $operands[$operandIndex]
         if (-not $operand.IsPath) {
             $candidates = @(Get-DockerLiveCandidate -Context $context -Arguments @($context.Tokens) -Operand)
             if ($candidates.Count -gt 0) {

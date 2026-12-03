@@ -100,7 +100,9 @@ The script provides:
   live values, so the slot does not silently fill with unrelated file names
 - operand placeholders taken from the `Usage:` line when no live names exist
   (`docker network create <TAB>` offers `<NETWORK>`); operands named `PATH`,
-  `URL`, `FILE` or `DIR` are left to the engine's own path completion
+  `URL`, `FILE` or `DIR` are left to the engine's own path completion. A
+  repeating operand (`CONTAINER [CONTAINER...]`) keeps completing after any
+  number of names, so `docker stop c1 c2 <TAB>` still offers containers
 - nothing after the operands of a command whose usage ends in a `COMMAND` /
   `ARG...` tail (`run`, `create`, `exec`, their `container` forms, and
   `compose run|exec`): `docker run alpine <TAB>` and `docker run alpine -<TAB>`
@@ -128,6 +130,19 @@ installed Docker version rather than a stale, manually-maintained static table.
   `unix://` socket. A remote endpoint (`tcp://`, `ssh://`), an unknown context,
   or a stopped engine keeps the placeholder: completion never makes a network
   call and never starts Docker Desktop
+- The endpoint is resolved from the exact words that would be forwarded to
+  `__complete`, read the way the CLI's flag parser reads them: before the first
+  command word, in the separate (`-H x`), `--host=x`, attached short (`-Hx`,
+  `-H=x`) and clustered short (`-DH x`, `-DHx`) forms, and likewise for
+  `-c/--context` and `--config`. Any other root option must be one known not to
+  choose an endpoint (`-D`, `-l`, `--tls*`, `-v`, `-h`); `--cloud` picks a cloud
+  context of its own, so `docker --cloud logs ` starts no process. A form that
+  is not resolved exactly (a missing value, a root option or short flag off
+  that list, a first word that is not a command, as in
+  `docker foo -H x stop `, or a root-only option after the command word when
+  that command does not define the flag itself, as in `docker logs --host=x `)
+  starts no process; `docker run -c 512 ` is `run`'s own `--cpu-shares` and is
+  not affected
 - Compose service completion reads the project files and needs no daemon, so it
   is not gated on the engine. Other CLI plugins (`scout`, `buildx`, `model`,
   `debug`, ...) are never asked, because their completion may reach the network
