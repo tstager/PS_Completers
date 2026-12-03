@@ -35,7 +35,7 @@ Load it into the current session with:
 
 On first use, the script creates `$script:XcopyCompletionCatalog` and:
 
-- runs `xcopy.exe /?`
+- resolves `xcopy.exe` as an application (a function or alias of that name is never run) and starts that resolved path with `/?`, stdin closed and a 5-second limit after which the process is killed and the static entries are used
 - parses option tokens and their descriptions from the local help text, including a token printed alone on its line (`/EXCLUDE:file1[+file2][+file3]...`) whose description starts on the following lines
 - expands the documented `/[-]SPARSE` syntax into separate `/SPARSE` and `/-SPARSE` entries
 - merges help-derived options with small static metadata for `/D`, `/EXCLUDE` and `/?` (help never lists `/?` as an option line)
@@ -53,6 +53,7 @@ While fewer than two positional arguments have been supplied:
 
 - non-switch completion returns filesystem path suggestions, filtered during enumeration on the typed leaf and capped at 500 entries so very large directories such as `%TEMP%` stay responsive
 - a blank token also includes option suggestions, because `xcopy` switches remain valid anywhere on the command line
+- only a local file system directory is enumerated, here and for `/EXCLUDE:` values: a UNC parent (`\\server\share\` or, after `/EXCLUDE:`, `//server/share/`), a mapped network drive or another provider's path gets the typed word back unchanged, so PowerShell's own file completion does not retry it on Tab
 
 After both positional arguments are present, a blank token returns option suggestions only.
 
@@ -73,8 +74,8 @@ Regular switch-name completion comes from the parsed local help surface, so entr
 
 This completer expects:
 
-- `xcopy.exe` to be available
-- local filesystem access for path completion
+- `xcopy.exe` to be available as an application on `PATH`
+- local filesystem access for path completion (network locations are not enumerated)
 - local `xcopy.exe /?` output to remain the authoritative switch source
 
 ## Usage / loading example
