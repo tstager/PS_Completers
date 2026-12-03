@@ -248,7 +248,8 @@ function Get-DuArgumentTokens {
     $tokens = @()
     foreach ($element in $CommandAst.CommandElements | Select-Object -Skip 1) {
         if ($element.Extent.EndOffset -lt $CursorPosition) {
-            $tokens += $element.Extent.Text
+            # A settled word is read by the value du receives: `-- and '--' are the bare '--'.
+            $tokens += if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
         }
     }
 
@@ -290,6 +291,7 @@ function Get-DuState {
     $positionals = New-Object System.Collections.Generic.List[string]
     $pendingValueKind = $null
     $helpRequested = $false
+    $terminated = $false
 
     foreach ($token in $TokensBeforeCurrent) {
         $cleanToken = Remove-DuOuterQuotes -Value $token
@@ -299,6 +301,17 @@ function Get-DuState {
 
         if ($pendingValueKind) {
             $pendingValueKind = $null
+            continue
+        }
+
+        # A committed '--' (not an option's value) ends option parsing: every later word is a FILE.
+        if ($terminated) {
+            $positionals.Add($cleanToken)
+            continue
+        }
+
+        if ($cleanToken -ceq '--') {
+            $terminated = $true
             continue
         }
 
@@ -342,6 +355,7 @@ function Get-DuState {
         Positionals       = @($positionals)
         PendingValueKind  = $pendingValueKind
         HelpRequested     = $helpRequested
+        Terminated        = $terminated
     }
 }
 
@@ -467,16 +481,25 @@ function Get-DuValueCompletions {
         )
     }
 
+    $cleanCurrent = Remove-DuOuterQuotes -Value $CurrentWord
+    if ($ValueKind -eq 'Pattern') {
+        # '<pattern>' is the menu label only: accepting it inserts an editable example without a
+        # glob character, because msys du builds expand a separate '*.tmp' argument themselves.
+        if (-not [string]::IsNullOrEmpty($cleanCurrent)) {
+            return @()
+        }
+
+        return @(New-DuCompletionResult -CompletionText ($Prefix + '.git') -ListItemText '<pattern>' -ResultType 'ParameterValue' -ToolTip "Shell pattern of files to skip; inserts the example .git. Msys du builds expand a glob in a separate argument, even a quoted one, so write a glob attached: --exclude='*.tmp'.")
+    }
+
     $values = switch ($ValueKind) {
         'Levels' { @('0', '1', '2', '3', '5', '10') }
         'Size' { @('1', '1K', '1M', '1G', 'K', 'M', 'G') }
         'TimeWord' { @('atime', 'access', 'use', 'ctime', 'status') }
         'TimeStyle' { @('full-iso', 'long-iso', 'iso', '+%Y-%m-%d') }
-        'Pattern' { @('<pattern>') }
         default { @() }
     }
 
-    $cleanCurrent = Remove-DuOuterQuotes -Value $CurrentWord
     @(
         foreach ($value in $values) {
             if ($value.StartsWith($cleanCurrent, [System.StringComparison]::Ordinal)) {
@@ -505,6 +528,10 @@ function Complete-Du {
 
     if ($state.HelpRequested) {
         return @()
+    }
+
+    if ($state.Terminated) {
+        return @(Get-DuPathCompletions -InputPath $currentWord)
     }
 
     if ($currentWord -match '^(?<option>--[a-z0-9-]+)=(?<value>.*)$') {
