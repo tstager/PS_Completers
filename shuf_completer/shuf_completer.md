@@ -60,17 +60,18 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 
 ## How completion works
 
-- Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
+- Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. Only a run that exits with status 0 is trusted, and only its option declaration column is read (an indented line that starts with the option spellings, each of which may carry a value placeholder after one space, as in `-n, --head-count <COUNT>`), so a diagnostic or a prose line that mentions an option never becomes a candidate. The static fallback list is used when the tool is not installed or its help yields no declaration. The description text of each declaration line becomes the completion tooltip.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
-- Value-bearing options complete their documented values in the separate form (`--opt value`), the attached form (`--opt=value`) and for a partially typed value. Path-valued options use the script's own path completion. See the table below.
+- Value-bearing options complete their documented values in the separate form (`--opt value`), the attached form (`--opt=value`) and for a partially typed value. Path-valued options use the script's own path completion. See the table below. The value slot is read from the words left of the cursor, so `shuf -n 2| tail` still completes the count, and a typed value that matches no example (`shuf -n 2`) is kept as typed rather than replaced by file names; an attached one keeps its quote (`shuf --input-range='a b` keeps `--input-range='a b'` as one argument). The word after a value option is that option's value even when it starts with a dash (`shuf -n -` offers no option names).
+- A settled `--` (quoted or not) ends option parsing: later words are operands (`shuf -- -` offers `.\-name` files), and `-n` after `--` is an operand, not an option waiting for a value.
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Option values
 
-- `-i`, `--input-range`: `<lo-hi>`
-- `-n`, `--head-count`: `<count>`
+- `-i`, `--input-range`: the editable example `1-10` (the tooltip names the LO-HI slot)
+- `-n`, `--head-count`: the editable example `10` (the tooltip names the COUNT slot)
 - `-o`, `--output`, `--random-source`: filesystem paths
 
 ## Representative validation scenarios
