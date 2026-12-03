@@ -23,36 +23,89 @@ function New-WevtutilCompletionResult {
     param(
         [string]$CompletionText,
         [string]$ResultType,
-        [string]$ToolTip
+        [string]$ToolTip,
+        [string]$ListItemText
     )
 
     if ([string]::IsNullOrWhiteSpace($ToolTip)) {
         $ToolTip = $CompletionText
     }
 
+    if ([string]::IsNullOrWhiteSpace($ListItemText)) {
+        $ListItemText = $CompletionText
+    }
+
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
-        $CompletionText,
+        $ListItemText,
         $ResultType,
         $ToolTip
     )
 }
 
+function Get-WevtutilTypedQuote {
+    # The quote style the user opened the word with ('' when bare). PowerShell reads the
+    # typographic quotes U+2018-U+201B as ' and U+201C-U+201E as ".
+    param([string]$Value)
+
+    if ($Value -match '^[''\u2018-\u201B]') {
+        return "'"
+    }
+
+    if ($Value -match '^["\u201C-\u201E]') {
+        return '"'
+    }
+
+    ''
+}
+
+function ConvertFrom-WevtutilTypedWord {
+    # The value of a typed word: the tokenizer drops its quotes and undoes that quote
+    # style's escapes, even while the quote is unterminated. A bare word is kept as typed.
+    param([string]$Value)
+
+    if ([string]::IsNullOrEmpty($Value) -or -not (Get-WevtutilTypedQuote -Value $Value)) {
+        return [string]$Value
+    }
+
+    $tokens = $null
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens.Count -gt 0 -and $tokens[0] -is [System.Management.Automation.Language.StringToken]) {
+        return $tokens[0].Value
+    }
+
+    $Value.Substring(1)
+}
+
 function ConvertTo-WevtutilQuotedValue {
+    # Renders a discovered name as one literal PowerShell argument: bare only when it holds
+    # no whitespace or argument-mode metacharacter (; | & $ ` # @ , ( ) { } < > quotes,
+    # typographic quotes included), otherwise in the quote the user typed (single by
+    # default). Inside single quotes every single-quote character is doubled; inside double
+    # quotes ` " $ and the typographic double quotes are backtick-escaped, so nothing expands.
     param(
         [string]$Value,
-        [bool]$AlwaysQuote = $false
+        [string]$Quote = ''
     )
 
-    if ([string]::IsNullOrWhiteSpace($Value)) {
+    if ([string]::IsNullOrEmpty($Value)) {
         return $Value
     }
 
-    if (($AlwaysQuote -or $Value -match '\s') -and -not ($Value.StartsWith('"') -and $Value.EndsWith('"'))) {
-        return '"' + $Value + '"'
+    if (-not $Quote) {
+        if ($Value -notmatch '[\s{}();,|&<>''"`$@#\u2018-\u201E]' -and $Value -notmatch '^[-\u2013-\u2015]') {
+            return $Value
+        }
+
+        $Quote = "'"
     }
 
-    $Value
+    if ($Quote -eq "'") {
+        return "'" + ($Value -replace '([''\u2018-\u201B])', '$1$1') + "'"
+    }
+
+    '"' + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + '"'
 }
 
 function Get-WevtutilCurrentToken {
@@ -413,7 +466,8 @@ function Get-WevtutilPathCompletions {
         [string[]]$AllowedExtensions
     )
 
-    $cleanInput = if ([string]::IsNullOrWhiteSpace($InputPath)) { '' } else { $InputPath.Trim('"') }
+    $cleanInput = ConvertFrom-WevtutilTypedWord -Value $InputPath
+    $quote = Get-WevtutilTypedQuote -Value $InputPath
 
     # Split on the last separator explicitly: a trailing '\' means "list this directory"
     # (Split-Path -Leaf would hand back the directory's own name), and the typed parent is
@@ -428,7 +482,6 @@ function Get-WevtutilPathCompletions {
 
     $enumeratePath = if ([string]::IsNullOrEmpty($typedParent)) { '.' } else { $typedParent }
     $filter = if ([string]::IsNullOrWhiteSpace($leaf)) { '*' } else { "$leaf*" }
-    $alwaysQuote = -not [string]::IsNullOrEmpty($InputPath) -and $InputPath.StartsWith('"')
 
     $items = @(Get-ChildItem -LiteralPath $enumeratePath -Filter $filter -ErrorAction Ignore)
     if ($AllowedExtensions -and $AllowedExtensions.Count -gt 0) {
@@ -438,7 +491,10 @@ function Get-WevtutilPathCompletions {
     }
 
     foreach ($item in $items) {
-        ConvertTo-WevtutilQuotedValue -Value ($typedParent + $item.Name) -AlwaysQuote $alwaysQuote
+        [pscustomobject]@{
+            Text = ConvertTo-WevtutilQuotedValue -Value ($typedParent + $item.Name) -Quote $quote
+            List = $typedParent + $item.Name
+        }
     }
 }
 
@@ -596,10 +652,12 @@ function Get-WevtutilAllowedExtensionsForPositionalKind {
 }
 
 function Update-WevtutilLogNameCache {
+    # An empty list is cached by its timestamp like any other, so a machine (or a missing
+    # tool) with no names is asked again after 120 seconds, not on every Tab.
     $lastUpdated = $script:WevtutilCompletionCatalog.LogNamesCacheUpdated
     if ($null -ne $lastUpdated) {
         $cacheAge = (Get-Date) - $lastUpdated
-        if ($cacheAge.TotalSeconds -lt 120 -and $script:WevtutilCompletionCatalog.LogNamesCache.Count -gt 0) {
+        if ($cacheAge.TotalSeconds -lt 120) {
             return
         }
     }
@@ -625,19 +683,19 @@ function Get-WevtutilLogNameCompletions {
 
     Update-WevtutilLogNameCache
 
-    $cleanPrefix = $WordToComplete.Trim('"')
-    $alwaysQuote = $WordToComplete.StartsWith('"')
+    $cleanPrefix = ConvertFrom-WevtutilTypedWord -Value $WordToComplete
+    $quote = Get-WevtutilTypedQuote -Value $WordToComplete
 
-    $script:WevtutilCompletionCatalog.LogNamesCache |
+    @($script:WevtutilCompletionCatalog.LogNamesCache) |
         Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($cleanPrefix) + '*') } |
-        ForEach-Object { ConvertTo-WevtutilQuotedValue -Value $_ -AlwaysQuote $alwaysQuote }
+        ForEach-Object { [pscustomobject]@{ Text = ConvertTo-WevtutilQuotedValue -Value $_ -Quote $quote; List = $_ } }
 }
 
 function Update-WevtutilPublisherNameCache {
     $lastUpdated = $script:WevtutilCompletionCatalog.PublisherNamesCacheUpdated
     if ($null -ne $lastUpdated) {
         $cacheAge = (Get-Date) - $lastUpdated
-        if ($cacheAge.TotalSeconds -lt 120 -and $script:WevtutilCompletionCatalog.PublisherNamesCache.Count -gt 0) {
+        if ($cacheAge.TotalSeconds -lt 120) {
             return
         }
     }
@@ -663,12 +721,12 @@ function Get-WevtutilPublisherNameCompletions {
 
     Update-WevtutilPublisherNameCache
 
-    $cleanPrefix = $WordToComplete.Trim('"')
-    $alwaysQuote = $WordToComplete.StartsWith('"')
+    $cleanPrefix = ConvertFrom-WevtutilTypedWord -Value $WordToComplete
+    $quote = Get-WevtutilTypedQuote -Value $WordToComplete
 
-    $script:WevtutilCompletionCatalog.PublisherNamesCache |
+    @($script:WevtutilCompletionCatalog.PublisherNamesCache) |
         Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($cleanPrefix) + '*') } |
-        ForEach-Object { ConvertTo-WevtutilQuotedValue -Value $_ -AlwaysQuote $alwaysQuote }
+        ForEach-Object { [pscustomobject]@{ Text = ConvertTo-WevtutilQuotedValue -Value $_ -Quote $quote; List = $_ } }
 }
 
 function Complete-Wevtutil {
@@ -680,8 +738,6 @@ function Complete-Wevtutil {
 
     Initialize-WevtutilCompletionCatalog
 
-    $allTokens = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-    $tokens = @($allTokens | Select-Object -Skip 1)
     $line = $commandAst.ToString()
     $hasTrailingSpace = ([string]::IsNullOrEmpty($wordToComplete) -and $cursorPosition -ge $line.Length) -or ($line -match '\s$')
     $currentWord = if ($hasTrailingSpace) {
@@ -692,17 +748,32 @@ function Complete-Wevtutil {
         $wordToComplete
     }
 
-    if ($hasTrailingSpace) {
-        $tokensBeforeCurrent = @($tokens)
-    } elseif ($tokens.Count -gt 1) {
-        $tokensBeforeCurrent = @($tokens | Select-Object -First ($tokens.Count - 1))
-    } else {
-        $tokensBeforeCurrent = @()
-    }
+    # Settled words are the elements that end before the active word; words right of the
+    # cursor (`gl Te| /f:Text`) never count as already supplied. Each is read by the value
+    # wevtutil receives, so a quoted 'im' selects the im verb like the bare spelling.
+    $tokensBeforeCurrent = @(
+        foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+            if ($element.Extent.EndOffset -lt $cursorPosition) {
+                if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                    $element.Value
+                } else {
+                    $element.Extent.Text
+                }
+            }
+        }
+    )
 
     $activeCommand = Get-WevtutilActiveCommand -Tokens $tokensBeforeCurrent
     $tokensAfterCommand = Get-WevtutilTokensAfterCommand -Tokens $tokensBeforeCurrent
     $currentPrefix = Get-WevtutilOptionPrefixFromToken -Token $currentWord
+
+    # An /option: the active verb does not take (im /a:, im /r:) gets no values.
+    if ($currentPrefix -and $activeCommand) {
+        $verbOptions = @($script:WevtutilCompletionCatalog.OptionsByCommand[$activeCommand])
+        if (-not ($verbOptions -contains $currentPrefix)) {
+            return @()
+        }
+    }
 
     if ($currentPrefix) {
         $typedValue = $currentWord.Substring($currentPrefix.Length)
@@ -720,7 +791,7 @@ function Complete-Wevtutil {
             $allowedExtensions = Get-WevtutilAllowedExtensionsForOption -Command $activeCommand -OptionPrefix $currentPrefix
             return Get-WevtutilPathCompletions -InputPath $typedValue -AllowedExtensions $allowedExtensions |
                 ForEach-Object {
-                    New-WevtutilCompletionResult -CompletionText "$currentPrefix$_" -ResultType 'ParameterValue' -ToolTip $_
+                    New-WevtutilCompletionResult -CompletionText ($currentPrefix + $_.Text) -ListItemText ($currentPrefix + $_.List) -ResultType 'ParameterValue' -ToolTip $_.List
                 }
         }
 
@@ -761,20 +832,20 @@ function Complete-Wevtutil {
             'logname' {
                 return Get-WevtutilLogNameCompletions -WordToComplete $currentWord |
                     ForEach-Object {
-                        New-WevtutilCompletionResult -CompletionText $_ -ResultType 'ParameterValue' -ToolTip $_
+                        New-WevtutilCompletionResult -CompletionText $_.Text -ListItemText $_.List -ResultType 'ParameterValue' -ToolTip $_.List
                     }
             }
             'publisher' {
                 return Get-WevtutilPublisherNameCompletions -WordToComplete $currentWord |
                     ForEach-Object {
-                        New-WevtutilCompletionResult -CompletionText $_ -ResultType 'ParameterValue' -ToolTip $_
+                        New-WevtutilCompletionResult -CompletionText $_.Text -ListItemText $_.List -ResultType 'ParameterValue' -ToolTip $_.List
                     }
             }
             default {
                 $allowedExtensions = Get-WevtutilAllowedExtensionsForPositionalKind -Kind $expectedPositionalKind
                 return Get-WevtutilPathCompletions -InputPath $currentWord -AllowedExtensions $allowedExtensions |
                     ForEach-Object {
-                        New-WevtutilCompletionResult -CompletionText $_ -ResultType 'ParameterValue' -ToolTip $_
+                        New-WevtutilCompletionResult -CompletionText $_.Text -ListItemText $_.List -ResultType 'ParameterValue' -ToolTip $_.List
                     }
             }
         }

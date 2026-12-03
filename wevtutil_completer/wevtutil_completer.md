@@ -44,7 +44,7 @@ On first use, `Initialize-WevtutilCompletionCatalog` creates a script-scoped cat
 
 ### 2. Active command detection
 
-The completer examines tokens before the cursor and resolves any command alias to its canonical command name.
+The completer examines the words that end before the word under the cursor and resolves any command alias to its canonical command name. Words right of the cursor never count as already supplied, so `wevtutil gl Te| /f:Text` still completes the log name.
 
 Example aliases handled by the script include:
 
@@ -66,6 +66,7 @@ Example aliases handled by the script include:
 When the current token looks like `/name:valuePrefix`, the script:
 
 - detects the option prefix,
+- returns nothing when the active command does not take that option (`im /a:` and `im /r:` get no authentication values or computer placeholder, because `im` has no remote options; settled words are read by the value wevtutil receives, so a quoted `'im'` or `"im"` is the `im` verb too),
 - checks whether that option has enumerated value hints for the active command,
 - otherwise checks whether that option expects a filesystem path on the active command (the tables are keyed per verb because `sl /c:` is a config file while `qe /c:` is an event count),
 - otherwise returns the option's placeholder (`/q:<xpath>`, `/ms:<n>`, `/r:<computer>`, ...),
@@ -84,7 +85,11 @@ The script caches these dynamic results for 120 seconds:
 - log names from `wevtutil.exe el`
 - publisher names from `wevtutil.exe ep`
 
-This keeps completion responsive while still updating reasonably often.
+This keeps completion responsive while still updating reasonably often. An empty list (no names, or no `wevtutil.exe`) is cached for the same 120 seconds, so it is not queried again on every Tab.
+
+### 6. Literal insertion
+
+Log names, publisher names and paths are inserted as one literal PowerShell argument. A name with whitespace or an argument-mode metacharacter (`;`, `|`, `&`, `$`, `` ` ``, `#`, `@`, `,`, parentheses, braces, `<`, `>`, quotes, typographic quotes) is quoted, in the quote the user opened the word with or single quotes by default: `Team;West` becomes `'Team;West'` and `Tool $x.man` becomes `'Tool $x.man'`, never a bare `;` that ends the command or a `$x` that expands. Inside double quotes `` ` ``, `"` and `$` are backtick-escaped; inside single quotes single-quote characters are doubled. The menu shows the raw name. A typed quoted prefix (`'Team O` or `"Te`) is matched by its value.
 
 ## Key completion behaviors / supported values
 
@@ -246,6 +251,6 @@ wevtutil cl /bu:C:\Logs\<TAB>
 - The script is designed around `wevtutil`'s inline `/option:value` style; value completion is implemented for that form.
 - Dynamic discovery is limited to log names and publisher names.
 - Filesystem completion only applies to options and positional arguments that the script explicitly marks as path-like.
-- Log and publisher caches refresh every 120 seconds rather than on every completion request.
+- Log and publisher caches refresh every 120 seconds rather than on every completion request, including when the last result was empty.
 - The command and option catalog is source-defined in the script, so it will not automatically follow future `wevtutil` feature additions unless the file is updated.
 
