@@ -54,11 +54,13 @@ Modeled `-X` values include:
 - `-X tracemalloc=` and similar `=` partials stay in xoption mode instead of falling back to filesystem completion.
 - `-W` completes the action keywords (`default`, `error`, `always`, `all`, `module`, `once`, `ignore`), completes the standard warning category names after the second colon (`ignore::Dep` -> `ignore::DeprecationWarning`), and otherwise falls back to the placeholder `<action:message:category:module:lineno>`.
 - `-c` returns `<command-string>`.
+- Placeholders such as `<command-string>`, `<module-arg>` or `<value>` are menu text only (`<` is a redirection to PowerShell): accepting one keeps the typed word, so the accepted line never gains a redirection.
 - `-m` completes module and package names from the places `python -m` imports from: the current directory (packages need `__init__.py`), the interpreter's `DLLs` and `Lib`, the user site-packages (`%APPDATA%\Python\PythonXY\site-packages`, skipped for venvs and when `PYTHONNOUSERSITE` is set), `Lib\site-packages` (a venv's own when `python` resolves to a venv, read from `pyvenv.cfg`), and the directories listed in their `.pth` files. The interpreter is the first `python` application on `PATH`; Python install manager shims are followed through their `.__target__` file. Dotted names complete submodules (`http.se` -> `http.server`). Names starting with `_` appear only once the word starts with `_`. A word typed with an opening quote keeps that quote. When nothing matches, the word (or `<module>`) is echoed back.
 - The `-m` sources are cached per session: the interpreter layout keyed by `PATH`, each directory listing keyed by the directory's last-write time, so newly installed packages show up on the next Tab.
 - The first positional script operand uses filesystem completion (also from an empty word, alongside the switches) and is not limited to `.py`.
 - The first positional operand also exposes `-` as the stdin sentinel.
-- After `-c`, `-m`, or a script/stdin program operand takes over, the completer stops offering root switches and falls back to placeholders or path-like argument completion only.
+- After `-c`, `-m`, or a script/stdin program operand takes over, the completer stops offering root switches and falls back to placeholders or path-like argument completion only. Short-option clusters are read as python reads them: in `-mhttp.server` or `-cprint(1)` the rest of the word is the module or command, and in `-Bm` the next word is the module.
+- Arguments are read from after the command-name element, so `& python ...` completes the same as `python ...`.
 
 ## Import compatibility
 
