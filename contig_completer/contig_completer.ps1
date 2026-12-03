@@ -184,7 +184,9 @@ function Get-ContigTokenState {
         [void]$builder.Append($character)
     }
 
-    $hasTrailingSpace = $prefix -match '\s$'
+    # Only an unquoted, unescaped space ends a word; that is the one case where the
+    # builder is empty here. Whitespace inside an open quote belongs to the active word.
+    $hasTrailingSpace = $builder.Length -eq 0
     if ($builder.Length -gt 0) {
         $tokens.Add($builder.ToString())
     }
@@ -217,10 +219,13 @@ function Get-ContigState {
     $helpRequested = $false
 
     foreach ($token in $TokensBeforeCurrent) {
-        $cleanToken = Remove-ContigOuterQuotes -Value $token
-        if ([string]::IsNullOrWhiteSpace($cleanToken)) {
+        # A settled quoted empty or blank word ("", ' ') still reaches contig as an operand,
+        # so only a truly empty token is skipped.
+        if ([string]::IsNullOrEmpty($token)) {
             continue
         }
+
+        $cleanToken = Remove-ContigOuterQuotes -Value $token
 
         if ($cleanToken.StartsWith('-') -or $cleanToken.StartsWith('/')) {
             $lookup = $cleanToken.ToLowerInvariant()
@@ -446,8 +451,11 @@ function Complete-Contig {
         [int]$cursorPosition
     )
 
-    $line = $commandAst.ToString()
-    $relativeCursor = $cursorPosition - $commandAst.Extent.StartOffset
+    # Tokenize from the command name, not the start of the command: an invocation operator
+    # ('& contig', '. contig') is part of the command extent but is not an argument.
+    $commandStart = $commandAst.CommandElements[0].Extent.StartOffset
+    $line = $commandAst.Extent.Text.Substring($commandStart - $commandAst.Extent.StartOffset)
+    $relativeCursor = $cursorPosition - $commandStart
     if ($relativeCursor -gt $line.Length) {
         $line = $line.PadRight($relativeCursor)
     }
