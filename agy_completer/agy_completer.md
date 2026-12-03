@@ -42,7 +42,7 @@ agy help mcp
 
 Root session options, root command aliases, MCP verbs, plugin verbs, remote-control verbs, install options, and mic-serve options are context-aware. Case-sensitive matching preserves MCP's distinct `-H` (header) and `-h` (help). `--new-project` is a boolean switch; print and interactive-prompt options take prompt values. Their arities were checked using deliberately invalid argument parsing, without starting a session. `remote-control start --name` takes an instance-name value and `--session` is a boolean switch, checked the same way alongside `--help` so the daemon never starts.
 
-Path completion supports local directories and files, literal brackets, trailing separators, spaces, apostrophes, and quoted attached values. JSON schemas offer both a string placeholder and local files. Plugin import offers `gemini`, `claude`, and local directories; plugin install offers local directories and a `plugin@marketplace` placeholder.
+Path completion supports local directories and files, literal brackets, trailing separators, spaces, apostrophes, and quoted attached values. JSON schemas offer both a string placeholder and local files. Plugin import offers `gemini`, `claude`, and local directories, and a bare prefix such as `7z_c` matches both sources and local directory names; plugin install offers local directories and a `plugin@marketplace` placeholder.
 
 Prompts, model/agent identifiers, conversation/project IDs, server names, plugin names, headers, environment assignments, durations, and microphone addresses use placeholders rather than filesystem fallback. No remote model, agent, MCP-server, marketplace, or conversation listing is invoked. UNC paths are not enumerated.
 
