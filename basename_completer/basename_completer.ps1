@@ -144,6 +144,36 @@ function Get-BasenameCurrentToken {
     ''
 }
 
+function Test-BasenameOptionsEnded {
+    # True when a settled -- left of the active word ended option parsing. A -- that is the
+    # separate value of -s/--suffix is that option's argument, not the terminator. Words are
+    # compared by the argument basename receives, so a quoted '--' or '-s' counts like a bare one.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $pendingValue = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($pendingValue) {
+            $pendingValue = $false
+        } elseif ($text -ceq '--') {
+            return $true
+        } elseif ($text -cmatch '^-[az]*s$' -or ($text.Length -ge 3 -and '--suffix'.StartsWith($text, [System.StringComparison]::Ordinal))) {
+            # -s alone or ending a cluster of the -a/-z flags, or --suffix or its abbreviation
+            # (--s is unambiguous), takes the next word as its value.
+            $pendingValue = $true
+        }
+    }
+
+    $false
+}
+
 function Get-BasenamePathCompletions {
     param([string]$InputPath)
 
@@ -266,6 +296,14 @@ function Complete-Basename {
     )
 
     $currentWord = Get-BasenameCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+
+    if (Test-BasenameOptionsEnded -CommandAst $commandAst -CursorPosition $cursorPosition) {
+        if ([string]::IsNullOrEmpty($currentWord)) {
+            return @()
+        }
+
+        return @(Get-BasenamePathCompletions -InputPath $currentWord)
+    }
 
     $optionValues = @(Get-BasenameOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
     if ($optionValues.Count -gt 0) {
