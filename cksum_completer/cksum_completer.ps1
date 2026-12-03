@@ -367,20 +367,38 @@ function Complete-Cksum {
     $catalog = Get-CksumCompletionCatalog
     $currentWord = Get-CksumCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    # The element that ends before the current word decides whether this is a value slot.
-    $previousToken = $null
+    # Walk the elements that end before the current word: a value-taking option leaves its
+    # value slot pending, and a '--' that is not such a value ends option parsing.
+    # A quoted or escaped element is classified by the argument cksum receives.
+    $pendingOption = $null
+    $endOfOptions = $false
     foreach ($element in ($commandAst.CommandElements | Select-Object -Skip 1)) {
-        if ($element.Extent.EndOffset -lt $cursorPosition) {
-            $previousToken = $element.Extent.Text
+        if ($element.Extent.EndOffset -ge $cursorPosition) {
+            continue
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($null -ne $pendingOption) {
+            $pendingOption = $null
+        } elseif ($endOfOptions) {
+            continue
+        } elseif ($text -ceq '--') {
+            $endOfOptions = $true
+        } elseif ($catalog.ByToken.ContainsKey($text) -and $catalog.ByToken[$text].ValueKind) {
+            $pendingOption = $catalog.ByToken[$text]
         }
     }
 
-    if ($previousToken -and $catalog.ByToken.ContainsKey($previousToken) -and $catalog.ByToken[$previousToken].ValueKind) {
-        return @(Get-CksumValueCompletion -OptionSpec $catalog.ByToken[$previousToken] -CurrentValue $currentWord)
+    if ($null -ne $pendingOption) {
+        return @(Get-CksumValueCompletion -OptionSpec $pendingOption -CurrentValue $currentWord)
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
         return @()
+    }
+
+    if ($endOfOptions) {
+        return @(Get-CksumPathCompletions -InputPath $currentWord)
     }
 
     if ($currentWord -match '^(?<option>--[^=]+)=(?<value>.*)$') {
