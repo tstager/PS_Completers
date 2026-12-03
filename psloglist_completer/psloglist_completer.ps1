@@ -58,10 +58,14 @@ function New-PsLogListCompletionResult {
 }
 
 function Remove-PsLogListOuterQuotes {
+    # An opening quote may be ASCII or typographic (U+2018-U+201E, which PowerShell reads as quotes), single or double;
+    # it is dropped with its closing quote, so a quoted path is classified by its text and not as a relative name.
     param([string]$Value)
     if ([string]::IsNullOrEmpty($Value)) { return '' }
-    if ($Value.Length -ge 2 -and $Value.StartsWith('"') -and $Value.EndsWith('"')) { return $Value.Substring(1, $Value.Length - 2) }
-    $Value.TrimStart('"')
+    if ($Value -notmatch '^[''"\u2018-\u201E]') { return $Value }
+    $Value = $Value.Substring(1)
+    if ($Value -match '[''"\u2018-\u201E]$') { $Value = $Value.Substring(0, $Value.Length - 1) }
+    $Value
 }
 
 function ConvertTo-PsLogListQuotedValue {
@@ -77,24 +81,69 @@ function Get-PsLogListArgumentState {
     param([System.Management.Automation.Language.CommandAst]$CommandAst, [string]$WordToComplete, [int]$CursorPosition)
     # Tokens that end before the cursor are "before"; the element under the cursor is the current word, truncated at
     # the cursor; anything to the right of the cursor is ignored.
+    # Settled tokens are read by the value PsLogList receives, so a quoted '@hosts.txt' or "-u" counts like the
+    # bare word. SpanText is the whole element the engine replaces, so an echo of it changes nothing.
+    # A bare '@' is an unrecognized token, so '@\\host\share\x' parses as '@' and the path: StrandedAt marks a word
+    # right after such an '@', which stays in the line, and that '@' is not counted as a settled token.
     $tokensBeforeCurrent = New-Object System.Collections.Generic.List[string]
     $currentWord = ''
+    $spanText = ''
+    $strandedAt = $false
+    $previous = $null
     foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
         $extent = $element.Extent
         if ($extent.EndOffset -lt $CursorPosition) {
-            [void]$tokensBeforeCurrent.Add($extent.Text)
+            [void]$tokensBeforeCurrent.Add((Get-PsLogListElementValue -Element $element))
+            $previous = $extent
             continue
         }
         if ($extent.StartOffset -le $CursorPosition) {
             $currentWord = $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
+            $spanText = $extent.Text
+            $strandedAt = $null -ne $previous -and $previous.Text -eq '@' -and $previous.EndOffset -eq $extent.StartOffset -and $extent.StartOffset -lt $CursorPosition
+            if ($strandedAt) { $tokensBeforeCurrent.RemoveAt($tokensBeforeCurrent.Count - 1) }
         }
         break
     }
     if ([string]::IsNullOrEmpty($currentWord) -and -not [string]::IsNullOrEmpty($WordToComplete)) { $currentWord = $WordToComplete }
+    if ([string]::IsNullOrEmpty($spanText)) { $spanText = $currentWord }
     [pscustomobject]@{
         CurrentWord         = $currentWord
+        SpanText            = $spanText
+        StrandedAt          = $strandedAt
         TokensBeforeCurrent = @($tokensBeforeCurrent.ToArray())
     }
+}
+
+function Get-PsLogListElementValue {
+    # The value PsLogList receives for a settled element: a quoted or backtick-escaped constant reads like the bare
+    # word. Anything that would need evaluating keeps its source text and is never run.
+    param([System.Management.Automation.Language.Ast]$Element)
+    if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { return $Element.Value }
+    if ($Element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $Element.NestedExpressions.Count -eq 0) { return $Element.Value }
+    $Element.Extent.Text
+}
+
+function Test-PsLogListLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a UNC path in either
+    # spelling (\\ or //), a mapped network drive, an unknown drive or a non-FileSystem provider is ruled out before
+    # any provider call could reach it.
+    param([string]$Path)
+    if ($Path -match '^[\\/]{2}') { return $false }
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) { $Error.RemoveAt(0) }
+        return $false
+    }
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') { return $false }
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) { return $false }
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
 }
 
 function Invoke-PsLogListCapture {
@@ -115,6 +164,7 @@ function Invoke-PsLogListCapture {
         foreach ($argument in @($Arguments)) { [void]$startInfo.ArgumentList.Add($argument) }
         $process = [System.Diagnostics.Process]::new()
         $process.StartInfo = $startInfo
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
         [void]$process.Start()
         $process.StandardInput.Close()
         $outputTask = $process.StandardOutput.ReadToEndAsync()
@@ -123,7 +173,12 @@ function Invoke-PsLogListCapture {
             try { $process.Kill($true) } catch { Write-Debug -Message $_.Exception.Message }
             return @()
         }
-        [void]$errorTask.Result
+        # A child can exit while a process it started still holds the output pipes open, so the reads share the same
+        # deadline and are abandoned when it passes.
+        $remaining = [Math]::Max(0, $TimeoutMilliseconds - [int]$clock.ElapsedMilliseconds)
+        if (-not [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($outputTask, $errorTask), $remaining)) {
+            return @()
+        }
         @(($outputTask.Result -replace '\e\[[0-9;?]*[ -/]*[@-~]', '') -split '\r?\n')
     } catch {
         @()
@@ -182,7 +237,7 @@ function Select-PsLogListPrefixMatch {
 }
 
 function Get-PsLogListPathCompletions {
-    param([string]$CurrentWord, [string[]]$Extensions, [string]$ToolTip, [string]$Prefix = '', [string]$Placeholder = '<path>')
+    param([string]$CurrentWord, [string]$SpanText, [string[]]$Extensions, [string]$ToolTip, [string]$Prefix = '', [string]$Placeholder = '<path>', [switch]$StrandedAt)
     $trimmed = Remove-PsLogListOuterQuotes -Value $CurrentWord
     if ($Prefix -and $trimmed.StartsWith($Prefix)) { $trimmed = $trimmed.Substring($Prefix.Length) }
 
@@ -197,6 +252,11 @@ function Get-PsLogListPathCompletions {
         $leaf = $trimmed
     }
     $parent = if ([string]::IsNullOrEmpty($parentText)) { '.' } else { $parentText }
+    # Only a local file system directory is listed; anything else keeps the typed word, so PowerShell's own file
+    # fallback does not go to the network either.
+    if (-not (Test-PsLogListLocalDirectory -Path $parent)) {
+        return @(New-PsLogListCompletionResult -CompletionText $SpanText -ResultType 'ParameterValue' -ToolTip $ToolTip)
+    }
     $pattern = [System.Management.Automation.WildcardPattern]::Escape($leaf) + '*'
     $alwaysQuote = -not [string]::IsNullOrEmpty($CurrentWord) -and $CurrentWord.StartsWith('"')
     $allowedExtensions = @($Extensions | ForEach-Object { $_.ToLowerInvariant() })
@@ -205,7 +265,10 @@ function Get-PsLogListPathCompletions {
         if (-not $item.PSIsContainer -and $allowedExtensions.Count -gt 0 -and ($item.Extension.ToLowerInvariant() -notin $allowedExtensions)) { continue }
         $completionPath = $parentText + $item.Name
         if ($item.PSIsContainer) { $completionPath += [System.IO.Path]::DirectorySeparatorChar }
-        New-PsLogListCompletionResult -CompletionText (ConvertTo-PsLogListQuotedValue -Value ($Prefix + $completionPath) -AlwaysQuote:$alwaysQuote) -ListItemText ($Prefix + $item.Name) -ResultType $(if ($item.PSIsContainer) { 'ProviderContainer' } else { 'ParameterValue' }) -ToolTip $(if ($ToolTip) { $ToolTip } else { $item.FullName })
+        $completionText = ConvertTo-PsLogListQuotedValue -Value ($Prefix + $completionPath) -AlwaysQuote:$alwaysQuote
+        # A stranded '@' stays in the line, and only '@(' keeps it valid: it passes the quoted '@path' as one argument.
+        if ($StrandedAt) { $completionText = '(' + $completionText + ')' }
+        New-PsLogListCompletionResult -CompletionText $completionText -ListItemText ($Prefix + $item.Name) -ResultType $(if ($item.PSIsContainer) { 'ProviderContainer' } else { 'ParameterValue' }) -ToolTip $(if ($ToolTip) { $ToolTip } else { $item.FullName })
     }
 
     if (@($results).Count -eq 0) {
@@ -219,10 +282,10 @@ function Get-PsLogListPathCompletions {
 }
 
 function Get-PsLogListAtFileCompletions {
-    param([string]$CurrentWord)
+    param([string]$CurrentWord, [string]$SpanText, [switch]$StrandedAt)
     $trimmed = Remove-PsLogListOuterQuotes -Value $CurrentWord
     if (-not $trimmed.StartsWith('@')) { return @() }
-    Get-PsLogListPathCompletions -CurrentWord $CurrentWord -Extensions @() -ToolTip 'File containing remote computer names for @file syntax.' -Prefix '@' -Placeholder 'file'
+    Get-PsLogListPathCompletions -CurrentWord $CurrentWord -SpanText $SpanText -Extensions @() -ToolTip 'File containing remote computer names for @file syntax.' -Prefix '@' -Placeholder 'file' -StrandedAt:$StrandedAt
 }
 
 function Get-PsLogListCsvValueCompletions {
@@ -279,6 +342,7 @@ function Complete-PsLogList {
 
     $state = Get-PsLogListArgumentState -CommandAst $CommandAst -WordToComplete $WordToComplete -CursorPosition $CursorPosition
     $currentWord = $state.CurrentWord
+    $spanText = $state.SpanText
     $tokensBeforeCurrent = @($state.TokensBeforeCurrent)
     $switchLookup = @{}
     foreach ($spec in $script:PsLogListCompletionCatalog.Switches) { $switchLookup[$spec.Token.ToLowerInvariant()] = $spec }
@@ -300,15 +364,22 @@ function Complete-PsLogList {
             continue
         }
 
-        if (-not $remoteTarget -and ((Remove-PsLogListOuterQuotes -Value $token).StartsWith('\\') -or (Remove-PsLogListOuterQuotes -Value $token).StartsWith('@'))) {
+        if (-not $remoteTarget -and ($token.StartsWith('\\') -or $token.StartsWith('@'))) {
             $remoteTarget = $token
             continue
         }
 
-        if (-not $eventLog) { $eventLog = Remove-PsLogListOuterQuotes -Value $token }
+        if (-not $eventLog) { $eventLog = $token }
     }
 
     $remoteMode = [bool]$remoteTarget
+
+    # Help ends the command line: PsLogList prints usage and ignores the rest, so nothing more is offered and a typed
+    # word is kept as it is. An empty word gets a single space, so the engine does not fall back to file names.
+    if ($used.ContainsKey('-?') -or $used.ContainsKey('/?')) {
+        $helpText = if ([string]::IsNullOrEmpty($spanText)) { ' ' } else { $spanText }
+        return @(New-PsLogListCompletionResult -CompletionText $helpText -ResultType 'ParameterValue' -ToolTip 'PsLogList help ignores further arguments.')
+    }
 
     switch ($valueContext) {
         'User' {
@@ -318,7 +389,8 @@ function Complete-PsLogList {
             )
         }
         'Password' {
-            return @(New-PsLogListCompletionResult -CompletionText $(if ([string]::IsNullOrWhiteSpace($currentWord)) { '<password>' } else { $currentWord }) -ResultType 'ParameterValue' -ToolTip 'Remote password value.')
+            # A typed password is echoed whole, never shortened to the text left of the cursor.
+            return @(New-PsLogListCompletionResult -CompletionText $(if ([string]::IsNullOrWhiteSpace($spanText)) { '<password>' } else { $spanText }) -ResultType 'ParameterValue' -ToolTip 'Remote password value.')
         }
         'Date' {
             return @(Select-PsLogListPrefixMatch -Values $script:PsLogListCompletionCatalog.DateHints -CurrentWord $currentWord | ForEach-Object { New-PsLogListCompletionResult -CompletionText $_ -ResultType 'ParameterValue' -ToolTip 'Date in mm/dd/yy form.' })
@@ -333,10 +405,10 @@ function Complete-PsLogList {
             return @(Select-PsLogListPrefixMatch -Values $script:PsLogListCompletionCatalog.FilterHints -CurrentWord $currentWord | ForEach-Object { New-PsLogListCompletionResult -CompletionText $_ -ResultType 'ParameterValue' -ToolTip 'Event type filter letters, for example "we" for warning and error.' })
         }
         'ExportPath' {
-            return Get-PsLogListPathCompletions -CurrentWord $currentWord -Extensions @('.evt', '.evtx') -ToolTip 'Path for exported event log output.'
+            return Get-PsLogListPathCompletions -CurrentWord $currentWord -SpanText $spanText -Extensions @('.evt', '.evtx') -ToolTip 'Path for exported event log output.'
         }
         'SavedLogPath' {
-            return Get-PsLogListPathCompletions -CurrentWord $currentWord -Extensions @('.evt', '.evtx') -ToolTip 'Saved event log file path.'
+            return Get-PsLogListPathCompletions -CurrentWord $currentWord -SpanText $spanText -Extensions @('.evt', '.evtx') -ToolTip 'Saved event log file path.'
         }
         'Delimiter' {
             return @(Select-PsLogListPrefixMatch -Values $script:PsLogListCompletionCatalog.DelimiterHints -CurrentWord $currentWord | ForEach-Object { New-PsLogListCompletionResult -CompletionText $(if ($_ -match '[,;|]') { "'$_'" } else { $_ }) -ListItemText $_ -ResultType 'ParameterValue' -ToolTip 'Delimiter used with -s.' })
@@ -352,8 +424,13 @@ function Complete-PsLogList {
         }
     }
 
-    if ($currentWord.StartsWith('@') -or $currentWord.StartsWith('"@')) {
-        return Get-PsLogListAtFileCompletions -CurrentWord $currentWord
+    if ($state.StrandedAt) {
+        return Get-PsLogListAtFileCompletions -CurrentWord ('@' + $currentWord) -SpanText $spanText -StrandedAt
+    }
+
+    $typedWord = Remove-PsLogListOuterQuotes -Value $currentWord
+    if ($typedWord.StartsWith('@')) {
+        return Get-PsLogListAtFileCompletions -CurrentWord $currentWord -SpanText $spanText
     }
 
     $results = New-Object System.Collections.Generic.List[object]
@@ -365,6 +442,15 @@ function Complete-PsLogList {
         }
     }
 
+    # A UNC-shaped word (\\ or //) is a computer name or a network path, never a switch or log name. When no target
+    # matches it is echoed, so PowerShell's own file fallback does not go to the network.
+    if ($typedWord -match '^[\\/]{2}') {
+        if ($results.Count -eq 0) {
+            [void]$results.Add((New-PsLogListCompletionResult -CompletionText $spanText -ResultType 'ParameterValue' -ToolTip 'Remote computer name.'))
+        }
+        return @($results.ToArray())
+    }
+
     foreach ($spec in $script:PsLogListCompletionCatalog.Switches) {
         $key = $spec.Token.ToLowerInvariant()
         if ($used.ContainsKey($key)) { continue }
@@ -372,10 +458,17 @@ function Complete-PsLogList {
         if ($key -eq '-t' -and -not $used.ContainsKey('-s')) { continue }
         if ($key -eq '-e' -and $used.ContainsKey('-i')) { continue }
         if ($key -eq '-i' -and $used.ContainsKey('-e')) { continue }
+        # -w waits for new events on the local system only.
+        if ($key -eq '-w' -and $remoteMode) { continue }
         $isTerminal = [bool]($spec.PSObject.Properties['Terminal'] -and $spec.Terminal)
         if ($isTerminal -and $tokensBeforeCurrent.Count -gt 0) { continue }
         if (-not [string]::IsNullOrWhiteSpace($currentWord) -and -not $spec.Token.StartsWith($currentWord, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
         [void]$results.Add((New-PsLogListCompletionResult -CompletionText $spec.Token -ResultType 'ParameterName' -ToolTip $spec.Description))
+    }
+
+    # A switch-shaped word is complete here: no log name starts with '-' or '/', so the log-name catalog is not read.
+    if ($currentWord -match '^[-/]') {
+        return @($results.ToArray())
     }
 
     if (-not $eventLog) {
