@@ -178,6 +178,41 @@ function Get-FmtCurrentToken {
     ''
 }
 
+function Get-FmtArgumentState {
+    # Settled state from the elements strictly left of the word at the cursor: whether a
+    # committed '--' ended option parsing, and the option still waiting for its value.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $valueOptions = @('-p', '--prefix', '-w', '--width', '-g', '--goal')
+    $terminated = $false
+    $pendingOption = $null
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        # Read a settled word by the value fmt receives: '--', "-w" and `-- are the bare spellings.
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($pendingOption) {
+            $pendingOption = $null
+        } elseif (-not $terminated) {
+            if ($text -ceq '--') {
+                $terminated = $true
+            } elseif ($text -cin $valueOptions -or ($text -match '^--?[A-Za-z]' -and -not [string]::IsNullOrEmpty((Get-FmtOptionValueKind -Option $text)))) {
+                $pendingOption = $text
+            }
+        }
+    }
+
+    [pscustomobject]@{
+        Terminated    = $terminated
+        PendingOption = $pendingOption
+    }
+}
+
 function Get-FmtPathCompletions {
     param([string]$InputPath)
 
@@ -231,7 +266,7 @@ function Get-FmtPathCompletions {
 
 function Get-FmtOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
+        [string]$PendingOption,
         [string]$CurrentWord
     )
 
@@ -243,42 +278,33 @@ function Get-FmtOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
+        $option = $PendingOption
     }
 
+    # A bare metavariable such as <string> reparses as a redirection, so it is only ever the menu
+    # label (Text) of an editable example (Insert); width slots offer example widths alone.
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
     $table['-p'] = @(
-        @{ Text = '<string>'; Tip = 'Line prefix to reformat.' }
+        @{ Text = '<string>'; Insert = "'#'"; Tip = "Line prefix to reformat; inserts the example '#'." }
     )
     $table['--prefix'] = @(
-        @{ Text = '<string>'; Tip = 'Line prefix to reformat.' }
+        @{ Text = '<string>'; Insert = "'#'"; Tip = "Line prefix to reformat; inserts the example '#'." }
     )
     $table['-w'] = @(
-        @{ Text = '72'; Tip = '72 columns.' }
-        @{ Text = '80'; Tip = '80 columns.' }
-        @{ Text = '<width>'; Tip = 'Column width.' }
+        @{ Text = '72'; Tip = 'Column width: 72 columns.' }
+        @{ Text = '80'; Tip = 'Column width: 80 columns.' }
     )
     $table['--width'] = @(
-        @{ Text = '72'; Tip = '72 columns.' }
-        @{ Text = '80'; Tip = '80 columns.' }
-        @{ Text = '<width>'; Tip = 'Column width.' }
+        @{ Text = '72'; Tip = 'Column width: 72 columns.' }
+        @{ Text = '80'; Tip = 'Column width: 80 columns.' }
     )
     $table['-g'] = @(
-        @{ Text = '72'; Tip = '72 columns.' }
-        @{ Text = '80'; Tip = '80 columns.' }
-        @{ Text = '<width>'; Tip = 'Column width.' }
+        @{ Text = '72'; Tip = 'Goal width: 72 columns.' }
+        @{ Text = '80'; Tip = 'Goal width: 80 columns.' }
     )
     $table['--goal'] = @(
-        @{ Text = '72'; Tip = '72 columns.' }
-        @{ Text = '80'; Tip = '80 columns.' }
-        @{ Text = '<width>'; Tip = 'Column width.' }
+        @{ Text = '72'; Tip = 'Goal width: 72 columns.' }
+        @{ Text = '80'; Tip = 'Goal width: 80 columns.' }
     )
     if ([string]::IsNullOrEmpty($option)) {
         return @()
@@ -291,12 +317,17 @@ function Get-FmtOptionValueCompletions {
             return @()
         }
 
+        # No safe example exists for an unknown metavariable: no value is offered for it.
+        if ($kind -notmatch '^(WIDTH|GOAL|DIGITS|TABWIDTH|PREFIX|PSKIP|STRING|FILE)$') {
+            return @()
+        }
+
         $placeholder = '<' + $kind.ToLowerInvariant() + '>'
         $table[$option] = switch -Regex ($kind) {
-            '^(WIDTH|GOAL|DIGITS)$' { @(@{ Text = '72'; Tip = '72 columns.' }, @{ Text = '80'; Tip = '80 columns.' }, @{ Text = $placeholder; Tip = 'Column width.' }) }
-            '^TABWIDTH$' { @(@{ Text = '4'; Tip = 'Tabs count as 4 columns.' }, @{ Text = '8'; Tip = 'Tabs count as 8 columns (default).' }, @{ Text = $placeholder; Tip = 'Columns per tab when measuring line length.' }) }
+            '^(WIDTH|GOAL|DIGITS)$' { @(@{ Text = '72'; Tip = '72 columns.' }, @{ Text = '80'; Tip = '80 columns.' }) }
+            '^TABWIDTH$' { @(@{ Text = '4'; Tip = 'Tabs count as 4 columns.' }, @{ Text = '8'; Tip = 'Tabs count as 8 columns (default).' }) }
+            '^(PREFIX|PSKIP|STRING)$' { @(@{ Text = $placeholder; Insert = "'#'"; Tip = ('Line prefix for {0}; inserts the example ''#''.' -f $option) }) }
             '^FILE$' { 'path' }
-            default { @(@{ Text = $placeholder; Tip = ('Value for {0} ({1}).' -f $option, $kind) }) }
         }
     }
 
@@ -313,7 +344,8 @@ function Get-FmtOptionValueCompletions {
     @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-FmtCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                $insert = if ($entry.ContainsKey('Insert')) { $entry.Insert } else { $entry.Text }
+                New-FmtCompletionResult -CompletionText ($attached + $insert) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
@@ -369,8 +401,14 @@ function Complete-Fmt {
     )
 
     $currentWord = Get-FmtCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $state = Get-FmtArgumentState -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-FmtOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    # After a committed '--' every word is a FILE operand, dash-leading ones included.
+    if ($state.Terminated) {
+        return Get-FmtPathCompletions -InputPath $currentWord
+    }
+
+    $optionValues = @(Get-FmtOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
@@ -392,7 +430,7 @@ function Complete-Fmt {
                 }
             }
             if ('-<width>'.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
-                New-FmtCompletionResult -CompletionText '-<width>' -ListItemText '-<width>' -ResultType 'ParameterValue' -ToolTip 'Legacy numeric abbreviation of --width=N, for example -72.'
+                New-FmtCompletionResult -CompletionText '-72' -ListItemText '-<width>' -ResultType 'ParameterValue' -ToolTip 'Legacy numeric abbreviation of --width=N; inserts the example -72.'
             }
         )
         if ($optionMatches.Count -gt 0) {
