@@ -23,7 +23,8 @@ function Get-PrCompletionOptions {
             continue
         }
 
-        if ([string]::IsNullOrWhiteSpace($helpOutput)) {
+        # A failing --help printed a diagnostic, not the option table: keep the fallback.
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($helpOutput)) {
             continue
         }
 
@@ -31,26 +32,30 @@ function Get-PrCompletionOptions {
         $descriptions = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
         $attachedOnly = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         foreach ($line in ([regex]::Split($helpOutput, '\r?\n'))) {
-            # GNU spells optional arguments attached ('-s[CHAR], --separator[=CHAR]'): a separate word is a FILE.
-            foreach ($match in [regex]::Matches($line, '(?<=^\s*(?:-\S*,\s+)*)(--?[A-Za-z0-9][A-Za-z0-9-]*)\[')) {
-                [void]$attachedOnly.Add($match.Groups[1].Value)
+            # Only the declaration column counts: a line indented by at most 8 spaces that is a comma-separated list of
+            # switches, each with an optional value placeholder ('--header <STRING>', '--separator[=CHAR]'), followed
+            # by a run of two spaces or the end of the line. Switch-shaped words in descriptions, continuation lines
+            # and prose with single spaces are not declarations.
+            if ($line -notmatch '^ {1,8}(?<declaration>[-+][^\s,]+(?: [<\[][^\s,]*)?(?:, *[-+][^\s,]+(?: [<\[][^\s,]*)?)*)(?: {2,}(?<description>\S.*))?$') {
+                continue
             }
 
-            foreach ($match in [regex]::Matches($line, '(?<!\S)(--?[A-Za-z0-9][A-Za-z0-9-]*)(?=(\s|,|=|\[|$))')) {
-                $rawOption = $match.Groups[1].Value
-                $normalized = $rawOption.Trim()
-                if ($normalized.StartsWith('--')) {
-                    $normalized = $normalized -replace '\[.*$', ''
-                    $normalized = $normalized -replace '=.*$', ''
+            $description = if ($Matches['description']) { $Matches['description'].Trim() } else { '' }
+            foreach ($part in ($Matches['declaration'] -split ',\s*')) {
+                # A short option is one character ('-COLUMN' is a placeholder); a long option is '--name'.
+                if ($part -notmatch '^(?<option>-[A-Za-z0-9](?![A-Za-z0-9-])|--[A-Za-z0-9][A-Za-z0-9-]*)(?<arity>\[?)') {
+                    continue
                 }
-                if ($normalized -match '^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$') {
-                    [void]$options.Add($normalized)
-                if (-not $descriptions.ContainsKey($normalized)) {
-                    $description = ($line -replace '^\s*(?:-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:[=\[]\S*)?[,\s]+)+', '').Trim()
-                    if ($description -and $description -ne $line.Trim()) {
-                        $descriptions[$normalized] = $description
-                    }
+
+                $option = $Matches['option']
+                [void]$options.Add($option)
+                # GNU spells optional arguments attached ('-s[CHAR], --separator[=CHAR]'): a separate word is a FILE.
+                if ($Matches['arity']) {
+                    [void]$attachedOnly.Add($option)
                 }
+
+                if ($description -and -not $descriptions.ContainsKey($option)) {
+                    $descriptions[$option] = $description
                 }
             }
         }
@@ -151,40 +156,47 @@ function Get-PrCurrentToken {
     ''
 }
 
-function Get-PrPreviousToken {
+function Get-PrSettledTokens {
+    # The words that end before the active word, so text right of the cursor never shapes the state. Each is read by
+    # the value pr receives, so a quoted '--' or "-w" counts like the bare word; anything that would need evaluating
+    # keeps its source text and is never run.
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
     )
 
-    $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-    if ($elements.Count -le 1) {
-        return $null
+    $settled = [System.Collections.Generic.List[string]]::new()
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -lt $CursorPosition) {
+            $value = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+                ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $element.NestedExpressions.Count -eq 0)) {
+                $element.Value
+            } else {
+                $element.Extent.Text
+            }
+            $settled.Add($value)
+        }
     }
 
-    if ([string]::IsNullOrEmpty($CurrentWord)) {
-        return $elements[-1]
-    }
+    , $settled.ToArray()
+}
 
-    if ($elements[-1] -eq $CurrentWord) {
-        return $elements[-2]
-    }
+function Test-PrOptionsTerminated {
+    # True once a '--' has been committed: every later word is a FILE. The installed uutils pr ends its options at any
+    # '--', even right after an option that needs a value ('pr -h -- note.txt' reports the missing header value).
+    param([string[]]$SettledTokens)
 
-    return $elements[-1]
+    $SettledTokens -ccontains '--'
 }
 
 function Get-PrValueCompletions {
-    param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
-    )
+    param([string]$PreviousToken)
 
-    $previousToken = Get-PrPreviousToken -commandAst $commandAst -CurrentWord $CurrentWord
-    if ($null -eq $previousToken) {
+    if ([string]::IsNullOrEmpty($PreviousToken)) {
         return @()
     }
 
-    switch ($previousToken) {
+    switch ($PreviousToken) {
         '--columns' { return @(
             New-PrCompletionResult -CompletionText '2' -ListItemText '2' -ResultType 'ParameterValue' -ToolTip 'Split into two columns.'
             New-PrCompletionResult -CompletionText '3' -ListItemText '3' -ResultType 'ParameterValue' -ToolTip 'Split into three columns.'
@@ -262,30 +274,7 @@ function Get-PrPathCompletions {
     }
 }
 
-function Get-PrOptionValueCompletions {
-    param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
-    )
-
-    $option = $null
-    $prefix = $CurrentWord
-    $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
-        $option = $Matches['option']
-        $prefix = $Matches['value']
-        $attached = $option + '='
-    } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
-    }
-
+function Get-PrOptionValueTable {
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
     $table['--pages'] = @(
         @{ Text = '1'; Tip = 'Start at page 1.' }
@@ -373,16 +362,46 @@ function Get-PrOptionValueCompletions {
         @{ Text = '72'; Tip = '72 columns, the default.' }
         @{ Text = '<cols>'; Tip = 'Page width.' }
     )
+    $table
+}
+
+function Test-PrSeparateValueOption {
+    # True when the option takes its value as the next word: it has a value and the help does not spell it attached-only.
+    param([string]$Option)
+
+    if ([string]::IsNullOrEmpty($Option) -or -not (Get-PrOptionValueTable).ContainsKey($Option)) {
+        return $false
+    }
+
+    [void](Get-PrCompletionOptions)
+    $attachedOnly = Get-Variable -Name 'PrAttachedOnlyOptions' -Scope Script -ErrorAction Ignore
+    -not ($null -ne $attachedOnly -and $attachedOnly.Value.Contains($Option))
+}
+
+function Get-PrOptionValueCompletions {
+    param(
+        [string]$CurrentWord,
+        [string]$PreviousToken
+    )
+
+    $option = $null
+    $prefix = $CurrentWord
+    $attached = ''
+    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+        $option = $Matches['option']
+        $prefix = $Matches['value']
+        $attached = $option + '='
+    } elseif (-not $CurrentWord.StartsWith('-')) {
+        $option = $PreviousToken
+    }
+
+    $table = Get-PrOptionValueTable
     if ([string]::IsNullOrEmpty($option) -or -not $table.ContainsKey($option)) {
         return @()
     }
 
-    if ([string]::IsNullOrEmpty($attached)) {
-        [void](Get-PrCompletionOptions)
-        $attachedOnly = Get-Variable -Name 'PrAttachedOnlyOptions' -Scope Script -ErrorAction Ignore
-        if ($null -ne $attachedOnly -and $attachedOnly.Value.Contains($option)) {
-            return @()
-        }
+    if ([string]::IsNullOrEmpty($attached) -and -not (Test-PrSeparateValueOption -Option $option)) {
+        return @()
     }
 
     $spec = $table[$option]
@@ -423,14 +442,21 @@ function Complete-Pr {
     )
 
     $currentWord = Get-PrCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $settledTokens = Get-PrSettledTokens -CommandAst $commandAst -CursorPosition $cursorPosition
+    $previousToken = if ($settledTokens.Count -gt 0) { $settledTokens[-1] } else { $null }
 
-    $optionValues = @(Get-PrOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    # After a committed '--' every word is a FILE operand, even one that starts with '-'.
+    if (Test-PrOptionsTerminated -SettledTokens $settledTokens) {
+        return @(Get-PrPathCompletions -InputPath $currentWord)
+    }
+
+    $optionValues = @(Get-PrOptionValueCompletions -CurrentWord $currentWord -PreviousToken $previousToken)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
-        $valueCompletions = @(Get-PrValueCompletions -commandAst $commandAst -CurrentWord $wordToComplete)
+        $valueCompletions = @(Get-PrValueCompletions -PreviousToken $previousToken)
         if ($valueCompletions.Count -gt 0) {
             return $valueCompletions
         }
