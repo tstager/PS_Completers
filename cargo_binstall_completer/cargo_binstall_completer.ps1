@@ -334,7 +334,8 @@ function Get-CargoBinstallDelimitedValueCompletions {
     param(
         [string[]]$Values,
         [string]$CurrentWord,
-        [string]$ToolTip
+        [string]$ToolTip,
+        [switch]$SegmentOnly
     )
 
     $cleanCurrent = Remove-CargoBinstallOuterQuotes -Value $CurrentWord
@@ -348,7 +349,9 @@ function Get-CargoBinstallDelimitedValueCompletions {
             continue
         }
 
-        $completionText = $prefix + $value
+        # When PowerShell replaces only the segment after the last comma, the earlier
+        # segments stay in the line and only this segment is emitted.
+        $completionText = if ($SegmentOnly) { $value } else { $prefix + $value }
         New-CargoBinstallCompletionResult -CompletionText $completionText -ListItemText $completionText -ResultType 'ParameterValue' -ToolTip $ToolTip
     }
 }
@@ -356,7 +359,8 @@ function Get-CargoBinstallDelimitedValueCompletions {
 function Get-CargoBinstallOptionValueCompletions {
     param(
         [string]$OptionName,
-        [string]$CurrentWord
+        [string]$CurrentWord,
+        [switch]$SegmentOnly
     )
 
     switch ($OptionName) {
@@ -367,14 +371,14 @@ function Get-CargoBinstallOptionValueCompletions {
         '--root-certificates' { return @(Get-CargoBinstallPathCompletions -InputPath $CurrentWord) }
         '--settings' { return @(Get-CargoBinstallPathCompletions -InputPath $CurrentWord) }
         '--pkg-fmt' { return @(Get-CargoBinstallNamedValueCompletions -Values @('tar', 'tbz2', 'tgz', 'txz', 'tzstd', 'zip', 'bin') -CurrentWord $CurrentWord -ToolTip 'cargo-binstall package format') }
-        '--strategies' { return @(Get-CargoBinstallDelimitedValueCompletions -Values @('crate-meta-data', 'quick-install', 'compile') -CurrentWord $CurrentWord -ToolTip 'cargo-binstall strategy list') }
-        '--disable-strategies' { return @(Get-CargoBinstallDelimitedValueCompletions -Values @('crate-meta-data', 'quick-install', 'compile') -CurrentWord $CurrentWord -ToolTip 'cargo-binstall strategy list') }
+        '--strategies' { return @(Get-CargoBinstallDelimitedValueCompletions -Values @('crate-meta-data', 'quick-install', 'compile') -CurrentWord $CurrentWord -ToolTip 'cargo-binstall strategy list' -SegmentOnly:$SegmentOnly) }
+        '--disable-strategies' { return @(Get-CargoBinstallDelimitedValueCompletions -Values @('crate-meta-data', 'quick-install', 'compile') -CurrentWord $CurrentWord -ToolTip 'cargo-binstall strategy list' -SegmentOnly:$SegmentOnly) }
         '--min-tls-version' { return @(Get-CargoBinstallNamedValueCompletions -Values @('1.2', '1.3') -CurrentWord $CurrentWord -ToolTip 'Minimum TLS version') }
         '--log-level' { return @(Get-CargoBinstallNamedValueCompletions -Values @('trace', 'debug', 'info', 'warn', 'error', 'off') -CurrentWord $CurrentWord -ToolTip 'Utility log level') }
         '--targets' {
             $targetTriples = @(Get-CargoBinstallTargetTriples)
             if ($targetTriples.Count -gt 0) {
-                return @(Get-CargoBinstallDelimitedValueCompletions -Values $targetTriples -CurrentWord $CurrentWord -ToolTip 'Rust target triples')
+                return @(Get-CargoBinstallDelimitedValueCompletions -Values $targetTriples -CurrentWord $CurrentWord -ToolTip 'Rust target triples' -SegmentOnly:$SegmentOnly)
             }
         }
     }
@@ -485,9 +489,28 @@ function Complete-CargoBinstall {
         $currentWord = ''
     }
 
+    # 'a,b' parses as an array literal and 'a,' as an error expression. PowerShell replaces
+    # only the comma segment under the cursor: past the first segment the earlier segments
+    # (and any --opt= prefix) stay in the line. Directly after a comma with the segment's
+    # text to the right it inserts without replacing, so no completion can fit there.
+    $segmentOnly = $false
+    $listWord = $commandAst.CommandElements | Where-Object {
+        $_.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $_.Extent.EndOffset -and
+        ($_ -is [System.Management.Automation.Language.ArrayLiteralAst] -or
+            $_ -is [System.Management.Automation.Language.ErrorExpressionAst])
+    } | Select-Object -First 1
+    if ($listWord) {
+        $listSegments = @(if ($listWord -is [System.Management.Automation.Language.ArrayLiteralAst]) { $listWord.Elements } else { $listWord.NestedAst })
+        if (@($listSegments | Where-Object { $_.Extent.StartOffset -eq $cursorPosition }).Count -gt 0) {
+            return @()
+        }
+
+        $segmentOnly = $listSegments.Count -gt 0 -and $cursorPosition -gt $listSegments[0].Extent.EndOffset
+    }
+
     $state = Get-CargoBinstallState -TokensBeforeCurrent $tokensBeforeCurrent
     if ($state.PendingOption) {
-        return @(Get-CargoBinstallOptionValueCompletions -OptionName $state.PendingOption -CurrentWord $currentWord)
+        return @(Get-CargoBinstallOptionValueCompletions -OptionName $state.PendingOption -CurrentWord $currentWord -SegmentOnly:$segmentOnly)
     }
 
     if ($state.AfterDoubleDash) {
@@ -506,8 +529,8 @@ function Complete-CargoBinstall {
                 return @()
             }
 
-            $attachedPrefix = $attachedName + '='
-            return @(Get-CargoBinstallOptionValueCompletions -OptionName $definition.OptionMap[$attachedName].PrimaryName -CurrentWord $attached.Groups['value'].Value | ForEach-Object {
+            $attachedPrefix = if ($segmentOnly) { '' } else { $attachedName + '=' }
+            return @(Get-CargoBinstallOptionValueCompletions -OptionName $definition.OptionMap[$attachedName].PrimaryName -CurrentWord $attached.Groups['value'].Value -SegmentOnly:$segmentOnly | ForEach-Object {
                     New-CargoBinstallCompletionResult -CompletionText ($attachedPrefix + $_.CompletionText) -ListItemText $_.ListItemText -ResultType $_.ResultType -ToolTip $_.ToolTip
                 })
         }
