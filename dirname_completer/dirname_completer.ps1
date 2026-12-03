@@ -208,6 +208,29 @@ function Get-DirnameOptionDescription {
     'Option for dirname.'
 }
 
+function Test-DirnameEndOfOptions {
+    # dirname options take no separate value, so any '--' left of the active word ends them.
+    # Each element is read by the value dirname receives: a constant string (either quote
+    # style, backtick escapes) is decoded; anything that would need evaluating keeps its source text.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($text -ceq '--') {
+            return $true
+        }
+    }
+
+    $false
+}
+
 function Complete-Dirname {
     param(
         [string]$wordToComplete,
@@ -221,7 +244,7 @@ function Complete-Dirname {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if ($currentWord.StartsWith('-') -and -not (Test-DirnameEndOfOptions -CommandAst $commandAst -CursorPosition $cursorPosition)) {
         return @(
             foreach ($option in Get-DirnameCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {

@@ -51,6 +51,7 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 
 - Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
+- A `--` left of the cursor ends the options, so later dash-leading words complete as file names (`dirname -- --he` offers `.\--heap.txt`-style names, not `--help`). A quoted `'--'` or `"--"` ends them too, since dirname receives `--` either way.
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
 - Path candidates keep the directory part exactly as typed, including a leading `.\`, `./`, `..\` or `../` and its separator. A name typed with no directory that starts with a dash (`-` or U+2013-U+2015) is emitted as `.\-name` so PowerShell does not read it as a parameter.
 - The current word is the command element whose extent contains the cursor, cut at the cursor, so completion works when the command is not the first statement on the line and an unterminated quoted operand such as `"my docs\c` stays one word instead of splitting at its space.
