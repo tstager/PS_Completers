@@ -34,6 +34,7 @@ function Get-FdCompletionCatalog {
     $script:FdCompletionCatalog = @{
         Initialized   = $false
         Seeded        = $false
+        HelpAttempt   = 0L
         CommandName   = $null
         Options       = @()
         OptionByToken = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
@@ -48,9 +49,12 @@ function Resolve-FdCommandName {
         return $catalog.CommandName
     }
 
-    $command = Get-Command -Name fd.exe, fd -ErrorAction Ignore | Select-Object -First 1
-    if ($command) {
-        $catalog.CommandName = if ($command.Source) { $command.Source } else { $command.Name }
+    # Only a native executable is started, by its resolved path; a function, alias or script
+    # named fd (fd.ps1, and fd.cmd or fd.bat, which Get-Command reports as an Application) is never
+    # invoked, and without an executable the static catalog is used.
+    $command = Get-Command -Name fd.exe, fd -CommandType Application -ErrorAction Ignore | Where-Object { $_.Extension -eq '.exe' -or -not $_.Extension } | Select-Object -First 1
+    if ($command -and $command.Source) {
+        $catalog.CommandName = $command.Source
     }
 
     $catalog.CommandName
@@ -342,7 +346,16 @@ function Initialize-FdCompletionCatalog {
         $catalog.Seeded = $true
     }
 
-    $helpLines = Invoke-FdCapture -Arguments @('--help')
+    # A missing tool or an empty or unparseable help keeps the static seed and is retried once
+    # the last attempt is a minute old, not on every Tab; only a parsed help ends discovery.
+    $now = [System.Environment]::TickCount64
+    if ($catalog.HelpAttempt -ne 0 -and $now - $catalog.HelpAttempt -lt 60000) {
+        return
+    }
+
+    $catalog.HelpAttempt = $now
+    $added = 0
+    $helpLines = @(Invoke-FdCapture -Arguments @('--help'))
     $pendingTokenPart = $null
     $descriptionLines = [System.Collections.Generic.List[string]]::new()
     $inOptions = $false
@@ -359,7 +372,7 @@ function Initialize-FdCompletionCatalog {
         # clap prints option rows at 2 or 6 spaces; the example lines inside descriptions are
         # indented 10 or more, so they never start a spec.
         if ($line -match '^\s{2,7}(?<tokenPart>--?[A-Za-z0-9?].*?)\s*$') {
-            $null = Add-FdHelpSpec -Catalog $catalog -TokenPart $pendingTokenPart -DescriptionLines $descriptionLines.ToArray()
+            $added += Add-FdHelpSpec -Catalog $catalog -TokenPart $pendingTokenPart -DescriptionLines $descriptionLines.ToArray()
             $pendingTokenPart = $matches.tokenPart.Trim()
             $descriptionLines.Clear()
             continue
@@ -371,15 +384,17 @@ function Initialize-FdCompletionCatalog {
         }
 
         if (-not [string]::IsNullOrWhiteSpace($line) -and $null -ne $pendingTokenPart) {
-            $null = Add-FdHelpSpec -Catalog $catalog -TokenPart $pendingTokenPart -DescriptionLines $descriptionLines.ToArray()
+            $added += Add-FdHelpSpec -Catalog $catalog -TokenPart $pendingTokenPart -DescriptionLines $descriptionLines.ToArray()
             $pendingTokenPart = $null
             $descriptionLines.Clear()
         }
     }
 
-    $null = Add-FdHelpSpec -Catalog $catalog -TokenPart $pendingTokenPart -DescriptionLines $descriptionLines.ToArray()
+    $added += Add-FdHelpSpec -Catalog $catalog -TokenPart $pendingTokenPart -DescriptionLines $descriptionLines.ToArray()
 
-    $catalog.Initialized = $true
+    if ($added -gt 0) {
+        $catalog.Initialized = $true
+    }
 }
 
 function ConvertFrom-FdTypedWord {
@@ -695,8 +710,15 @@ function Get-FdPositionalCount {
     $catalog = Get-FdCompletionCatalog
     $count = 0
     $skipNext = $false
+    $terminated = $false
 
     foreach ($token in @($TokensBeforeCurrent)) {
+        # After a committed '--' every word is a positional, dash-leading ones included.
+        if ($terminated) {
+            $count++
+            continue
+        }
+
         if ($skipNext) {
             $skipNext = $false
             continue
@@ -705,6 +727,11 @@ function Get-FdPositionalCount {
         # Everything after -x/-X belongs to the command, not to fd's positionals.
         if (Test-FdExecOption -Token $token) {
             break
+        }
+
+        if ($token -ceq '--') {
+            $terminated = $true
+            continue
         }
 
         if ($catalog.OptionByToken.ContainsKey($token)) {
@@ -721,6 +748,50 @@ function Get-FdPositionalCount {
     }
 
     $count
+}
+
+function Test-FdTerminated {
+    # True when a committed '--' among the settled words ended fd's option parsing: not the value
+    # of a value-taking option, and not inside a -x/-X command tail (which '\;' or ';' closes).
+    param([string[]]$TokensBeforeCurrent)
+
+    Initialize-FdCompletionCatalog
+    $catalog = Get-FdCompletionCatalog
+    $skipNext = $false
+    $inExec = $false
+
+    foreach ($token in @($TokensBeforeCurrent)) {
+        if ($inExec) {
+            if ($token -ceq '\;' -or $token -ceq ';') {
+                $inExec = $false
+            }
+
+            continue
+        }
+
+        if ($skipNext) {
+            $skipNext = $false
+            continue
+        }
+
+        if (Test-FdExecOption -Token $token) {
+            $inExec = $true
+            continue
+        }
+
+        if ($token -ceq '--') {
+            return $true
+        }
+
+        if ($catalog.OptionByToken.ContainsKey($token)) {
+            $spec = $catalog.OptionByToken[$token]
+            if ($spec.ValueKind -and -not $spec.OptionalValue) {
+                $skipNext = $true
+            }
+        }
+    }
+
+    $false
 }
 
 function Get-FdArgumentValue {
@@ -783,6 +854,16 @@ function Get-FdWordCompletion {
 
     Initialize-FdCompletionCatalog
     $catalog = Get-FdCompletionCatalog
+
+    # After a committed '--' the word is the pattern or a path: no option names, no attached
+    # '--opt=value' and no -x/-X context.
+    if (Test-FdTerminated -TokensBeforeCurrent $tokensBeforeCurrent) {
+        if ((Get-FdPositionalCount -TokensBeforeCurrent $tokensBeforeCurrent) -ge 1 -or (Test-FdPathLikeInput -Value $currentWord)) {
+            return @(Get-FdPathCompletions -InputPath $currentWord)
+        }
+
+        return @()
+    }
 
     # -x/-X: the next token is a program name, the rest of the line its arguments.
     $execContext = Get-FdExecContext -TokensBeforeCurrent $tokensBeforeCurrent
