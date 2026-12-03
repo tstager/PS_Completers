@@ -51,6 +51,7 @@ The top level stays compatible with `CompleterActions` `Import-CompleterScript` 
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
 - Value-bearing options complete their documented values in the separate form (`--opt value`), the attached form (`--opt=value`) and for a partially typed value. Path-valued options use the script's own path completion. See the table below.
 - Operand slots return nothing, so PowerShell's default filename completion applies.
+- The `--ignore` value slot is read only from the words left of the cursor, so `nproc --ignore ^ later` still offers `<number>`. A `--` that is not the value of `--ignore` ends option parsing: later words get no option names or values.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
