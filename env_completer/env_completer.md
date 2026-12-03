@@ -77,10 +77,12 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 
 ## Option values
 
-- `-u`, `--unset`: environment variable names from the current session
+- `-u`, `--unset`: environment variable names from the current session, each inserted as one literal argument (a name such as `TEST NAME` or `TEST$X` is single-quoted, or kept in the quote the user typed); the raw name is the list text
 - `-C`, `--chdir`: filesystem paths
-- `-S`, `--split-string`: `<string>`
-- `--block-signal`, `--default-signal`, `--ignore-signal`: `HUP`, `INT`, `QUIT`, `KILL`, `TERM`, `USR1`, `USR2`, `PIPE`, `ALRM`, `CHLD`
+- `-S`, `--split-string`: `<string>` as the menu label; accepting it inserts the quoted example `'echo hello'`, never the placeholder (a bare `<string>` reparses as a redirection)
+- `--block-signal`, `--default-signal`, `--ignore-signal`: `HUP`, `INT`, `QUIT`, `KILL`, `TERM`, `USR1`, `USR2`, `PIPE`, `ALRM`, `CHLD`, in the attached form only (`--block-signal=HUP`), because the value is optional and a separate word is the next argument
+
+The option that owns the value slot is taken from the words strictly before the cursor, so later words on the line (`env -u T<cursor> tail`) do not change the candidates.
 
 ## Representative validation scenarios
 

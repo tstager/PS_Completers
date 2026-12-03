@@ -149,7 +149,7 @@ function Get-EnvPathCompletions {
 
 function Get-EnvOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
+        [string]$PendingOption,
         [string]$CurrentWord
     )
 
@@ -161,14 +161,7 @@ function Get-EnvOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
+        $option = $PendingOption
     }
 
     if ([string]::IsNullOrEmpty($option)) {
@@ -180,11 +173,13 @@ function Get-EnvOptionValueCompletions {
     $table['--unset'] = { foreach ($item in (Get-ChildItem -Path Env: | Sort-Object -Property Name)) { @{ Text = $item.Name; Tip = 'Environment variable.' } } }
     $table['-C'] = 'path'
     $table['--chdir'] = 'path'
+    # '<string>' is the menu label only: a bare <word> reparses as a redirection, so accepting it
+    # inserts a quoted, editable example.
     $table['-S'] = @(
-        @{ Text = '<string>'; Tip = 'String to split into arguments.' }
+        @{ Text = '<string>'; Insert = "'echo hello'"; Tip = "String to split into arguments; inserts the example 'echo hello'." }
     )
     $table['--split-string'] = @(
-        @{ Text = '<string>'; Tip = 'String to split into arguments.' }
+        @{ Text = '<string>'; Insert = "'echo hello'"; Tip = "String to split into arguments; inserts the example 'echo hello'." }
     )
     $table['--block-signal'] = @(
         @{ Text = 'HUP'; Tip = 'Signal HUP.' }
@@ -235,11 +230,25 @@ function Get-EnvOptionValueCompletions {
         )
     }
 
-    $values = if ($spec -is [scriptblock]) { @(& $spec) } else { @($spec) }
+    if ($spec -is [scriptblock]) {
+        # Discovered names (environment variables) are matched on the typed value and inserted
+        # as one literal argument, in the quote the user typed; the raw name stays the list text.
+        $quote = if ($prefix -match '^[''"\u2018-\u201E]') { $prefix.Substring(0, 1) } else { '' }
+        $typedValue = ConvertFrom-EnvTypedWord -Value $prefix
+        return @(
+            foreach ($entry in @(& $spec)) {
+                if ($entry.Text.StartsWith($typedValue, [System.StringComparison]::Ordinal)) {
+                    New-EnvCompletionResult -CompletionText ($attached + (ConvertTo-EnvOperandText -Value $entry.Text -Quote $quote)) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                }
+            }
+        )
+    }
+
     @(
-        foreach ($entry in $values) {
+        foreach ($entry in @($spec)) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-EnvCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                $insert = if ($entry.ContainsKey('Insert')) { $entry.Insert } else { $entry.Text }
+                New-EnvCompletionResult -CompletionText ($attached + $insert) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
@@ -269,6 +278,7 @@ function Get-EnvCommandLineState {
     $valueLongs = @('--chdir', '--file', '--unset', '--split-string', '--argv0')
     $phase = 'Option'
     $pendingValue = $false
+    $pendingOption = ''
     $operandSeen = $false
     $word = ''
     foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
@@ -295,11 +305,13 @@ function Get-EnvCommandLineState {
                     $matched = @(Get-EnvCompletionOptions | Where-Object { $_.StartsWith($text, [System.StringComparison]::Ordinal) })
                     $long = if ($matched -ccontains $text) { $text } elseif ($matched.Count -eq 1) { $matched[0] } else { '' }
                     $pendingValue = $valueLongs -ccontains $long
+                    $pendingOption = $long
                 }
             } elseif ($text.Length -gt 1 -and $text.StartsWith('-')) {
                 for ($index = 1; $index -lt $text.Length; $index++) {
                     if ($valueShorts -ccontains [string]$text[$index]) {
                         $pendingValue = $index -eq $text.Length - 1
+                        $pendingOption = '-' + $text[$index]
                         break
                     }
                 }
@@ -324,6 +336,7 @@ function Get-EnvCommandLineState {
 
     [pscustomobject]@{
         Phase = if ($pendingValue) { 'Value' } else { $phase }
+        PendingOption = if ($pendingValue) { $pendingOption } else { '' }
         Word = $word
         Value = $value
         Quote = $quote
@@ -455,7 +468,7 @@ function Complete-Env {
         return @(Get-EnvOperandCompletionList -State $state)
     }
 
-    $optionValues = @(Get-EnvOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    $optionValues = @(Get-EnvOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
