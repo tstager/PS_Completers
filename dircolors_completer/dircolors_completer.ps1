@@ -9,7 +9,7 @@ function Get-DircolorsCompletionOptions {
         return $cache.Value
     }
 
-    $fallbackOptions = @('-b', '--print-database', '-p', '--print-database', '-c', '--sh', '--help', '--version')
+    $fallbackOptions = @('-b', '--sh', '--bourne-shell', '-c', '--csh', '--c-shell', '-p', '--print-database', '--help', '--version')
     $commandCandidates = @('dircolors.exe', 'dircolors')
     foreach ($candidate in $commandCandidates) {
         $command = Get-Command -Name $candidate -ErrorAction Ignore
@@ -244,6 +244,29 @@ function Get-DircolorsOptionDescription {
     'Option for dircolors.'
 }
 
+function Test-DircolorsEndOfOptions {
+    # dircolors options take no separate value, so any '--' left of the active word ends them.
+    # Each element is read by the value dircolors receives: a constant string (either quote
+    # style, backtick escapes) is decoded; anything that would need evaluating keeps its source text.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($text -ceq '--') {
+            return $true
+        }
+    }
+
+    $false
+}
+
 function Complete-Dircolors {
     param(
         [string]$wordToComplete,
@@ -261,7 +284,7 @@ function Complete-Dircolors {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if ($currentWord.StartsWith('-') -and -not (Test-DircolorsEndOfOptions -CommandAst $commandAst -CursorPosition $cursorPosition)) {
         return @(
             foreach ($option in Get-DircolorsCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
