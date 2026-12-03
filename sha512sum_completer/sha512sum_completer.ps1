@@ -17,34 +17,41 @@ function Get-Sha512sumCompletionOptions {
             continue
         }
 
+        # The status is reset first: a command that sets none (a script on PATH) must not leave
+        # it unset under StrictMode or carry a failure from the user's previous command.
         try {
-            $helpOutput = $null | & $command.Source --help 2>&1 | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' } | Out-String
+            $global:LASTEXITCODE = 0
+            $helpLines = @($null | & $command.Source --help 2>$null | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' })
         } catch {
             continue
         }
 
-        if ([string]::IsNullOrWhiteSpace($helpOutput)) {
+        # Only a successful run is trusted, and only its option declaration column is read: an
+        # indented line that starts with the option spellings ('  -b, --binary   read in ...'),
+        # each of which may carry a value placeholder after one space ('--opt <VALUE>', '-o N').
+        # Diagnostics and prose that mention an option never become candidates.
+        if ($LASTEXITCODE -ne 0) {
             continue
         }
 
         $options = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $descriptions = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
-        foreach ($line in ([regex]::Split($helpOutput, '\r?\n'))) {
-            foreach ($match in [regex]::Matches($line, '(?<!\S)(--?[A-Za-z0-9][A-Za-z0-9-]*)(?=(\s|,|=|\[|$))')) {
-                $rawOption = $match.Groups[1].Value
-                $normalized = $rawOption.Trim()
-                if ($normalized.StartsWith('--')) {
-                    $normalized = $normalized -replace '\[.*$', ''
-                    $normalized = $normalized -replace '=.*$', ''
+        $spellingPattern = '--?[A-Za-z0-9][^\s,]*(?: (?:<[^<>\s]+>|\[[^\[\]\s]+\]|[A-Z][A-Z0-9_-]*))?'
+        foreach ($line in $helpLines) {
+            if ($line -cnotmatch ('^\s+(?<declaration>' + $spellingPattern + '(?:,\s*' + $spellingPattern + ')*)(?:\s{2,}(?<description>\S.*?))?\s*$')) {
+                continue
+            }
+
+            $description = $Matches['description']
+            foreach ($spelling in ($Matches['declaration'] -split ',\s*')) {
+                $option = $spelling -replace '[=\[\s].*$', ''
+                if ($option -notmatch '^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$') {
+                    continue
                 }
-                if ($normalized -match '^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$') {
-                    [void]$options.Add($normalized)
-                if (-not $descriptions.ContainsKey($normalized)) {
-                    $description = ($line -replace '^\s*(?:-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:[=\[]\S*)?[,\s]+)+', '').Trim()
-                    if ($description -and $description -ne $line.Trim()) {
-                        $descriptions[$normalized] = $description
-                    }
-                }
+
+                [void]$options.Add($option)
+                if ($description -and -not $descriptions.ContainsKey($option)) {
+                    $descriptions[$option] = $description
                 }
             }
         }
@@ -203,38 +210,9 @@ function Complete-Sha512sumOperand {
         [string[]]$TokensBeforeCurrent
     )
 
-    # An unquoted path with spaces ('C:\Program Files\cor') reaches the completer as the last
-    # whitespace-split piece. Re-join it with the operand tokens typed before it until a parent
-    # directory exists, and emit only the piece PowerShell will replace.
-    $head = ''
-    $inputPath = $CurrentWord
-    if ($CurrentWord -notmatch '^[''"\u2018-\u201E]') {
-        $operands = @($TokensBeforeCurrent | Where-Object { -not $_.StartsWith('-') -and $_ -notmatch '[''"\u2018-\u201E]' })
-        $joined = $CurrentWord
-        $joinedHead = ''
-        for ($i = $operands.Count - 1; $i -ge [Math]::Max(0, $operands.Count - 3); $i--) {
-            $joinedHead = $operands[$i] + ' ' + $joinedHead
-            $joined = $operands[$i] + ' ' + $joined
-            $parent = if ($joined -match '[\\/]+$') { $joined } else { Split-Path -Path $joined -Parent }
-            if (-not [string]::IsNullOrWhiteSpace($parent) -and (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
-                $head = $joinedHead
-                $inputPath = $joined
-                break
-            }
-        }
-    }
-
-    $results = @(Get-Sha512sumPathCompletions -InputPath $inputPath)
-    if ($head) {
-        # Only the last piece is replaced, so it is quoted on its own (ListItemText is the bare path).
-        $results = @(
-            foreach ($result in $results) {
-                if ($result.ListItemText.StartsWith($head, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    New-Sha512sumCompletionResult -CompletionText (ConvertTo-Sha512sumQuotedValue -Value $result.ListItemText.Substring($head.Length)) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip
-                }
-            }
-        )
-    }
+    # The word is completed on its own: an unquoted path with spaces is already several
+    # arguments, and PowerShell replaces only the last one, so it is never re-joined.
+    $results = @(Get-Sha512sumPathCompletions -InputPath $CurrentWord)
 
     # After -c/--check (or a cluster containing c) the operand is a checksum manifest, so
     # manifest-shaped files are listed first.
@@ -313,11 +291,22 @@ function Complete-Sha512sum {
 
     $currentWord = Get-Sha512sumCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
+    # Option words settled left of the cursor word; a committed '--' ends option parsing, so
+    # later words are files and neither options nor verify-mode switches.
+    $terminated = $false
     $tokensBeforeCurrent = @(
         foreach ($element in ($commandAst.CommandElements | Select-Object -Skip 1)) {
-            if ($element.Extent.EndOffset -lt $cursorPosition) {
-                $element.Extent.Text
+            if ($element.Extent.EndOffset -ge $cursorPosition) {
+                break
             }
+
+            $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+            if ($text -ceq '--') {
+                $terminated = $true
+                break
+            }
+
+            $text
         }
     )
 
@@ -330,7 +319,7 @@ function Complete-Sha512sum {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if (-not $terminated -and $currentWord.StartsWith('-')) {
         $optionMatches = @(
             foreach ($option in Get-Sha512sumCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
