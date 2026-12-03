@@ -82,6 +82,17 @@ function ConvertFrom-WecutilTypedWord {
         return $clean -replace '`(.)', '$1'
     }
 
+    # A bare word is read as PowerShell reads it when the tokenizer takes all of it as one
+    # string (backtick escapes undone); nothing is evaluated.
+    if ($Value.Contains('`')) {
+        $tokens = $null
+        $parseErrors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+        if ($tokens[0] -is [System.Management.Automation.Language.StringToken] -and $tokens[0].Extent.EndOffset -eq $Value.Length) {
+            return $tokens[0].Value
+        }
+    }
+
     $clean
 }
 
@@ -129,8 +140,26 @@ function Get-WecutilTokenState {
     $tokens = New-Object System.Collections.Generic.List[string]
     $builder = New-Object System.Text.StringBuilder
     $quoteChar = [char]0
+    $escaped = $false
+    $endsWithSeparator = $false
 
     foreach ($character in $prefix.ToCharArray()) {
+        $endsWithSeparator = $false
+
+        # Outside single quotes a backtick escapes the next character, so an escaped space
+        # or quote stays inside the word (`Sub` One` is one word).
+        if ($escaped) {
+            $escaped = $false
+            [void]$builder.Append($character)
+            continue
+        }
+
+        if ($character -eq [char]'`' -and $quoteChar -ne [char]"'") {
+            $escaped = $true
+            [void]$builder.Append($character)
+            continue
+        }
+
         # Any quote of a class (straight or typographic) closes a quote of the same class.
         $quoteClass = Get-WecutilTypedQuote -Value ([string]$character)
         if ($quoteClass) {
@@ -150,14 +179,16 @@ function Get-WecutilTokenState {
                 [void]$builder.Clear()
             }
 
+            $endsWithSeparator = $true
             continue
         }
 
         [void]$builder.Append($character)
     }
 
-    # Whitespace inside an open quote is part of the word, not a separator.
-    $hasTrailingSpace = $quoteChar -eq [char]0 -and $prefix -match '\s$'
+    # Only an unquoted, unescaped final space separates words: whitespace inside an open
+    # quote or after a backtick is part of the word under the cursor.
+    $hasTrailingSpace = $endsWithSeparator
     if ($builder.Length -gt 0) {
         $tokens.Add($builder.ToString())
     }
@@ -460,15 +491,20 @@ function Get-WecutilSubscriptionNames {
         }
     }
 
+    # Only a successful enumeration (exit code 0) is a list of names; its lines are taken
+    # as they are, in any script, so a name such as a CJK one is not dropped. A failure
+    # prints a diagnostic and exits nonzero, and yields no names.
     $values = @()
     if (Get-Command -Name wecutil.exe -ErrorAction Ignore) {
         try {
             $lines = @(& wecutil.exe es 2>$null)
-            $values = @(
-                $lines |
-                    ForEach-Object { ([string]$_).Replace([string][char]65279, '').Replace([string][char]0, '').Trim() } |
-                    Where-Object { $_ -and $_ -match '[A-Za-z0-9]' -and $_ -notmatch '^Failed to open' -and $_ -notmatch '^The RPC server is unavailable' }
-            ) | Sort-Object -Unique
+            if ($LASTEXITCODE -eq 0) {
+                $values = @(
+                    $lines |
+                        ForEach-Object { ([string]$_).Replace([string][char]65279, '').Replace([string][char]0, '').Trim() } |
+                        Where-Object { $_ }
+                ) | Sort-Object -Unique
+            }
         } catch {
             $values = @()
         }
@@ -736,6 +772,10 @@ function Complete-Wecutil {
     # Every candidate replaces the whole word, so match and echo the whole word,
     # not just the text before the cursor.
     $currentWord += $wordSuffix
+
+    # Settled words route by the value wecutil receives, so a quoted "gs" or an escaped
+    # space is the same command or operand as the bare spelling.
+    $argumentsBeforeCurrent = @($argumentsBeforeCurrent | ForEach-Object { ConvertFrom-WecutilTypedWord -Value $_ })
 
     $activeCommand = $null
     $commandIndex = -1
