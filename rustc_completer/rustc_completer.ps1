@@ -77,7 +77,8 @@ function Get-RustcTokenState {
         [void]$builder.Append($character)
     }
 
-    $hasTrailingSpace = $prefix -match '\s$'
+    # Whitespace inside an open quote belongs to the word being completed.
+    $hasTrailingSpace = -not $openQuote -and $prefix -match '\s$'
     if ($builder.Length -gt 0) {
         [void]$tokens.Add($builder.ToString())
     }
@@ -367,67 +368,10 @@ function Get-RustcCatalog {
         }
     }
 
-    $topHelp = Invoke-RustcText -Arguments @('--help', '-v')
-    foreach ($line in $topHelp) {
-        if ($line -match '^\s+(-\w(?:,\s+--[A-Za-z0-9\-]+)?|--[A-Za-z0-9\-]+)\b') {
-            $tokenGroup = $matches[1]
-            foreach ($token in ($tokenGroup -split ',\s*')) {
-                $key = $token
-                if ($aliasLookup.ContainsKey($key)) {
-                    $spec = $aliasLookup[$key]
-                    if ($line -match '\s{2,}(.*)$') {
-                        $spec.Description = $matches[1].Trim()
-                    }
-                }
-            }
-        }
-    }
-
-    # `rustc -W help` prints two tables: "Lint checks provided by rustc:" with a
-    # default level per lint, and "Lint groups provided by rustc:" with the
-    # group's sub-lints. Both are valid -A/-W/-D/-F/--force-warn values.
-    $lintNames = New-Object System.Collections.Generic.List[string]
-    $lintGroups = New-Object System.Collections.Generic.List[object]
-    $inGroups = $false
-    foreach ($line in (Invoke-RustcText -Arguments @('-W', 'help'))) {
-        if ($line -match '^Lint groups provided by') {
-            $inGroups = $true
-            continue
-        }
-
-        if ($line -match '^[A-Za-z].*:\s*$') {
-            $inGroups = $false
-            continue
-        }
-
-        if ($line -match '^\s{2,}([a-z0-9][a-z0-9\-]*)\s{2,}(allow|warn|deny|forbid)\s{2,}') {
-            [void]$lintNames.Add($matches[1])
-            continue
-        }
-
-        if ($inGroups -and $line -match '^\s{2,}(?<name>[a-z0-9][a-z0-9\-]*)\s{2,}(?<sub>\S.*)$' -and $matches.name -ne 'name') {
-            [void]$lintGroups.Add([pscustomobject]@{ Name = $matches.name; SubLints = $matches.sub.Trim() })
-        }
-    }
-
-    $codegenOptions = New-Object System.Collections.Generic.List[string]
-    $codegenDescriptions = New-Object 'System.Collections.Generic.Dictionary[string, string]' ([System.StringComparer]::Ordinal)
-    foreach ($line in (Invoke-RustcText -Arguments @('-C', 'help'))) {
-        if ($line -match '^\s+-C\s+([A-Za-z0-9\-]+)=val\b(?:\s+--\s+(.*))?') {
-            [void]$codegenOptions.Add($matches[1])
-            $codegenDescriptions[$matches[1]] = if ($matches[2]) { $matches[2].Trim() } else { '' }
-        }
-    }
-
-    $targetTriples = Invoke-RustcText -Arguments @('--print', 'target-list')
-    $targetCpus = New-Object System.Collections.Generic.List[string]
-    foreach ($line in (Invoke-RustcText -Arguments @('--print', 'target-cpus'))) {
-        if ($line -match '^\s{4}([A-Za-z0-9_\-+.]+)\b') {
-            [void]$targetCpus.Add($matches[1])
-        }
-    }
-
+    # The discovered lists start empty; Initialize-RustcCatalogPart fills each
+    # one when the slot that needs it is completed.
     $script:RustcCompletionCatalog = [pscustomobject]@{
+        Loaded         = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
         Switches       = $switches
         AliasLookup    = $aliasLookup
         Editions       = @('2015', '2018', '2021', '2024', 'future')
@@ -435,12 +379,12 @@ function Get-RustcCatalog {
         EmitTypes      = @('asm', 'llvm-bc', 'dep-info', 'link', 'llvm-ir', 'metadata', 'mir', 'obj', 'thin-link-bitcode')
         PrintInfos     = @('all-target-specs-json', 'backend-has-zstd', 'calling-conventions', 'cfg', 'check-cfg', 'code-models', 'crate-name', 'crate-root-lint-levels', 'deployment-target', 'file-names', 'host-tuple', 'link-args', 'native-static-libs', 'relocation-models', 'split-debuginfo', 'stack-protector-strategies', 'supported-crate-types', 'sysroot', 'target-cpus', 'target-features', 'target-libdir', 'target-list', 'target-spec-json', 'target-spec-json-schema', 'tls-models')
         LintLevels     = @('allow', 'warn', 'deny', 'forbid')
-        LintNames      = @($lintNames.ToArray() | Sort-Object -Unique)
-        LintGroups     = @($lintGroups.ToArray() | Sort-Object -Property Name -Unique)
-        CodegenOptions = @($codegenOptions.ToArray() | Sort-Object -Unique)
-        CodegenDescriptions = $codegenDescriptions
-        TargetTriples  = @($targetTriples | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        TargetCpus     = @($targetCpus.ToArray() | Sort-Object -Unique)
+        LintNames      = @()
+        LintGroups     = @()
+        CodegenOptions = @()
+        CodegenDescriptions = New-Object 'System.Collections.Generic.Dictionary[string, string]' ([System.StringComparer]::Ordinal)
+        TargetTriples  = @()
+        TargetCpus     = @()
         TargetFeatures = @('help')
         CodeModels     = @('tiny', 'small', 'kernel', 'medium', 'large')
         LtoModes       = @('off', 'thin', 'fat', 'yes', 'no')
@@ -453,6 +397,70 @@ function Get-RustcCatalog {
     }
 
     $script:RustcCompletionCatalog
+}
+
+function Initialize-RustcCatalogPart {
+    # Runs one discovery the first time a slot needs it, so each value slot starts
+    # only its own probe. Switch names come from the static table and start none.
+    param([string]$Part)
+
+    $catalog = Get-RustcCatalog
+    if (-not $catalog.Loaded.Add($Part)) {
+        return
+    }
+
+    if ($Part -eq 'Lints') {
+        # `rustc -W help` prints two tables: "Lint checks provided by rustc:" with a
+        # default level per lint, and "Lint groups provided by rustc:" with the
+        # group's sub-lints. Both are valid -A/-W/-D/-F/--force-warn values.
+        $lintNames = New-Object System.Collections.Generic.List[string]
+        $lintGroups = New-Object System.Collections.Generic.List[object]
+        $inGroups = $false
+        foreach ($line in (Invoke-RustcText -Arguments @('-W', 'help'))) {
+            if ($line -match '^Lint groups provided by') {
+                $inGroups = $true
+                continue
+            }
+
+            if ($line -match '^[A-Za-z].*:\s*$') {
+                $inGroups = $false
+                continue
+            }
+
+            if ($line -match '^\s{2,}([a-z0-9][a-z0-9\-]*)\s{2,}(allow|warn|deny|forbid)\s{2,}') {
+                [void]$lintNames.Add($matches[1])
+                continue
+            }
+
+            if ($inGroups -and $line -match '^\s{2,}(?<name>[a-z0-9][a-z0-9\-]*)\s{2,}(?<sub>\S.*)$' -and $matches.name -ne 'name') {
+                [void]$lintGroups.Add([pscustomobject]@{ Name = $matches.name; SubLints = $matches.sub.Trim() })
+            }
+        }
+
+        $catalog.LintNames = @($lintNames.ToArray() | Sort-Object -Unique)
+        $catalog.LintGroups = @($lintGroups.ToArray() | Sort-Object -Property Name -Unique)
+    } elseif ($Part -eq 'Codegen') {
+        $codegenOptions = New-Object System.Collections.Generic.List[string]
+        foreach ($line in (Invoke-RustcText -Arguments @('-C', 'help'))) {
+            if ($line -match '^\s+-C\s+([A-Za-z0-9\-]+)=val\b(?:\s+--\s+(.*))?') {
+                [void]$codegenOptions.Add($matches[1])
+                $catalog.CodegenDescriptions[$matches[1]] = if ($matches[2]) { $matches[2].Trim() } else { '' }
+            }
+        }
+
+        $catalog.CodegenOptions = @($codegenOptions.ToArray() | Sort-Object -Unique)
+    } elseif ($Part -eq 'TargetTriples') {
+        $catalog.TargetTriples = @(Invoke-RustcText -Arguments @('--print', 'target-list') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    } elseif ($Part -eq 'TargetCpus') {
+        $targetCpus = New-Object System.Collections.Generic.List[string]
+        foreach ($line in (Invoke-RustcText -Arguments @('--print', 'target-cpus'))) {
+            if ($line -match '^\s{4}([A-Za-z0-9_\-+.]+)\b') {
+                [void]$targetCpus.Add($matches[1])
+            }
+        }
+
+        $catalog.TargetCpus = @($targetCpus.ToArray() | Sort-Object -Unique)
+    }
 }
 
 function Get-RustcValueKindSuggestions {
@@ -513,6 +521,7 @@ function Get-RustcValueKindSuggestions {
             }
         }
         'TargetTriple' {
+            Initialize-RustcCatalogPart -Part 'TargetTriples'
             foreach ($value in $catalog.TargetTriples) {
                 if ($value.StartsWith($clean, [System.StringComparison]::OrdinalIgnoreCase)) {
                     [void]$results.Add((New-RustcCompletionResult -CompletionText $value -ResultType 'ParameterValue' -ToolTip 'Rust target triple'))
@@ -520,6 +529,7 @@ function Get-RustcValueKindSuggestions {
             }
         }
         'LintName' {
+            Initialize-RustcCatalogPart -Part 'Lints'
             foreach ($group in $catalog.LintGroups) {
                 if ($group.Name.StartsWith($clean, [System.StringComparison]::OrdinalIgnoreCase)) {
                     [void]$results.Add((New-RustcCompletionResult -CompletionText $group.Name -ResultType 'ParameterValue' -ToolTip "lint group: $($group.SubLints)"))
@@ -605,6 +615,7 @@ function Get-RustcValueKindSuggestions {
                     [void]$results.Add((New-RustcCompletionResult -CompletionText $quoted -ResultType $value.ResultType -ToolTip $value.ToolTip -ListItemText $value.ListItemText))
                 }
             } else {
+                Initialize-RustcCatalogPart -Part 'Codegen'
                 foreach ($value in $catalog.CodegenOptions) {
                     if ($value.StartsWith($clean, [System.StringComparison]::OrdinalIgnoreCase)) {
                         $toolTip = if ($catalog.CodegenDescriptions.ContainsKey($value) -and $catalog.CodegenDescriptions[$value]) { $catalog.CodegenDescriptions[$value] } else { 'rustc -C option' }
@@ -668,6 +679,7 @@ function Get-RustcCodegenValueSet {
         return $script:RustcCodegenValueCache[$OptionName]
     }
 
+    Initialize-RustcCatalogPart -Part 'Codegen'
     $catalog = Get-RustcCatalog
     $values = New-Object System.Collections.Generic.List[object]
     $listNames = New-Object System.Collections.Generic.List[object]
@@ -689,6 +701,7 @@ function Get-RustcCodegenValueSet {
             }
 
             if ($topic -eq 'target-cpus') {
+                Initialize-RustcCatalogPart -Part 'TargetCpus'
                 foreach ($value in $catalog.TargetCpus) {
                     [void]$values.Add([pscustomobject]@{ Text = $value; ToolTip = '' })
                 }
@@ -803,7 +816,7 @@ function Get-RustcCodegenValueSuggestions {
             'prefer-dynamic' { $catalog.BoolValues }
             'rpath' { $catalog.BoolValues }
             'save-temps' { $catalog.BoolValues }
-            'target-cpu' { $catalog.TargetCpus }
+            'target-cpu' { Initialize-RustcCatalogPart -Part 'TargetCpus'; $catalog.TargetCpus }
             'target-feature' { $catalog.TargetFeatures }
             'code-model' { $catalog.CodeModels }
             'lto' { $catalog.LtoModes }

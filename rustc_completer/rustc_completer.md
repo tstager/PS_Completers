@@ -6,7 +6,7 @@
 
 It is a **help-driven** completer with a small amount of safe local discovery:
 
-- parses the installed `rustc -h` surface for documented switches
+- offers documented switches from a static table taken from `rustc --help -v` (no process starts for a flag)
 - reads local `rustc -W help` output for lint names
 - reads local `rustc -C help` output for codegen option names and descriptions
 - reads `-C` option values lazily, one option at a time (see below)
@@ -258,8 +258,13 @@ rustc.exe --print <TAB>
 ## Runtime notes
 
 - The completer registers both `rustc` and `rustc.exe` because both names resolve locally on this machine.
-- Help/output harvesting is lazy and cached in script scope, and reads
-  `rustc --help -v` so the verbose-only options are covered.
+- Help/output harvesting is lazy and cached in script scope. Switch names and
+  their tooltips come from a static table that also covers the options only
+  `rustc --help -v` documents, so completing a flag starts no process.
+- Each discovered list is read only by the slot that needs it: lint values
+  `rustc -W help`, `-C` names `rustc -C help`,
+  `--target` values `rustc --print target-list` and `target-cpu=` values
+  `rustc --print target-cpus`, each once per session.
 - Help text is treated as authoritative even though native tools do not always use conventional exit codes for help paths.
 - `$cursorPosition` is rebased by `$commandAst.Extent.StartOffset` before it is
   applied to the command-relative extent text.
