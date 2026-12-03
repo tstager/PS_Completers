@@ -279,6 +279,7 @@ function Get-PipStaticHelp {
     $actions = switch ($Command) {
         'cache' { [ordered]@{ dir = 'Show the cache directory.'; info = 'Show information about the cache.'; list = 'List filenames of packages stored in the cache.'; remove = 'Remove one or more package from the cache.'; purge = 'Remove all items from the cache.' } }
         'config' { [ordered]@{ list = 'List the active configuration.'; edit = 'Edit the configuration file in an editor.'; get = 'Get the value associated with command.option.'; set = 'Set the command.option=value.'; unset = 'Unset the value associated with command.option.'; debug = 'List the configuration files and values defined under them.' } }
+        'index' { [ordered]@{ versions = 'Show the available versions of a package.' } }
         default { [ordered]@{} }
     }
 
@@ -601,13 +602,20 @@ function Complete-Pip {
     $help = $root
     $operands = [System.Collections.Generic.List[string]]::new()
     $pending = $null
+    # A '--' that is not an option's value ends option parsing: later words are operands.
+    $terminated = $false
     foreach ($token in $tokens) {
         if ($pending) {
             $pending = $null
             continue
         }
 
-        if ($token.StartsWith('-') -and $token.Length -gt 1) {
+        if (-not $terminated -and $token -eq '--') {
+            $terminated = $true
+            continue
+        }
+
+        if (-not $terminated -and $token.StartsWith('-') -and $token.Length -gt 1) {
             $option = Resolve-PipOption -Help $help -Token $token
             $attached = $token.Contains('=') -or (-not $token.StartsWith('--') -and $token.Length -gt 2)
             if ($option -and $option.Metavar -and -not $attached) {
@@ -648,7 +656,7 @@ function Complete-Pip {
         return
     }
 
-    if ($word -match '^(--[A-Za-z0-9][A-Za-z0-9-]*)=(.*)$') {
+    if (-not $terminated -and $word -match '^(--[A-Za-z0-9][A-Za-z0-9-]*)=(.*)$') {
         $optionName = $Matches[1]
         $valuePrefix = $Matches[2]
         $option = Resolve-PipOption -Help $help -Token $optionName
@@ -678,7 +686,7 @@ function Complete-Pip {
         $option.Names | ForEach-Object { New-PipItem $_ $option.Description }
     })
 
-    if ($word.StartsWith('-')) {
+    if (-not $terminated -and $word.StartsWith('-')) {
         New-PipCompletionResults -Items $optionItems -Word $word -QuoteChar $quoteChar -ResultType ParameterName -CaseSensitive
         return
     }
@@ -732,7 +740,7 @@ function Complete-Pip {
         return
     }
 
-    if ([string]::IsNullOrEmpty($word)) {
+    if (-not $terminated -and [string]::IsNullOrEmpty($word)) {
         New-PipCompletionResults -Items $optionItems -Word $word -QuoteChar $quoteChar -ResultType ParameterName -CaseSensitive
     }
 }
