@@ -634,7 +634,7 @@ function Get-ChocoCachedLines {
 
 function Get-ChocoLocalPackages {
     $items = New-Object System.Collections.Generic.List[object]
-    foreach ($line in @(Get-ChocoCachedLines -Kind 'packages' -Arguments @('list', '--local-only', '--limit-output', '--no-color'))) {
+    foreach ($line in @(Get-ChocoCachedLines -Kind 'packages' -Arguments @('list', '--limit-output', '--no-color'))) {
         $fields = @($line -split '\|')
         if ($fields.Count -lt 2 -or $fields[0] -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$' -or [string]::IsNullOrWhiteSpace($fields[1])) {
             continue
@@ -1188,6 +1188,10 @@ function Get-ChocoOptionSuggestions {
         foreach ($name in @($spec.Names)) {
             $candidateNames = if ($Prefix.StartsWith('/')) {
                 @('/' + $name.TrimStart('-', '/'))
+            } elseif ($Prefix -match '^-[^-/]{2,}') {
+                # Two or more characters after one dash can only be a long name in
+                # single-dash style (-source), which Chocolatey accepts like --source.
+                @('-' + $name.TrimStart('-', '/'))
             } else {
                 @($name)
             }
