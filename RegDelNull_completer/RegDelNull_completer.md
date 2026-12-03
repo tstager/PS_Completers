@@ -56,6 +56,8 @@ Reading names from the parent key rather than opening every child has three cons
 - key names containing a forward slash survive intact, so `HKCR\MAPI/Folder` and `HKCR\IE.text/html` are reachable and `HKCR\Folder` is no longer offered twice.
 - a large hive costs one call. The typed leaf is filtered before sorting, the result count is capped at 300, and each parent's name list is cached for the session, so `HKCR\` answers in about 140 ms instead of enumerating 6050 keys.
 
+A key path is inserted as one literal argument: bare when every character is inert, otherwise in the quote the user typed (single by default) with that quote style's special characters escaped, typographic quotes included. The word under the cursor is read as PowerShell reads it, without evaluating it, so an accepted `'HKCU\It''s\'` or ``"HKCU\a`$b\"`` keeps completing its subkeys.
+
 Switch names are added to the path slot only when the word under the cursor is empty, so a partial path such as `HKLM\Soft` completes to the single real match rather than a five-item menu.
 
 ### Switch completion

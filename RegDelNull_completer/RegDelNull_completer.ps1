@@ -78,47 +78,78 @@ function Remove-RegDelNullOuterQuotes {
     $Value.Trim([char[]]@([char]34, [char]39))
 }
 
-function ConvertTo-RegDelNullQuotedValue {
+function ConvertTo-RegDelNullLiteral {
+    # Renders a registry path as one literal PowerShell argument: bare when every character
+    # is inert and no quote was typed, otherwise in the typed quote style (single by default)
+    # with that style's special characters escaped, so a key named 'a $b' or 'x;y' stays data.
     param(
         [string]$Value,
-        [bool]$AlwaysQuote = $false
+        [string]$Quote
     )
 
-    if ([string]::IsNullOrWhiteSpace($Value)) {
-        return $Value
+    if ([string]::IsNullOrEmpty($Quote)) {
+        if ($Value -match '^[\w.\\/:+=-]+$') {
+            return $Value
+        }
+
+        $Quote = "'"
     }
 
-    if (($AlwaysQuote -or $Value -match '\s') -and -not ($Value.StartsWith('"') -and $Value.EndsWith('"'))) {
-        $escaped = $Value.Replace('`', '``').Replace('"', '`"')
-        return '"' + $escaped + '"'
+    if ($Quote -eq "'") {
+        $singleQuoteClass = "['" + [char]0x2018 + '-' + [char]0x201B + ']'
+        return $Quote + ($Value -replace $singleQuoteClass, '$0$0') + $Quote
     }
 
-    $Value
+    $doubleQuoteClass = '["`$' + [char]0x201C + '-' + [char]0x201E + ']'
+    $Quote + ($Value -replace $doubleQuoteClass, '`$0') + $Quote
 }
 
 function Get-RegDelNullCurrentToken {
+    # The active word is the command element under the cursor, sliced at the cursor, so a
+    # space or doubled quote inside a quoted key ('HKCU\It''s\) stays part of that word.
     param(
-        [string]$Line,
-        [int]$CursorPosition,
-        [string]$Fallback
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
     )
 
-    if ([string]::IsNullOrWhiteSpace($Line)) {
-        return $Fallback
+    foreach ($element in $CommandAst.CommandElements | Select-Object -Skip 1) {
+        if ($element.Extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $element.Extent.EndOffset) {
+            return $element.Extent.Text.Substring(0, $CursorPosition - $element.Extent.StartOffset)
+        }
     }
 
-    $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
-    $prefix = $Line.Substring(0, $safeCursor)
-    if ($prefix -match '\s$') {
-        return ''
+    ''
+}
+
+function ConvertFrom-RegDelNullTypedWord {
+    # The value and quote style of a typed word, read by the PowerShell tokenizer in argument
+    # mode: quotes dropped and escapes undone ('It''s', "a`$b"), nothing evaluated. Quote is
+    # "'" or '"' by class (typographic quotes included), or '' for a bare word. Value is $null
+    # for a word with a variable or subexpression, which has no constant value.
+    param([string]$Word)
+
+    $quoteChars = "'" + '"' + [char]0x2018 + '-' + [char]0x201E
+    $quote = ''
+    if ($Word -match ('^[' + $quoteChars + ']')) {
+        $quote = if ($Word[0] -eq [char]34 -or $Word[0] -ge [char]0x201C) { '"' } else { "'" }
     }
 
-    $parts = @([regex]::Matches($prefix, '"[^"]*"?|''[^'']*''?|\S+') | ForEach-Object { $_.Value })
-    if ($parts.Count -gt 0) {
-        return $parts[-1]
+    if ($Word -notmatch ('[' + $quoteChars + '`$]')) {
+        return [pscustomobject]@{ Value = $Word; Quote = $quote }
     }
 
-    $Fallback
+    $tokens = $null
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput('x ' + $Word, [ref]$tokens, [ref]$parseErrors)
+    $token = $tokens[1]
+    $value = $null
+    if ($tokens[2].Kind -eq [System.Management.Automation.Language.TokenKind]::EndOfInput -and
+        $token -is [System.Management.Automation.Language.StringToken] -and
+        -not ($token -is [System.Management.Automation.Language.StringExpandableToken] -and $token.NestedTokens)) {
+        $value = $token.Value
+    }
+
+    [pscustomobject]@{ Value = $value; Quote = $quote }
 }
 
 function Get-RegDelNullArgumentTokens {
@@ -229,10 +260,13 @@ function Get-RegDelNullRootSuggestions {
 }
 
 function Get-RegDelNullRegistryPathCompletions {
-    param([string]$CurrentValue)
+    # $CurrentValue is the decoded typed path; $TypedQuote is its quote style ('' when bare).
+    param(
+        [string]$CurrentValue,
+        [string]$TypedQuote
+    )
 
-    $cleanCurrent = Remove-RegDelNullOuterQuotes -Value $CurrentValue
-    $alwaysQuote = -not [string]::IsNullOrEmpty($CurrentValue) -and ($CurrentValue.StartsWith('"') -or $CurrentValue.StartsWith("'"))
+    $cleanCurrent = $CurrentValue
 
     if ([string]::IsNullOrWhiteSpace($cleanCurrent)) {
         return @(Get-RegDelNullRootSuggestions -CurrentValue '')
@@ -289,7 +323,7 @@ function Get-RegDelNullRegistryPathCompletions {
             $displayRoot + '\' + $prefixPath + '\' + $childName + '\'
         }
 
-        $quoted = ConvertTo-RegDelNullQuotedValue -Value $candidate -AlwaysQuote $alwaysQuote
+        $quoted = ConvertTo-RegDelNullLiteral -Value $candidate -Quote $TypedQuote
         New-RegDelNullCompletionResult -CompletionText $quoted -ListItemText $candidate -ResultType 'ParameterValue' -ToolTip ('Registry path to scan for embedded nulls: ' + $candidate.TrimEnd('\'))
     }
 }
@@ -320,11 +354,8 @@ function Complete-RegDelNull {
         [int]$cursorPosition
     )
 
-    $currentWord = if ($cursorPosition -gt $commandAst.Extent.EndOffset) {
-        ''
-    } else {
-        Get-RegDelNullCurrentToken -Line $commandAst.ToString() -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
-    }
+    $currentWord = Get-RegDelNullCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $typed = ConvertFrom-RegDelNullTypedWord -Word $currentWord
 
     $usedSwitches = @{}
     $pathProvided = $false
@@ -360,9 +391,11 @@ function Complete-RegDelNull {
 
     if (-not $pathProvided) {
         $results = @()
-        $results += @(Get-RegDelNullRegistryPathCompletions -CurrentValue $currentWord)
-        if ([string]::IsNullOrEmpty((Remove-RegDelNullOuterQuotes -Value $currentWord))) {
-            $results += @(Get-RegDelNullSwitchCompletions -CurrentWord '' -UsedSwitches $usedSwitches)
+        if ($null -ne $typed.Value) {
+            $results += @(Get-RegDelNullRegistryPathCompletions -CurrentValue $typed.Value -TypedQuote $typed.Quote)
+            if ($typed.Value.Length -eq 0) {
+                $results += @(Get-RegDelNullSwitchCompletions -CurrentWord '' -UsedSwitches $usedSwitches)
+            }
         }
 
         if ($results.Count -gt 0) {
