@@ -240,6 +240,8 @@ function Get-UvParsedHelpData {
     $metavarByOption = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
     $positionalValues = New-Object System.Collections.Generic.List[string]
     $positionalKey = $null
+    # The option names declared on one row (`-m, --mode`); their values are shared below.
+    $aliasGroups = New-Object System.Collections.Generic.List[object]
     $section = ''
     $currentOption = $null
     $collectingValuesFor = $null
@@ -329,6 +331,9 @@ function Get-UvParsedHelpData {
                 }
 
                 $currentOption = Get-UvCanonicalOption -Tokens $tokens
+                if ($tokens.Count -gt 1) {
+                    [void]$aliasGroups.Add($tokens)
+                }
 
                 # A metavariable after the option names marks a value-bearing
                 # option; its absence marks a switch. The leading name decides
@@ -366,6 +371,21 @@ function Get-UvParsedHelpData {
             [void]$positionalValues.Add($value)
         }
         [void]$valuesByOption.Remove('<positional>')
+    }
+
+    # Values are collected under the row's long name; every name on that row takes the same
+    # values, so `-m` completes like `--mode`. Keys stay ordinal, so -m and -M never mix.
+    foreach ($group in $aliasGroups) {
+        $canonical = Get-UvCanonicalOption -Tokens $group
+        if (-not $valuesByOption.ContainsKey($canonical)) {
+            continue
+        }
+
+        foreach ($alias in $group) {
+            if (-not $valuesByOption.ContainsKey($alias)) {
+                $valuesByOption[$alias] = $valuesByOption[$canonical]
+            }
+        }
     }
 
     @{
@@ -1128,11 +1148,19 @@ function Get-UvEffectiveWordToComplete {
         [int]$CursorPosition
     )
 
-    if (-not [string]::IsNullOrEmpty($WordToComplete)) {
+    if ($CommandAst.CommandElements.Count -eq 0) {
         return $WordToComplete
     }
 
-    if ($CommandAst.CommandElements.Count -eq 0) {
+    # With the cursor inside a word the engine passes the whole word; only the text left of
+    # the cursor is the prefix being completed (`--off|bad` completes `--off`).
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.StartOffset -lt $CursorPosition -and $CursorPosition -lt $element.Extent.EndOffset) {
+            return $element.Extent.Text.Substring(0, $CursorPosition - $element.Extent.StartOffset)
+        }
+    }
+
+    if (-not [string]::IsNullOrEmpty($WordToComplete)) {
         return $WordToComplete
     }
 
@@ -1216,6 +1244,13 @@ function Complete-Uv {
         -SupportsHelpCommand ($sourceName -ne 'uvx')
     $path = $context.Path
     $previousToken = $context.PreviousToken
+
+    # `uv run`, `uv tool run` and uvx pass everything after their first operand (the child
+    # command or script) to that child, so uv's own options and values stop there.
+    if ($context.OperandSeen -and (Get-UvCacheKey -Path $path) -in 'run', 'tool run') {
+        return @()
+    }
+
     $pathData = Get-UvPathData -SourceName $sourceName -Path $path
     $assignmentContext = Get-UvOptionAssignmentContext -WordToComplete $effectiveWordToComplete
 
@@ -1238,17 +1273,27 @@ function Complete-Uv {
         if ($valueKind -eq 'value') {
             $values = @(Get-UvOptionValues -SourceName $sourceName -Path $path -Option $previousToken)
             if ($values.Count -eq 0) {
+                # Free text: `<label>` is only the menu label. Accepting it keeps the typed
+                # word unchanged, or inserts an empty quoted argument to edit.
                 $metavar = Get-UvOptionMetavar -SourceName $sourceName -Path $path -Option $previousToken
-                $values = @('<' + $metavar.ToLowerInvariant() + '>')
+                $label = '<' + $metavar.ToLowerInvariant() + '>'
+                $typedWord = "''"
+                foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+                    if ($element.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $element.Extent.EndOffset) {
+                        $typedWord = $element.Extent.Text
+                    }
+                }
+
+                return [System.Management.Automation.CompletionResult]::new($typedWord, $label, [System.Management.Automation.CompletionResultType]::ParameterValue, ('{0} {1}' -f $previousToken, $metavar))
             }
 
-            New-UvCompletionResults -Items $values -ResultType ([System.Management.Automation.CompletionResultType]::ParameterValue) -WordToComplete $wordToComplete -Tooltips @{}
+            New-UvCompletionResults -Items $values -ResultType ([System.Management.Automation.CompletionResultType]::ParameterValue) -WordToComplete $effectiveWordToComplete -Tooltips @{}
             return
         }
     }
 
     if ($context.HelpMode) {
-        New-UvCompletionResults -Items $pathData.Commands -ResultType ([System.Management.Automation.CompletionResultType]::ParameterValue) -WordToComplete $wordToComplete -Tooltips $pathData.CommandDescriptions
+        New-UvCompletionResults -Items $pathData.Commands -ResultType ([System.Management.Automation.CompletionResultType]::ParameterValue) -WordToComplete $effectiveWordToComplete -Tooltips $pathData.CommandDescriptions
         return
     }
 
