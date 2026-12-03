@@ -472,11 +472,19 @@ function Get-GrokCommandTokens {
     }
 
     # Only elements that end strictly before the cursor precede the current
-    # word; the element the cursor touches is the word being completed.
+    # word; the element the cursor touches is the word being completed. Each
+    # settled word is read as the value grok receives: quotes and backtick
+    # escapes are decoded, nothing is evaluated.
     $tokens = New-Object System.Collections.Generic.List[string]
     foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
         if ($element.Extent.EndOffset -lt $CursorPosition) {
-            [void]$tokens.Add($element.Extent.Text.Trim())
+            if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                [void]$tokens.Add($element.Value)
+            } elseif ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and @($element.NestedExpressions).Count -eq 0) {
+                [void]$tokens.Add($element.Value)
+            } else {
+                [void]$tokens.Add($element.Extent.Text.Trim())
+            }
         }
     }
 
@@ -631,7 +639,26 @@ function Complete-GrokOptionValue {
             }
         }
         default {
-            [void]$results.Add((New-GrokCompletionResult -CompletionText ($Prefix + '<value>') -ListItemText '<value>' -ResultType 'ParameterValue' -ToolTip $OptionSpec.Description))
+            # Free text: `<value>` is only the menu label. Accepting it keeps the
+            # typed text as one literal argument, or inserts an empty quoted one.
+            # A bare word with backtick escapes is read as PowerShell reads it
+            # (a`;b is a;b); nothing is evaluated.
+            $typedValue = $ValueText
+            if (-not $QuoteChar -and $typedValue.Contains('`')) {
+                $command = [System.Management.Automation.Language.Parser]::ParseInput("grok $typedValue", [ref]$null, [ref]$null).Find(
+                    { $args[0] -is [System.Management.Automation.Language.CommandAst] }, $false)
+                if ($command -and $command.CommandElements.Count -eq 2 -and $command.CommandElements[1].Extent.Text -ceq $typedValue) {
+                    $element = $command.CommandElements[1]
+                    if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+                        ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and @($element.NestedExpressions).Count -eq 0)) {
+                        $typedValue = $element.Value
+                    }
+                }
+            }
+
+            $textQuote = if (-not $QuoteChar -and -not $typedValue) { "'" } else { $QuoteChar }
+            $literal = ConvertTo-GrokQuotedValue -Value $typedValue -QuoteChar $textQuote
+            [void]$results.Add((New-GrokCompletionResult -CompletionText ($Prefix + $literal) -ListItemText '<value>' -ResultType 'ParameterValue' -ToolTip $OptionSpec.Description))
         }
     }
 
@@ -661,6 +688,7 @@ function Complete-Grok {
     $positionalCount = 0
     $descending = $true
     $pendingOption = $null
+    $terminated = $false
 
     foreach ($token in $tokensBeforeCurrent) {
         if ($null -ne $pendingOption) {
@@ -668,7 +696,14 @@ function Complete-Grok {
             continue
         }
 
-        if ($token.StartsWith('-') -and $token.Length -gt 1) {
+        if (-not $terminated -and $token -ceq '--') {
+            # A settled `--` ends option parsing: every later word is an operand.
+            $terminated = $true
+            $descending = $false
+            continue
+        }
+
+        if (-not $terminated -and $token.StartsWith('-') -and $token.Length -gt 1) {
             if ($token.Contains('=')) {
                 continue
             }
@@ -696,7 +731,7 @@ function Complete-Grok {
         return Complete-GrokOptionValue -OptionSpec $pendingOption -ValueText $currentToken -QuoteChar $quoteChar
     }
 
-    if ($currentToken -match '^(--?[A-Za-z0-9][A-Za-z0-9-]*)=(.*)$') {
+    if (-not $terminated -and $currentToken -match '^(--?[A-Za-z0-9][A-Za-z0-9-]*)=(.*)$') {
         $optionName = $Matches[1]
         $valueQuote, $valueText = Split-GrokQuotedWord -Word $Matches[2]
         $spec = Get-GrokOptionSpec -Catalog $activeCatalog -OptionName $optionName
@@ -727,6 +762,10 @@ function Complete-Grok {
 
             return (ConvertTo-GrokArray -Value $results)
         }
+    }
+
+    if ($terminated) {
+        return @()
     }
 
     if ($currentToken.StartsWith('-')) {
