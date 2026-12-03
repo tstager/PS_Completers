@@ -39,6 +39,8 @@ At completion time it inspects the current command line, determines:
   - a switch value entered inline (7-Zip only accepts a value attached to its switch, as in `-tzip` or `-oC:\out`, so no space-separated value form is offered)
   - an operand, which for every 7-Zip command is the archive name followed by file names
 
+Earlier words are read by their decoded value, so a quoted command (`'a'`) or terminator (`"--"`) routes like the bare word; the current word keeps its typed text for the replacement. A word glued to a closing quote (`'a'zf`) is a separate argument to PowerShell, and no candidate can be inserted there without changing how the line parses, so it is echoed unchanged; type a space after the quote to complete it.
+
 ## Key completion behaviors / supported values
 
 - Before a command is chosen, it offers:

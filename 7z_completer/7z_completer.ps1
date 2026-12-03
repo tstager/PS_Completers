@@ -538,6 +538,30 @@ function Get-SevenZipReplacementStart {
     $CursorPosition
 }
 
+function Test-SevenZipWordAfterQuote {
+    # True when PowerShell's token under the cursor starts where a quoted string ends ('a'zf).
+    # PowerShell passes that word as a separate argument glued to the quote, and a candidate
+    # led by '.' ('.\zfile.txt') would turn the pair into member access on the string.
+    param(
+        [string]$Line,
+        [int]$CursorPosition
+    )
+
+    $parseTokens = $null
+    $parseErrors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseInput($Line, [ref]$parseTokens, [ref]$parseErrors)
+    for ($index = 1; $index -lt $parseTokens.Count; $index++) {
+        $extent = $parseTokens[$index].Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            $previous = $parseTokens[$index - 1]
+            return $previous.Extent.EndOffset -eq $extent.StartOffset -and
+                $previous.Kind -in @([System.Management.Automation.Language.TokenKind]::StringLiteral, [System.Management.Automation.Language.TokenKind]::StringExpandable)
+        }
+    }
+
+    $false
+}
+
 function Test-SevenZipHasOptionTerminator {
     param([string[]]$TokensBeforeCurrent)
 
@@ -1040,7 +1064,18 @@ function Complete-SevenZip {
     $line = $commandAst.Extent.Text
     $relativeCursor = $cursorPosition - $commandAst.Extent.StartOffset
     $lineTokens = Get-SevenZipLineTokens -Line $line -CursorPosition $relativeCursor
-    $tokensBeforeCurrent = @($lineTokens.Before | Select-Object -Skip 1)
+
+    # No candidate fits a word glued to a closing quote without changing how the line parses;
+    # echo it so PowerShell's own file completion does not glue a path onto the string either.
+    if (-not $lineTokens.AfterWhitespace -and (Test-SevenZipWordAfterQuote -Line $line -CursorPosition $relativeCursor)) {
+        $replacementStart = Get-SevenZipReplacementStart -Line $line -CursorPosition $relativeCursor
+        $typedText = $line.Substring($replacementStart, $relativeCursor - $replacementStart)
+        return [System.Management.Automation.CompletionResult]::new($typedText, $typedText, 'ParameterValue', 'Separate this word from the quoted text with a space to complete it.')
+    }
+
+    # Settled words route by their decoded value ('a' and "--" are the command a and the
+    # terminator); the current word keeps its raw text for the replacement span.
+    $tokensBeforeCurrent = @($lineTokens.Before | Select-Object -Skip 1 | ForEach-Object { ConvertFrom-SevenZipTypedWord -Value $_ })
     $currentWord = if ($lineTokens.AfterWhitespace) {
         ''
     } elseif (-not [string]::IsNullOrEmpty($lineTokens.Current)) {
