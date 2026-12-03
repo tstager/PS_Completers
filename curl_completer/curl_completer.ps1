@@ -727,17 +727,22 @@ function Get-CurlVariableValueResults {
     }
 
     $results = New-Object System.Collections.Generic.List[object]
-    if ([string]::IsNullOrWhiteSpace($typedValue) -or '%' -like ([System.Management.Automation.WildcardPattern]::Escape($typedValue) + '*')) {
+    $typedIsEnvName = $false
+    if ([string]::IsNullOrWhiteSpace($value) -or $value.StartsWith('%')) {
         foreach ($envName in (Get-ChildItem Env: | Select-Object -ExpandProperty Name | Sort-Object -Unique)) {
             $candidate = "%$envName"
-            if ($candidate -like ([System.Management.Automation.WildcardPattern]::Escape($typedValue) + '*')) {
-                [void]$results.Add((New-CurlCompletionResult -CompletionText ($Prefix + $candidate) -ResultType 'ParameterValue' -ToolTip 'Import environment variable into a curl variable.'))
+            if ($candidate -like ([System.Management.Automation.WildcardPattern]::Escape($value) + '*')) {
+                $typedIsEnvName = $typedIsEnvName -or $candidate -eq $value
+                # A name such as 'ProgramFiles(x86)' must be quoted, or PowerShell reads '(x86)' as a subexpression.
+                [void]$results.Add((New-CurlCompletionResult -CompletionText ($Prefix + (ConvertTo-CurlQuotedArgument -Value $candidate -Quote $quote)) -ListItemText $candidate -ResultType 'ParameterValue' -ToolTip 'Import environment variable into a curl variable.'))
             }
         }
     }
 
-    foreach ($item in @(New-CurlLiteralValueResults -CurrentValue $typedValue -Placeholder 'name=text' -ToolTip $ToolTip -Prefix $Prefix)) {
-        [void]$results.Add($item)
+    if (-not $typedIsEnvName) {
+        foreach ($item in @(New-CurlLiteralValueResults -CurrentValue $typedValue -Placeholder 'name=text' -ToolTip $ToolTip -Prefix $Prefix)) {
+            [void]$results.Add($item)
+        }
     }
 
     if ([string]::IsNullOrWhiteSpace($typedValue) -or 'name@file' -like ([System.Management.Automation.WildcardPattern]::Escape($typedValue) + '*')) {
@@ -916,11 +921,14 @@ function Get-CurlValueCompletions {
     }
 }
 
-function Get-CurlPendingOption {
+function Get-CurlArgumentState {
+    # The option still waiting for its value, and whether a '--' that is not such a value
+    # has ended curl's options (every later word is then a URL).
     param([string[]]$TokensBeforeCurrent)
 
     Initialize-CurlCompletionCatalog
     $pendingOption = $null
+    $endOfOptions = $false
 
     foreach ($token in @($TokensBeforeCurrent)) {
         $cleanToken = Remove-CurlOuterQuotes -Value $token
@@ -933,6 +941,11 @@ function Get-CurlPendingOption {
             continue
         }
 
+        if ($cleanToken -eq '--') {
+            $endOfOptions = $true
+            break
+        }
+
         if ($cleanToken -match '^(--[^=]+)=') {
             continue
         }
@@ -943,7 +956,10 @@ function Get-CurlPendingOption {
         }
     }
 
-    $pendingOption
+    [pscustomobject]@{
+        PendingOption = $pendingOption
+        EndOfOptions  = $endOfOptions
+    }
 }
 
 function Get-CurlOptionCompletions {
@@ -988,6 +1004,10 @@ Register-ArgumentCompleter -Native -CommandName 'curl', 'curl.exe' -ScriptBlock 
 
     $currentToken = Get-CurlCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -Fallback $wordToComplete
     $tokensBeforeCurrent = Get-CurlArgumentTokens -CommandAst $commandAst -CursorPosition $cursorPosition
+    $argumentState = Get-CurlArgumentState -TokensBeforeCurrent $tokensBeforeCurrent
+    if ($argumentState.EndOfOptions) {
+        return @(Get-CurlPositionalCompletions -CurrentWord $wordToComplete)
+    }
 
     if ($currentToken -match '^(--[^=]+)=(.*)$') {
         $optionName = $matches[1]
@@ -1002,13 +1022,13 @@ Register-ArgumentCompleter -Native -CommandName 'curl', 'curl.exe' -ScriptBlock 
     if ($atWord) {
         # A split-off '@' is part of the value being typed, not a value of its own.
         $atTokens = if ($atWord.SplitAt) { @($tokensBeforeCurrent | Select-Object -First (@($tokensBeforeCurrent).Count - 1)) } else { $tokensBeforeCurrent }
-        $atOption = Get-CurlPendingOption -TokensBeforeCurrent $atTokens
+        $atOption = (Get-CurlArgumentState -TokensBeforeCurrent $atTokens).PendingOption
         if ($atOption -and $atOption.ValueKind -in 'DataValue', 'HeaderOrFile') {
             return @(Get-CurlValueCompletions -OptionSpec $atOption -CurrentValue $atWord.Value -Quote $atWord.Quote -SplitAt:$atWord.SplitAt)
         }
     }
 
-    $pendingOption = Get-CurlPendingOption -TokensBeforeCurrent $tokensBeforeCurrent
+    $pendingOption = $argumentState.PendingOption
     if ($pendingOption) {
         return @(Get-CurlValueCompletions -OptionSpec $pendingOption -CurrentValue $currentToken)
     }

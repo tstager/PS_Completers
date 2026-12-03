@@ -29,6 +29,10 @@ Register-ArgumentCompleter -Native -CommandName 'curl', 'curl.exe' -ScriptBlock 
 
     $currentToken = Get-CurlCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -Fallback $wordToComplete
     $tokensBeforeCurrent = Get-CurlArgumentTokens -CommandAst $commandAst -CursorPosition $cursorPosition
+    $argumentState = Get-CurlArgumentState -TokensBeforeCurrent $tokensBeforeCurrent
+    if ($argumentState.EndOfOptions) {
+        return @(Get-CurlPositionalCompletions -CurrentWord $wordToComplete)
+    }
 
     if ($currentToken -match '^(--[^=]+)=(.*)$') {
         $optionName = $matches[1]
@@ -43,13 +47,13 @@ Register-ArgumentCompleter -Native -CommandName 'curl', 'curl.exe' -ScriptBlock 
     if ($atWord) {
         # A split-off '@' is part of the value being typed, not a value of its own.
         $atTokens = if ($atWord.SplitAt) { @($tokensBeforeCurrent | Select-Object -First (@($tokensBeforeCurrent).Count - 1)) } else { $tokensBeforeCurrent }
-        $atOption = Get-CurlPendingOption -TokensBeforeCurrent $atTokens
+        $atOption = (Get-CurlArgumentState -TokensBeforeCurrent $atTokens).PendingOption
         if ($atOption -and $atOption.ValueKind -in 'DataValue', 'HeaderOrFile') {
             return @(Get-CurlValueCompletions -OptionSpec $atOption -CurrentValue $atWord.Value -Quote $atWord.Quote -SplitAt:$atWord.SplitAt)
         }
     }
 
-    $pendingOption = Get-CurlPendingOption -TokensBeforeCurrent $tokensBeforeCurrent
+    $pendingOption = $argumentState.PendingOption
     if ($pendingOption) {
         return @(Get-CurlValueCompletions -OptionSpec $pendingOption -CurrentValue $currentToken)
     }
@@ -106,7 +110,12 @@ The completer uses the placeholder text from curl help plus a small static overl
 - complete file paths for options like `--config`, `--output`, `--trace`, `--key`, `--cacert`, and `--output-dir`; a path that PowerShell would split or expand (spaces, `$`, `&`, `;`, `,`, parentheses, braces, backticks, quotes) is single-quoted, or kept in the quote you typed (`'`, `"`, or a typographic quote), and an attached `--output=` value is quoted after the `=` (`--output='a b.txt'`); a typed directory such as `.\` or `../` is kept as typed, and a name starting with a dash completes as `.\-name` so PowerShell does not read it as a parameter
 - treat `-d`, `--data`, `-H`, `--header`, `--proxy-header`, and `--variable` specially when the value uses `@file`-style syntax
 - read a separate `@file` value for `-d`/`-H` and their long forms from the parsed command elements: a leading `@` would start a PowerShell splat, so `'@.\` and `"@.\` complete to whole quoted values in the typed quote style (`'@.\data.json'`), and a bare `@` completes to single-quoted values
+- complete `--variable %NAME` from the environment: a value starting with `%` lists the environment variable names that start with the typed text (`%PAT` offers `%PATH`, and a quoted `'%PAT` offers `'%PATH'`). A name PowerShell would split is quoted (`%Prog` offers `'%ProgramFiles(x86)'`), and a typed name that already matches a variable is not offered a second time
 - emit the documented `<placeholder>` for any other value-taking option, so a value slot never falls back to the option list
+
+### End of options
+
+A `--` that is not an option's value ends curl's options, so every later word is a URL: `curl -- --p` offers no option names and `curl -- --proxy=ht` no attached value. A `--` given as an option's value (`curl -x -- --p`) does not end them.
 
 ### Inline long-option values
 
