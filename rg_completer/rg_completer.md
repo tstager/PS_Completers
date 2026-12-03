@@ -120,7 +120,7 @@ The completer tracks ripgrep's main positional modes:
 
 ### Placeholder-only slots
 
-Free-form slots such as regex patterns, globs, replacements, separators, and preprocessor commands intentionally return placeholders or the typed value instead of generic filesystem completions.
+Free-form slots such as regex patterns, globs, replacements, separators, and preprocessor commands intentionally return placeholders or the typed value instead of generic filesystem completions. A placeholder such as `<pattern>` is menu text only: accepting it inserts an empty quoted value (`''`) to edit, so the accepted line always parses.
 
 ### Quoted paths
 
