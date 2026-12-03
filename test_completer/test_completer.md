@@ -65,13 +65,24 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
   GNU one-line description as its tooltip and the operand kind its value slot expects.
 - Operator matching is case-sensitive, so case-distinct short options such as `-g`/`-G`,
   `-s`/`-S`, `-n`/`-N` and `-o`/`-O` are all offered.
-- The operator preceding the cursor owns its value slot: `-t` offers `0`, `1`, `2` and `<fd>`;
-  `-eq`, `-ne`, `-ge`, `-gt`, `-le` and `-lt` offer `<integer>`; `-n`, `-z`, `=` and `!=` offer
-  `<string>`. FILE operators fall through to path completion.
-- The non-hyphen operators `!`, `=`, `!=`, `(` and `)` are matched as operators before the word
-  is treated as a path. PowerShell parses a bare `(` or `)` as a sub-expression and never calls
-  a native completer for it, so those two are reachable in their quoted form (`test '('`), and
-  the completer echoes the quoted spelling back.
+- The operator that is waiting for its operand owns the slot: `-t` offers `0`, `1` and `2`;
+  `-eq`, `-ne`, `-ge`, `-gt`, `-le` and `-lt` insert `0` as an editable example (listed as
+  `<integer>`); `-n`, `-z`, `=` and `!=` take any STRING, so an empty slot gets nothing. A typed
+  value that matches no listed one is kept as it is, so PowerShell's filename fallback cannot
+  put a file in the slot. A FILE operand goes straight to path completion, so `test -e -`
+  completes `.\-flag` instead of operators. Settled words are read by their role and value: a
+  quoted `'-t'` is the `-t` operator, and in `test -n -t ` the `-t` is the STRING of `-n`, so no
+  descriptors are offered after it. Where only an operator may follow (after a primary such as
+  `test x `, after a complete unary test such as `test -n -t ` or `test -n abc `, or after a
+  leading `-eq`, which test reads as a STRING) no file is offered either: a typed word that
+  matches no operator is kept as it is and an empty position gets nothing. "Nothing" is a null
+  result, which PowerShell 7.7 and later read as "no completions"; older versions still list
+  files there.
+- The word under the cursor is read by its value, so an open quote (`test '-`) still lists the
+  hyphen operators, in the typed quote. The non-hyphen operators `!`, `=`, `!=`, `(` and `)`
+  are matched as operators before the word is treated as a path. PowerShell parses a bare `(`
+  or `)` as a sub-expression and never calls a native completer for it, so those two are
+  reachable in their quoted form (`test '('`), and the completer echoes the quoted spelling back.
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
 - Path candidates are returned as one constant PowerShell argument. A name is left bare only when
   no quote was typed and it holds no whitespace or PowerShell metacharacter (`{ } ( ) ; , | & < >`,
@@ -97,7 +108,7 @@ test '('
 Expected behavior:
 
 - `-` shows every hyphen operator with its GNU description
-- `test -t ` offers the file descriptors `0`, `1`, `2` and `<fd>` instead of filenames
+- `test -t ` offers the file descriptors `0`, `1` and `2` instead of filenames
 - `test -e 'C:\Program Files\` offers `'C:\Program Files\<child>'` completions
 - `test '('` offers the quoted grouping operators
 - the completer remains importable through `Import-CompleterScript`

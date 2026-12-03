@@ -149,24 +149,28 @@ function Get-TestLineState {
     # Words come from the parser, so a quoted word with spaces (even an unterminated
     # one, which runs to the cursor) is one word.
     $currentWord = ''
+    $currentElement = ''
     $operands = @()
     foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
         $extent = $element.Extent
         if ($extent.EndOffset -lt $CursorPosition) {
-            $operands += $extent.Text
+            # A quoted or escaped word counts by the argument test receives ('-t' is -t).
+            $operands += if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $extent.Text }
             continue
         }
 
         if ($extent.StartOffset -lt $CursorPosition) {
             $currentWord = $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
+            $currentElement = $extent.Text
         }
 
         break
     }
 
     [pscustomobject]@{
-        CurrentWord = $currentWord
-        Operands    = $operands
+        CurrentWord    = $currentWord
+        CurrentElement = $currentElement
+        Operands       = $operands
     }
 }
 
@@ -219,34 +223,104 @@ function Get-TestPathCompletions {
     }
 }
 
-function Get-TestOperandValueCompletions {
-    param(
-        [string]$ValueKind,
-        [string]$CurrentWord
-    )
+function Get-TestPendingOperandKind {
+    # The kind of operand the next word must be ('File', 'Fd', 'Integer', 'String'),
+    # 'Operator' when it must be an operator (after a primary or a complete unary test), or
+    # $null when it starts an expression. Settled words are walked by their role, so '-t'
+    # after '-n' is the STRING of -n, not an operator, and the FILE after '-e' is a file even
+    # when it starts with a dash.
+    param([string[]]$Operands)
 
-    $values = switch ($ValueKind) {
-        'Fd' {
-            @(
-                @{ Text = '0'; ToolTip = 'Standard input is opened on a terminal.' }
-                @{ Text = '1'; ToolTip = 'Standard output is opened on a terminal.' }
-                @{ Text = '2'; ToolTip = 'Standard error is opened on a terminal.' }
-                @{ Text = '<fd>'; ToolTip = 'File descriptor number.' }
-            )
-        }
-        'Integer' { @(@{ Text = '<integer>'; ToolTip = 'INTEGER operand.' }) }
-        'String' { @(@{ Text = '<string>'; ToolTip = 'STRING operand.' }) }
-        default { @() }
-    }
-
-    foreach ($value in $values) {
-        if (-not [string]::IsNullOrEmpty($CurrentWord) -and
-            -not $value.Text.StartsWith($CurrentWord, [System.StringComparison]::Ordinal)) {
+    $binary = @('-ef', '-nt', '-ot', '-eq', '-ne', '-ge', '-gt', '-le', '-lt', '=', '!=')
+    $pendingKind = $null
+    $expectPrimary = $true
+    $afterValue = $false
+    foreach ($word in $Operands) {
+        if ($null -ne $pendingKind) {
+            $pendingKind = $null
+            $expectPrimary = $false
+            $afterValue = $false
             continue
         }
 
-        New-TestCompletionResult -CompletionText $value.Text -ListItemText $value.Text -ResultType 'ParameterValue' -ToolTip $value.ToolTip
+        $spec = Get-TestOperatorSpec -Token $word
+        if ($expectPrimary) {
+            if ($word -ceq '!' -or $word -ceq '(') {
+                continue
+            }
+
+            if ($null -ne $spec -and $spec.ValueKind -ne 'Expression' -and $word -cnotin $binary) {
+                $pendingKind = $spec.ValueKind
+                continue
+            }
+
+            $expectPrimary = $false
+            $afterValue = $true
+            continue
+        }
+
+        if ($afterValue -and $word -cin $binary) {
+            $pendingKind = $spec.ValueKind
+            $afterValue = $false
+        } elseif ($word -ceq '-a' -or $word -ceq '-o') {
+            $expectPrimary = $true
+            $afterValue = $false
+        } else {
+            $afterValue = $false
+        }
     }
+
+    if ($null -eq $pendingKind -and -not $expectPrimary) {
+        return 'Operator'
+    }
+
+    $pendingKind
+}
+
+function Get-TestOperandValueCompletions {
+    param(
+        [string]$ValueKind,
+        [string]$CurrentWord,
+        [string]$CurrentElement
+    )
+
+    # Only real values are inserted: the descriptors, and 0 as an editable INTEGER example
+    # (listed as '<integer>'). A STRING has no example, so its empty slot gets nothing.
+    $values = switch ($ValueKind) {
+        'Fd' {
+            @(
+                @{ Text = '0'; List = '0'; ToolTip = 'Standard input is opened on a terminal.' }
+                @{ Text = '1'; List = '1'; ToolTip = 'Standard output is opened on a terminal.' }
+                @{ Text = '2'; List = '2'; ToolTip = 'Standard error is opened on a terminal.' }
+            )
+        }
+        'Integer' { @(@{ Text = '0'; List = '<integer>'; ToolTip = 'INTEGER operand, for example 0.' }) }
+        default { @() }
+    }
+
+    $results = @(
+        foreach ($value in $values) {
+            if ($value.Text.StartsWith($CurrentWord, [System.StringComparison]::Ordinal)) {
+                New-TestCompletionResult -CompletionText $value.Text -ListItemText $value.List -ResultType 'ParameterValue' -ToolTip $value.ToolTip
+            }
+        }
+    )
+    if ($results.Count -gt 0) {
+        return $results
+    }
+
+    # The slot belongs to the operator: a typed word is kept as it is, so PowerShell's
+    # filename fallback cannot offer a file in its place. PowerShell 7.7+ reads a null result
+    # as "no completions"; older versions cannot be stopped at an empty position.
+    if (-not [string]::IsNullOrEmpty($CurrentWord)) {
+        return @(New-TestCompletionResult -CompletionText $CurrentElement -ResultType 'ParameterValue' -ToolTip ($ValueKind.ToUpperInvariant() + ' operand.'))
+    }
+
+    if ($PSVersionTable.PSVersion -ge [version]'7.7') {
+        return $null
+    }
+
+    @()
 }
 
 function Complete-Test {
@@ -260,46 +334,55 @@ function Complete-Test {
     $currentWord = $state.CurrentWord
     $operands = @($state.Operands)
 
-    # An operator that takes a typed (non-path) operand owns the slot after it.
-    if ($operands.Count -gt 0) {
-        $previous = Get-TestOperatorSpec -Token $operands[-1]
-        if ($null -ne $previous -and $previous.ValueKind -in @('Fd', 'Integer', 'String')) {
-            return @(Get-TestOperandValueCompletions -ValueKind $previous.ValueKind -CurrentWord $currentWord)
+    # An operator that takes an operand owns the slot after it: a FILE goes straight to path
+    # completion (a dash-leading name included), the other kinds to their values.
+    $pendingKind = Get-TestPendingOperandKind -Operands $operands
+    if ($pendingKind -ceq 'File') {
+        return Get-TestPathCompletions -InputPath $currentWord
+    }
+
+    if ($null -ne $pendingKind -and $pendingKind -cne 'Operator') {
+        return Get-TestOperandValueCompletions -ValueKind $pendingKind -CurrentWord $currentWord -CurrentElement $state.CurrentElement
+    }
+
+    # The word is read by its value, so an open quote ('-) still starts an operator. '!', '=',
+    # '!=', '(' and ')' are operators too, and never start with '-'. '(' and ')' only reach a
+    # native completer in their quoted form, because PowerShell parses a bare parenthesis as
+    # a sub-expression, so the typed quote is kept.
+    $bareWord = ConvertFrom-TestTypedWord -Value $currentWord
+    if (-not [string]::IsNullOrEmpty($bareWord)) {
+        $quoteChar = if ($currentWord -match '^[''"\u2018-\u201E]') { $currentWord.Substring(0, 1) } else { '' }
+        $dashWord = $bareWord.StartsWith('-')
+        $operatorMatches = @(
+            foreach ($spec in Get-TestOperatorCatalog) {
+                if ($spec.Token.StartsWith('-') -ne $dashWord) { continue }
+                if (-not $spec.Token.StartsWith($bareWord, [System.StringComparison]::Ordinal)) { continue }
+                $text = if ($dashWord -and -not $quoteChar) { $spec.Token } else { ConvertTo-TestQuotedValue -Value $spec.Token -QuoteChar $quoteChar }
+                New-TestCompletionResult -CompletionText $text -ListItemText $spec.Token -ResultType 'ParameterName' -ToolTip $spec.Description
+            }
+        )
+        if ($operatorMatches.Count -gt 0 -or ($dashWord -and $pendingKind -cne 'Operator')) {
+            return $operatorMatches
         }
+    }
+
+    # After a primary or a complete unary test only an operator may follow, never a file: a
+    # typed word is kept as it is, and an empty slot gets a null result (no completions on
+    # PowerShell 7.7+) instead of the filename fallback.
+    if ($pendingKind -ceq 'Operator') {
+        if (-not [string]::IsNullOrEmpty($currentWord)) {
+            return @(New-TestCompletionResult -CompletionText $state.CurrentElement -ResultType 'ParameterValue' -ToolTip 'An operator is expected here.')
+        }
+
+        if ($PSVersionTable.PSVersion -ge [version]'7.7') {
+            return $null
+        }
+
+        return @()
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
         return @()
-    }
-
-    if ($currentWord.StartsWith('-')) {
-        return @(
-            foreach ($spec in Get-TestOperatorCatalog) {
-                if ($spec.Token.StartsWith('-') -and $spec.Token.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
-                    New-TestCompletionResult -CompletionText $spec.Token -ListItemText $spec.Token -ResultType 'ParameterName' -ToolTip $spec.Description
-                }
-            }
-        )
-    }
-
-    # '!', '=', '!=', '(' and ')' are operators too, and never start with '-'.
-    # '(' and ')' only reach a native completer in their quoted form, because
-    # PowerShell parses a bare parenthesis as a sub-expression, so the quoted
-    # spelling is echoed back when the typed word is quoted.
-    $bareWord = ConvertFrom-TestTypedWord -Value $currentWord
-    if (-not [string]::IsNullOrEmpty($bareWord)) {
-        $quoteChar = if ($currentWord -match '^[''"\u2018-\u201E]') { $currentWord.Substring(0, 1) } else { '' }
-        $operatorMatches = @(
-            foreach ($spec in Get-TestOperatorCatalog) {
-                if ($spec.Token.StartsWith('-')) { continue }
-                if (-not $spec.Token.StartsWith($bareWord, [System.StringComparison]::Ordinal)) { continue }
-                $text = ConvertTo-TestQuotedValue -Value $spec.Token -QuoteChar $quoteChar
-                New-TestCompletionResult -CompletionText $text -ListItemText $spec.Token -ResultType 'ParameterName' -ToolTip $spec.Description
-            }
-        )
-        if ($operatorMatches.Count -gt 0) {
-            return $operatorMatches
-        }
     }
 
     Get-TestPathCompletions -InputPath $currentWord
