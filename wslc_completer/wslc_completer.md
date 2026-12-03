@@ -26,7 +26,7 @@ Register-ArgumentCompleter -Native -CommandName @('wslc', 'wslc.exe') -ScriptBlo
 - Short alias chains such as `-dp` and `-qn` are read letter by letter. wslc lets only the last alias in a chain take a value, so `wslc run -dp ` completes the `-p` value, `-dp 8080:80` uses up the next word, and `-dp=` completes as `-dp=<host:container>`. wslc rejects `-n1` (a value glued to the alias), so that form is not completed.
 - TakesValue is inferred from each command's own description, so `build --pull` stays a flag while `run --pull` takes a policy. `--since`, `--until`, `--password`, `--username`, `--type`, `--gateway` and `--label` always take a value, because some of their descriptions read like flags.
 - Operand kinds come from the `Usage:` names, refined by `Arguments:` descriptions: `container cp <source> <target>` is described as a path and gets filesystem completion, while `tag <source> <target>` stays an image.
-- `run`, `create`, `exec` and `system session run` stop parsing options at the first operand. After the image or container, everything belongs to the container command, so no wslc options are offered there.
+- `run`, `create`, `exec` and `system session run` stop parsing options at the first operand. After the image or container, everything belongs to the container command, so no wslc options are offered there. A `<command>` in a `Usage:` line is read as that child-command tail, optional or not, except on a page with a `Commands:` section, where it selects a subcommand.
 
 ## Dynamic names
 
@@ -40,9 +40,13 @@ Read-only queries:
 
 The object lists start their target session when it is not running, which takes about 2 seconds. `system session list` does not. So an object list runs only when the session it will target is running: the `--session` named on the line, or else the default session `wslc-cli-<user>` (`wslc-cli-admin-<user>` when elevated). Another running session does not count. A named session is passed on to the query. Otherwise the slot gets its placeholder and no session is started.
 
+The running check is a fresh `system session list` (about 40 ms), never the 8 second session-name cache, so a session that stopped since that cache was filled is not started and its cached names are not offered. It runs once per Tab in an object-list slot, before a cached list is served or a new one runs, and one check serves every kind the slot lists (`inspect` lists four). When the session is not running, or the check fails or hits its 3 second timeout, the slot gets its placeholder and no check or object list runs for that session for 4 seconds, so a hung check stalls one Tab, not every Tab. wslc has no object list that leaves a stopped session alone, so a session that stops in the few milliseconds between the check and the list can still be started.
+
 Object lists are cached for 30 seconds and time out after 0.8 seconds; one normally takes about 70 ms. A running session goes idle after roughly 30 seconds without a wslc call, and the next list then takes about 3 seconds while it wakes. When a list times out, the slot gets its placeholder and no object list runs for that session for 4 seconds. The session finishes waking in that time, so the next Tab after it gets names, and the keystrokes in between do not stall.
 
 Object list output is newline-delimited JSON. If a query is empty or fails, the slot gets a placeholder (`<container>`, `<image>`, `<network>`, `<volume>`, `<session>`) instead of unrelated file names.
+
+Every discovered name is matched on the decoded value of the typed text and inserted as one literal argument, in the quote you typed (single by default): `wslc --session Bu` completes to `'Build Lab'`, and an attached value keeps its option (`--session='Build Lab'`). The operand slot decides the kind before any path heuristic, so an image slot still matches `registry.example/team/demo:latest` once the prefix contains a slash.
 
 ## Placeholders and paths
 
