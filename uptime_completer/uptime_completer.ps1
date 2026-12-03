@@ -3,30 +3,90 @@
 
 Set-StrictMode -Version 2.0
 
-function Get-UptimeCompletionOptions {
-    $cache = Get-Variable -Name 'UptimeCompletionOptions' -Scope Script -ErrorAction Ignore
-    if ($null -ne $cache -and $null -ne $cache.Value) {
-        return $cache.Value
+function Invoke-UptimeHelpCapture {
+    # Runs '<Path> --help' with stdin closed. One deadline covers both the end of the output
+    # (a descendant holding the pipe open counts) and the exit; output goes into a fixed-size
+    # buffer, so a write past the cap faults the copy instead of growing memory. Returns the
+    # text, or $null when the tool fails, hangs or floods (its process tree is then killed).
+    param(
+        [string]$Path,
+        [int]$TimeoutMs = 3000,
+        [int]$MaximumBytes = 256KB
+    )
+
+    $text = $null
+    $started = $false
+    $errorCountBefore = $Error.Count
+    $process = [System.Diagnostics.Process]::new()
+    $bytes = [byte[]]::new($MaximumBytes)
+    $buffer = [System.IO.MemoryStream]::new($bytes, $true)
+    try {
+        $process.StartInfo = [System.Diagnostics.ProcessStartInfo]::new($Path)
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardInput = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        [void]$process.StartInfo.ArgumentList.Add('--help')
+
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $started = $process.Start()
+        $process.StandardInput.Close()
+        $copy = $process.StandardOutput.BaseStream.CopyToAsync($buffer)
+        [void]$process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        if ($copy.Wait($TimeoutMs) -and
+            $process.WaitForExit([int][math]::Max(0, $TimeoutMs - $clock.ElapsedMilliseconds))) {
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes, 0, [int]$buffer.Position)
+        }
+    } catch {
+        $text = $null
+    } finally {
+        if ($started) {
+            try {
+                if (-not $process.HasExited) {
+                    $process.Kill($true)
+                }
+            } catch {
+                $text = $null
+            }
+        }
+
+        $process.Dispose()
+        $buffer.Dispose()
+        # A tool that fails, hangs or floods is a fallback, not a fault to leave in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
     }
 
+    $text
+}
+
+function Get-UptimeCompletionOptions {
+    # A failed help capture caches the fallback only until UptimeCompletionRetryAt, so a tool
+    # that hung once is asked again a minute later instead of never.
+    $cache = Get-Variable -Name 'UptimeCompletionOptions' -Scope Script -ErrorAction Ignore
+    if ($null -ne $cache -and $null -ne $cache.Value) {
+        $retryAt = Get-Variable -Name 'UptimeCompletionRetryAt' -Scope Script -ErrorAction Ignore
+        if ($null -eq $retryAt -or $null -eq $retryAt.Value -or [datetime]::UtcNow -lt $retryAt.Value) {
+            return $cache.Value
+        }
+    }
+
+    Set-Variable -Name 'UptimeCompletionRetryAt' -Value $null -Scope Script
     $fallbackOptions = @('-p', '--pretty', '-s', '--since', '-h', '--help', '-V', '--version')
     $commandCandidates = @('uptime.exe', 'uptime')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
 
-        try {
-            $helpOutput = $null | & $command.Source --help 2>&1 | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' } | Out-String
-        } catch {
-            continue
-        }
-
-        if ([string]::IsNullOrWhiteSpace($helpOutput)) {
-            continue
-        }
-
+        # Only the first tool found is asked, once. A capture that failed, hung, flooded,
+        # printed nothing or listed no option is a failure: the fallback holds for one
+        # minute, then help is asked again.
+        $helpOutput = [string](Invoke-UptimeHelpCapture -Path $command.Path)
+        $helpOutput = $helpOutput -replace '\e\[[0-9;?]*[ -/]*[@-~]', ''
         $options = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $descriptions = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
         foreach ($line in ([regex]::Split($helpOutput, '\r?\n'))) {
@@ -54,6 +114,9 @@ function Get-UptimeCompletionOptions {
             Set-Variable -Name 'UptimeCompletionDescriptions' -Value $descriptions -Scope Script
             return (Get-Variable -Name 'UptimeCompletionOptions' -Scope Script).Value
         }
+
+        Set-Variable -Name 'UptimeCompletionRetryAt' -Value ([datetime]::UtcNow.AddSeconds(60)) -Scope Script
+        break
     }
 
     Set-Variable -Name 'UptimeCompletionOptions' -Value $fallbackOptions -Scope Script
@@ -209,7 +272,22 @@ function Complete-Uptime {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    # A settled '--' (an element ending before the cursor, read by literal value so a quoted
+    # '--' counts) ends option parsing: a later dash-leading word is a file name.
+    $terminated = $false
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $cursorPosition) {
+            break
+        }
+
+        $value = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($value -ceq '--') {
+            $terminated = $true
+            break
+        }
+    }
+
+    if (-not $terminated -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-UptimeCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
