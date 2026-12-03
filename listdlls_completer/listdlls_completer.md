@@ -6,8 +6,7 @@
 
 The implementation is static-first with light safe runtime hints:
 
-- it seeds the validated switch surface
-- it optionally parses `Listdlls -accepteula -nobanner /?` (stdin closed, 5 s timeout) to refine descriptions
+- it uses a static switch catalog and never starts Listdlls: asking it for help would mean passing `-accepteula` (accepting the Sysinternals EULA on your behalf) or meeting the first-run EULA prompt
 - it adds local process-name hints for the positional `processname|pid` slot, and PID hints once the typed prefix is numeric
 - it offers the DLL file names in the system directory (System32) for the `-d dllname` slot
 
@@ -39,9 +38,7 @@ The completer seeds these switches:
 - `/?`
 - `--help`
 
-`-accepteula` and `-nobanner` are accepted by Listdlls v3.2 but never printed by its help, so they stay in the static catalog.
-
-It then safely captures `Listdlls -accepteula -nobanner /?` when available (stdin closed, bounded by a 5 s timeout) and uses the parsed text to improve switch tooltips.
+`-accepteula` and `-nobanner` are accepted by Listdlls v3.2 but never printed by its help. The tooltips are the catalog's own descriptions; no help text is read at runtime.
 
 ### Positional process hints
 
@@ -49,6 +46,10 @@ For the default `processname|pid` form, the completer uses `Get-Process` and a s
 
 - process names, sorted, when the typed prefix is empty or non-numeric
 - process IDs, numerically sorted, only when the typed prefix is all digits (PIDs 0 and 4 are omitted because Listdlls cannot open them)
+
+A process name is inserted as one literal argument: single-quoted when it contains whitespace or a PowerShell metacharacter (`$`, `;`, `#`, quotes and so on), or kept in the quote you typed with that quote's escaping. The menu shows the raw name.
+
+Arguments before the cursor are read from the parser's command elements by their literal value, and the word under the cursor runs to the cursor, so a space inside an open quote (`-d "paper a`) stays part of the word. That word is matched by its decoded value: either quote style (typographic quotes included), `''` doubling and backtick escapes are undone by the tokenizer without evaluating anything, and a match is re-quoted in the quote style you opened with.
 
 ### DLL names for `-d`
 
@@ -86,7 +87,7 @@ Modelled on the two usage forms `listdlls [-r] [-v | -u] [processname|pid]` and 
 ## Dependencies or external command expectations
 
 - `Get-Process` is used for local process hints
-- `Listdlls -accepteula -nobanner /?` is optionally parsed for help text refinement (help output only; the call is bounded by a timeout and never prompts)
+- Listdlls itself is never started during completion
 - the `*.dll` file names in the system directory are enumerated for `-d` (a passive directory read, cached for 300 s)
 
 ## Usage / loading example
