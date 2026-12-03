@@ -500,6 +500,7 @@ function Write-WinAppOptionList {
 
     $map     = Get-WinAppOptionMap -Node $Node
     $isShort = ($WordToComplete -like '-*') -and ($WordToComplete -notlike '--*')
+    $aliasForm = if ($WordToComplete -like '/*') { '/*' } else { '--*' }
 
     foreach ($entry in $map.GetEnumerator()) {
         $name = $entry.Key
@@ -533,9 +534,10 @@ function Write-WinAppOptionList {
                 New-WinAppCompletion $name -ResultType ParameterName -Tooltip $tip
             }
             # Surface long-form aliases (e.g. --no-config -> --ignore-config) that
-            # match the typed prefix even when the canonical name does not.
+            # match the typed prefix even when the canonical name does not.  A word
+            # opened with '/' surfaces the schema's slash aliases (/?, /h) instead.
             foreach ($alias in $aliases) {
-                if ($alias -notlike '--*') { continue }
+                if ($alias -notlike $aliasForm) { continue }
                 if ($alias -notlike $typedPattern) { continue }
                 $tip = "$alias -> ${name} ${typeTag}: $desc"
                 New-WinAppCompletion $alias -ResultType ParameterName -Tooltip $tip
@@ -710,7 +712,6 @@ function Complete-WinAppNative {
 
         if ($ParameterName -is [System.Management.Automation.Language.CommandAst]) {
             $CommandAst = $ParameterName
-            $line       = $CommandAst.Extent.Text
         } else {
             $line      = [string]$ParameterName
             $tokens    = $null
@@ -727,53 +728,17 @@ function Complete-WinAppNative {
             }
         }
 
-        if ($null -ne $CommandAst -and $CommandAst.CommandElements.Count -gt 1) {
-            $lastEl     = $CommandAst.CommandElements[-1]
-            $lastEnd    = $lastEl.Extent.EndOffset
-            $lastTokVal = $lastEl.Extent.Text
-            $cursorPastEnd = $cursorCol -ge $line.Length
-            $cursorPastTok = $cursorCol -gt $lastEnd -and
-                             ($cursorCol -gt $line.Length -or
-                              [char]::IsWhiteSpace($line[$cursorCol - 1]))
-
-            # A token is "complete" when it is a known live top-level subcommand
-            # or a finished flag (-* with no trailing '=').
-            $topNames = @()
-            if (Test-WinAppNodeProperty $script:WinAppTree 'subcommands') {
-                $topNames = @($script:WinAppTree.subcommands.PSObject.Properties | ForEach-Object {
-                        $_.Name
-                        if (Test-WinAppNodeProperty $_.Value 'aliases') { @($_.Value.aliases) }
-                    })
-            }
-            $isCompleteTok = ($topNames -contains $lastTokVal) -or
-                             (($lastTokVal -like '-*') -and
-                              $lastTokVal -notlike '*=*' -and
-                              $lastTokVal.Length -gt 1 -and
-                              $lastTokVal -ne '-')
-            $hasTrailingSpace = $cursorPastTok -or
-                                ($cursorPastEnd -and $isCompleteTok -and $cursorCol -gt $lastEnd)
-
-            if ($hasTrailingSpace) {
-                $WordToComplete = ''
-            } elseif (-not [string]::IsNullOrEmpty($nativePartialWord)) {
+        # The word being completed is the engine's word when an argument element
+        # holds the cursor, and empty when the cursor sits in whitespace; elements
+        # to the right of the cursor play no part.
+        $WordToComplete = ''
+        if ($null -ne $CommandAst) {
+            $underCursor = @($CommandAst.CommandElements | Select-Object -Skip 1 | Where-Object {
+                    $_.Extent.StartOffset -lt $cursorCol -and $cursorCol -le $_.Extent.EndOffset
+                })
+            if ($underCursor.Count -gt 0) {
                 $WordToComplete = $nativePartialWord
-            } else {
-                $pfx = if ($cursorCol -le $line.Length) {
-                           $line.Substring(0, $cursorCol)
-                       } else { $line }
-                $trimmed = $pfx.TrimEnd()
-                $spc     = $trimmed.LastIndexOf(' ')
-                if ($spc -ge 0) {
-                    $WordToComplete = $trimmed.Substring($spc + 1)
-                } else {
-                    $fspc = $trimmed.IndexOf(' ')
-                    $WordToComplete = if ($fspc -ge 0) {
-                                         $trimmed.Substring($fspc + 1)
-                                     } else { '' }
-                }
             }
-        } else {
-            $WordToComplete = ''
         }
     }
 
@@ -820,10 +785,14 @@ function Complete-WinAppNative {
         }
     })
 
-    # Exclude the word being completed (matched on its raw text, or for a quoted
-    # word on the element under the cursor) from the committed positionals, but
-    # keep it for flags so Test-WinAppOptionTakesValue can set expectingValue.
-    if ($argElements.Count -gt 0 -and
+    # Only elements that end before the cursor are committed: the word under the
+    # cursor (a flag stays a flag until its separator) and any text to its right
+    # do not move the walk.
+    if ($isNativeConvention) {
+        $committedArgs = @(for ($i = 0; $i -lt $argElements.Count; $i++) {
+            if ($argElements[$i].Extent.EndOffset -lt $cursorCol) { $allArgs[$i] }
+        })
+    } elseif ($argElements.Count -gt 0 -and
         ($argElements[-1].Extent.Text -eq $WordToComplete -or
          ($null -ne $wordElement -and [object]::ReferenceEquals($argElements[-1], $wordElement)))) {
         if ($WordToComplete -like '-*') {
@@ -925,6 +894,12 @@ function Complete-WinAppNative {
     if ($WordToComplete -like '-*') {
         Write-WinAppOptionList -Node $currentNode -WordToComplete $WordToComplete
         return
+    }
+
+    # A word opened with '/' offers the schema's matching slash aliases (/?, /h)
+    # and is still completed by the slot below, so a path slot keeps its paths.
+    if ($WordToComplete -like '/*') {
+        Write-WinAppOptionList -Node $currentNode -WordToComplete $WordToComplete
     }
 
     # =========================================================================
