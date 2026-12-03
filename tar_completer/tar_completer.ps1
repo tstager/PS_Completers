@@ -45,6 +45,74 @@ function Resolve-TarCommandName {
     $script:TarCompletionCatalog.CommandName
 }
 
+function Read-TarProcessOutput {
+    # Runs the resolved tar with stdin closed and reads its stdout bounded while reading: one
+    # 5-second deadline, a fixed 1 MB buffer and -MaxLines lines; the child is killed as soon as
+    # any limit is reached. Complete is true only when tar closed its output first.
+    param(
+        [string[]]$ArgumentList,
+        [string]$WorkingDirectory,
+        [int]$MaxLines = [int]::MaxValue
+    )
+
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $script:TarCompletionCatalog.CommandPath
+    if ($WorkingDirectory) {
+        $startInfo.WorkingDirectory = $WorkingDirectory
+    }
+
+    foreach ($argument in $ArgumentList) {
+        [void]$startInfo.ArgumentList.Add($argument)
+    }
+
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+
+    $bytes = [byte[]]::new(1MB)
+    $length = 0
+    $lineCount = 0
+    $complete = $false
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    try {
+        $process.StandardInput.Close()
+        [void]$process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        $stdout = $process.StandardOutput.BaseStream
+        while ($length -lt $bytes.Length -and $lineCount -lt $MaxLines) {
+            $read = $stdout.ReadAsync($bytes, $length, $bytes.Length - $length)
+            if (-not $read.Wait([int][Math]::Max(0, 5000 - $clock.ElapsedMilliseconds))) {
+                break
+            }
+
+            if ($read.Result -eq 0) {
+                $complete = $true
+                break
+            }
+
+            $index = $length
+            $length += $read.Result
+            while (($index = [Array]::IndexOf($bytes, [byte]10, $index, $length - $index)) -ge 0) {
+                $lineCount++
+                $index++
+            }
+        }
+
+        if (-not $complete) {
+            try { $process.Kill($true) } catch { Write-Debug -Message $_.Exception.Message }
+        }
+    } finally {
+        $process.Dispose()
+    }
+
+    [pscustomobject]@{
+        Text     = [System.Text.Encoding]::UTF8.GetString($bytes, 0, $length)
+        Complete = $complete
+    }
+}
+
 function Get-TarFlavor {
     # 'gnu' or 'bsdtar', decided once per session from the resolved binary's --version banner.
     if ($script:TarCompletionCatalog.Flavor) {
@@ -57,7 +125,7 @@ function Get-TarFlavor {
 
     $banner = ''
     try {
-        $banner = [string](@($null | & $script:TarCompletionCatalog.CommandPath --version 2>$null) | Select-Object -First 1)
+        $banner = ((Read-TarProcessOutput -ArgumentList '--version' -MaxLines 1).Text -split '\r?\n')[0]
     } catch {
         Write-Debug "tar --version probe failed: $($_.Exception.Message)"
     }
@@ -887,7 +955,11 @@ function Initialize-TarCompletionCatalog {
     if ((Get-TarFlavor) -eq 'gnu') {
         $helpLines = @()
         try {
-            $helpLines = @($null | & $script:TarCompletionCatalog.CommandPath --help 2>$null | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' })
+            # A help text cut short by a limit is not parsed: the static catalog stays.
+            $help = Read-TarProcessOutput -ArgumentList '--help'
+            if ($help.Complete) {
+                $helpLines = @(($help.Text -replace '\e\[[0-9;?]*[ -/]*[@-~]', '') -split '\r?\n')
+            }
         } catch {
             Write-Debug "tar --help probe failed: $($_.Exception.Message)"
         }
@@ -1009,9 +1081,12 @@ function Test-TarBareBundle {
 }
 
 function Get-TarParsedTokenInfo {
+    # -AllowBareBundle: the token is the first argument, the only place tar reads an old-style
+    # bundle without a dash ('cvf').
     param(
         [string]$Token,
-        [string]$KnownMode
+        [string]$KnownMode,
+        [switch]$AllowBareBundle
     )
 
     $result = [ordered]@{
@@ -1019,6 +1094,7 @@ function Get-TarParsedTokenInfo {
         PendingValue  = $null
         PendingOption = $null
         ArchiveFile   = $null
+        Directory     = $null
         IsPositional  = $true
     }
 
@@ -1054,6 +1130,10 @@ function Get-TarParsedTokenInfo {
                 $result.ArchiveFile = $match.Groups[2].Value
             }
 
+            if ($option.Canonical -ceq '-C' -and $match.Groups[2].Success) {
+                $result.Directory = $match.Groups[2].Value
+            }
+
             return [pscustomobject]$result
         }
 
@@ -1082,6 +1162,9 @@ function Get-TarParsedTokenInfo {
                 elseif ($valueOption.Canonical -ceq '-f') {
                     $result.ArchiveFile = $bundle.Substring($index + 1)
                 }
+                elseif ($valueOption.Canonical -ceq '-C') {
+                    $result.Directory = $bundle.Substring($index + 1)
+                }
 
                 return [pscustomobject]$result
             }
@@ -1096,7 +1179,7 @@ function Get-TarParsedTokenInfo {
         return [pscustomobject]$result
     }
 
-    if (Test-TarBareBundle -Token $Token -KnownMode $KnownMode) {
+    if ($AllowBareBundle -and (Test-TarBareBundle -Token $Token -KnownMode $KnownMode)) {
         $result.IsPositional = $false
         $bundle = $Token
         $mode = $KnownMode
@@ -1131,7 +1214,22 @@ function Get-TarParsedTokenInfo {
     [pscustomobject]$result
 }
 
+function Join-TarDirectory {
+    # A later -C is relative to the directory an earlier -C selected.
+    param(
+        [string]$Base,
+        [string]$Directory
+    )
+
+    if ($Base -and -not [System.IO.Path]::IsPathRooted($Directory)) {
+        return [System.IO.Path]::Combine($Base, $Directory)
+    }
+
+    $Directory
+}
+
 function Get-TarCompletionState {
+    # $Tokens are the decoded values of the settled arguments.
     param([string[]]$Tokens)
 
     $state = [ordered]@{
@@ -1139,15 +1237,22 @@ function Get-TarCompletionState {
         PendingValue     = $null
         OptionTerminated = $false
         ArchiveFile      = $null
+        Directory        = $null
         Positionals      = @()
     }
 
     $pendingOption = $null
     $positionals = New-Object System.Collections.Generic.List[string]
+    $isFirst = $true
     foreach ($token in $Tokens) {
+        $allowBareBundle = $isFirst
+        $isFirst = $false
         if ($state.PendingValue) {
             if ($pendingOption -ceq '-f') {
                 $state.ArchiveFile = $token
+            }
+            elseif ($pendingOption -ceq '-C') {
+                $state.Directory = Join-TarDirectory -Base $state.Directory -Directory $token
             }
 
             $state.PendingValue = $null
@@ -1164,13 +1269,17 @@ function Get-TarCompletionState {
             continue
         }
 
-        $parsed = Get-TarParsedTokenInfo -Token $token -KnownMode $state.Mode
+        $parsed = Get-TarParsedTokenInfo -Token $token -KnownMode $state.Mode -AllowBareBundle:$allowBareBundle
         if ($parsed.Mode) {
             $state.Mode = $parsed.Mode
         }
 
         if ($parsed.ArchiveFile) {
             $state.ArchiveFile = $parsed.ArchiveFile
+        }
+
+        if ($parsed.Directory) {
+            $state.Directory = Join-TarDirectory -Base $state.Directory -Directory $parsed.Directory
         }
 
         if ($parsed.PendingValue) {
@@ -1191,7 +1300,8 @@ function Get-TarCompletionState {
 function Get-TarCurrentValueContext {
     param(
         [string]$Token,
-        [string]$KnownMode
+        [string]$KnownMode,
+        [switch]$AllowBareBundle
     )
 
     if ([string]::IsNullOrWhiteSpace($Token)) {
@@ -1256,7 +1366,7 @@ function Get-TarCurrentValueContext {
         }
     }
 
-    if (Test-TarBareBundle -Token $Token -KnownMode $KnownMode) {
+    if ($AllowBareBundle -and (Test-TarBareBundle -Token $Token -KnownMode $KnownMode)) {
         $bundle = $Token
         $mode = $KnownMode
 
@@ -1338,13 +1448,55 @@ function Get-TarSimpleValueResults {
     }
 }
 
+function Test-TarLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-TarPathCompletionResults {
+    # -BaseDirectory: the directory a settled -C selected; a relative typed path is looked up
+    # there (the shell location is not changed) and still inserted as typed. A base that is not
+    # a local filesystem directory is never enumerated. An empty result under a base is settled
+    # by Complete-Tar, which keeps the typed word.
     param(
         [string]$CurrentValue,
         [string]$Prefix,
         [string]$ValuePrefix = '',
         [switch]$DirectoryOnly,
-        [string]$ToolTipPrefix = 'Path'
+        [string]$ToolTipPrefix = 'Path',
+        [string]$BaseDirectory
     )
 
     # $Prefix stays outside the quotes (--file='a b'); $ValuePrefix goes inside them ('@a b'),
@@ -1364,6 +1516,13 @@ function Get-TarPathCompletionResults {
     }
 
     $searchBase = if ($parentText) { $parentText } else { '.' }
+    if ($BaseDirectory -and -not [System.IO.Path]::IsPathRooted($parentText)) {
+        if (-not (Test-TarLocalDirectory -Path $BaseDirectory)) {
+            return
+        }
+
+        $searchBase = [System.IO.Path]::Combine($BaseDirectory, $parentText)
+    }
 
     $items = @(Get-ChildItem -LiteralPath $searchBase -ErrorAction Ignore |
             Sort-Object -Property @{ Expression = 'PSIsContainer'; Descending = $true }, Name)
@@ -1441,10 +1600,13 @@ function Get-TarPatternCompletionResults {
 }
 
 function Invoke-TarValueCompletion {
+    # -BaseDirectory: the directory earlier -C options selected; a later -C is relative to it,
+    # while an archive path stays relative to the shell location.
     param(
         [string]$ValueKind,
         [string]$CurrentValue,
-        [string]$Prefix
+        [string]$Prefix,
+        [string]$BaseDirectory
     )
 
     switch ($ValueKind) {
@@ -1453,7 +1615,7 @@ function Invoke-TarValueCompletion {
             break
         }
         'DirectoryPath' {
-            Get-TarPathCompletionResults -CurrentValue $CurrentValue -Prefix $Prefix -DirectoryOnly -ToolTipPrefix 'Directory path'
+            Get-TarPathCompletionResults -CurrentValue $CurrentValue -Prefix $Prefix -DirectoryOnly -ToolTipPrefix 'Directory path' -BaseDirectory $BaseDirectory
             break
         }
         'Format' {
@@ -1515,10 +1677,12 @@ function Invoke-TarValueCompletion {
 
 function Get-TarArchiveMemberList {
     # Lists the members of the archive named by -f with the resolved tar's own -t, read-only and
-    # bounded (5 s, 5000 entries); cached until the archive's size or write time changes.
+    # bounded while reading: one 5-second deadline, a fixed 1 MB buffer and 5000 entries; the
+    # child is killed as soon as any limit is reached. Cached until the archive's size or write
+    # time changes. $ArchiveFile is the decoded -f value.
     param([string]$ArchiveFile)
 
-    $path = ConvertFrom-TarTypedWord -Value $ArchiveFile
+    $path = $ArchiveFile
     if ([string]::IsNullOrWhiteSpace($path) -or $path -eq '-') {
         return @()
     }
@@ -1540,41 +1704,21 @@ function Get-TarArchiveMemberList {
 
     $members = @()
     try {
-        $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-        $startInfo.FileName = $script:TarCompletionCatalog.CommandPath
         # GNU tar reads 'C:\...' as a remote host:path archive, so run beside the archive and pass a relative name.
-        $startInfo.WorkingDirectory = $archive.DirectoryName
-        [void]$startInfo.ArgumentList.Add('-tf')
-        [void]$startInfo.ArgumentList.Add('./' + $archive.Name)
-        $startInfo.UseShellExecute = $false
-        $startInfo.CreateNoWindow = $true
-        $startInfo.RedirectStandardInput = $true
-        $startInfo.RedirectStandardOutput = $true
-        $startInfo.RedirectStandardError = $true
-        $startInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-
-        $process = [System.Diagnostics.Process]::Start($startInfo)
-        try {
-            $process.StandardInput.Close()
-            $outputTask = $process.StandardOutput.ReadToEndAsync()
-            [void]$process.StandardError.ReadToEndAsync()
-            $timedOut = -not $process.WaitForExit(5000)
-            if ($timedOut) {
-                try { $process.Kill($true) } catch { Write-Debug -Message $_.Exception.Message }
+        $maxEntries = 5000
+        $listing = Read-TarProcessOutput -ArgumentList @('-tf', ('./' + $archive.Name)) -WorkingDirectory $archive.DirectoryName -MaxLines $maxEntries
+        $text = $listing.Text
+        $lines = @(($text -replace '\e\[[0-9;?]*[ -/]*[@-~]', '') -split '\r?\n')
+        if ($lines.Count -gt 0) {
+            # The text after the last newline is empty after a complete listing, and may be
+            # cut mid-name after a stopped one.
+            $lines = @($lines | Select-Object -First ($lines.Count - 1))
+            if ($listing.Complete -and $text -notmatch '\n$') {
+                $lines += ($text -split '\r?\n')[-1]
             }
-
-            if ($outputTask.Wait(1000)) {
-                $lines = @(($outputTask.Result -replace '\e\[[0-9;?]*[ -/]*[@-~]', '') -split '\r?\n' | Where-Object { $_ -ne '' })
-                if ($timedOut -and $lines.Count -gt 0) {
-                    # The last line of a killed listing may be cut mid-name.
-                    $lines = @($lines | Select-Object -First ($lines.Count - 1))
-                }
-
-                $members = @($lines | Select-Object -First 5000)
-            }
-        } finally {
-            $process.Dispose()
         }
+
+        $members = @($lines | Where-Object { $_ -ne '' } | Select-Object -First $maxEntries)
     } catch {
         Write-Debug "tar -tf probe failed: $($_.Exception.Message)"
         $members = @()
@@ -1585,15 +1729,23 @@ function Get-TarArchiveMemberList {
 }
 
 function Get-TarArchiveMemberCompletion {
+    # A member whose name starts with a dash would reach tar as an option, quoted or not, and
+    # tar matches members by exact name, so no anchor can be added: such members are offered
+    # only once a settled '--' has ended the options (-OptionsEnded).
     param(
         [string]$ArchiveFile,
-        [string]$CurrentValue
+        [string]$CurrentValue,
+        [switch]$OptionsEnded
     )
 
     # Inlined match and result construction: an archive can hold thousands of members.
     $cleanCurrent = [string](ConvertFrom-TarTypedWord -Value $CurrentValue)
     $quoteChar = Get-TarTypedQuote -Value $CurrentValue
     foreach ($member in (Get-TarArchiveMemberList -ArchiveFile $ArchiveFile)) {
+        if (-not $OptionsEnded -and $member -match '^[-\u2013-\u2015]') {
+            continue
+        }
+
         if ($member.StartsWith($cleanCurrent, [System.StringComparison]::OrdinalIgnoreCase)) {
             $completionText = $member
             if ($quoteChar -or $member -match '[\s{}();,|&<>''"`$@#\u2018-\u201E]') {
@@ -1610,16 +1762,18 @@ function Invoke-TarPositionalCompletion {
         [string]$Mode,
         [string]$CurrentValue,
         [bool]$IncludeOptions,
-        [string]$ArchiveFile
+        [string]$ArchiveFile,
+        [bool]$OptionsEnded,
+        [string]$BaseDirectory
     )
 
     $results = [System.Collections.Generic.List[object]]::new()
-    $seen = @{}
+    # Member names are case-sensitive: 'alpha' and 'Alpha' are two members.
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
 
     if ($Mode -in @('t', 'x', 'd', 'delete') -and -not [string]::IsNullOrWhiteSpace($ArchiveFile)) {
-        foreach ($item in (Get-TarArchiveMemberCompletion -ArchiveFile $ArchiveFile -CurrentValue $CurrentValue)) {
-            if (-not $seen.ContainsKey($item.CompletionText)) {
-                $seen[$item.CompletionText] = $true
+        foreach ($item in (Get-TarArchiveMemberCompletion -ArchiveFile $ArchiveFile -CurrentValue $CurrentValue -OptionsEnded:$OptionsEnded)) {
+            if ($seen.Add($item.CompletionText)) {
                 $results.Add($item)
             }
         }
@@ -1627,8 +1781,7 @@ function Invoke-TarPositionalCompletion {
 
     if ($IncludeOptions) {
         foreach ($option in (Get-TarOptionCompletionResults -Mode $Mode -CurrentValue '')) {
-            if (-not $seen.ContainsKey($option.CompletionText)) {
-                $seen[$option.CompletionText] = $true
+            if ($seen.Add($option.CompletionText)) {
                 $results.Add($option)
             }
         }
@@ -1636,17 +1789,15 @@ function Invoke-TarPositionalCompletion {
 
     if ($Mode -in @('c', 'r', 'u', 'A')) {
         if ((ConvertFrom-TarTypedWord -Value $CurrentValue).StartsWith('@')) {
-            foreach ($item in (Get-TarPathCompletionResults -CurrentValue $CurrentValue -ValuePrefix '@' -ToolTipPrefix 'Source archive')) {
-                if (-not $seen.ContainsKey($item.CompletionText)) {
-                    $seen[$item.CompletionText] = $true
+            foreach ($item in (Get-TarPathCompletionResults -CurrentValue $CurrentValue -ValuePrefix '@' -ToolTipPrefix 'Source archive' -BaseDirectory $BaseDirectory)) {
+                if ($seen.Add($item.CompletionText)) {
                     $results.Add($item)
                 }
             }
         }
         else {
-            foreach ($item in (Get-TarPathCompletionResults -CurrentValue $CurrentValue -ToolTipPrefix 'Archive input')) {
-                if (-not $seen.ContainsKey($item.CompletionText)) {
-                    $seen[$item.CompletionText] = $true
+            foreach ($item in (Get-TarPathCompletionResults -CurrentValue $CurrentValue -ToolTipPrefix 'Archive input' -BaseDirectory $BaseDirectory)) {
+                if ($seen.Add($item.CompletionText)) {
                     $results.Add($item)
                 }
             }
@@ -1654,8 +1805,7 @@ function Invoke-TarPositionalCompletion {
     }
     elseif ($Mode -in @('t', 'x', 'd', 'delete')) {
         foreach ($item in (Get-TarPatternCompletionResults -CurrentValue $CurrentValue -ToolTipPrefix 'Archive entry pattern')) {
-            if (-not $seen.ContainsKey($item.CompletionText)) {
-                $seen[$item.CompletionText] = $true
+            if ($seen.Add($item.CompletionText)) {
                 $results.Add($item)
             }
         }
@@ -1665,6 +1815,7 @@ function Invoke-TarPositionalCompletion {
 }
 
 function Complete-Tar {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'wordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; wordToComplete spans past the cursor.')]
     param(
         [string]$wordToComplete,
         [System.Management.Automation.Language.CommandAst]$commandAst,
@@ -1678,49 +1829,67 @@ function Complete-Tar {
     Initialize-TarCompletionCatalog
 
     $line = $commandAst.ToString()
-    $prefixLength = [Math]::Min([Math]::Max($cursorPosition - $commandAst.Extent.StartOffset, 0), $line.Length)
-    $linePrefix = $line.Substring(0, $prefixLength)
-    $hasTrailingSpace = ($linePrefix -match '\s$') -or (($cursorPosition - $commandAst.Extent.StartOffset) -gt $line.Length)
 
     # Words come from the parser, so a quoted word keeps its spaces and doubled quotes, and an
-    # unterminated one runs to the cursor.
+    # unterminated one runs to the cursor: whitespace inside an open quote belongs to the word
+    # under the cursor.
     $elements = @($commandAst.CommandElements | Select-Object -Skip 1 | Where-Object { $_.Extent.StartOffset -lt $cursorPosition })
     $currentElement = $null
-    if (-not $hasTrailingSpace -and $elements.Count -gt 0 -and $elements[-1].Extent.EndOffset -ge $cursorPosition) {
+    if ($elements.Count -gt 0 -and $elements[-1].Extent.EndOffset -ge $cursorPosition) {
         $currentElement = $elements[-1]
         $elements = @($elements | Select-Object -SkipLast 1)
     }
+
+    $hasTrailingSpace = -not $currentElement
 
     # A word glued to a closed single-quoted word (''sp) must not open with a single quote:
     # it would merge with that word.
     $script:TarAvoidSingleQuote = $currentElement -and $currentElement.Extent.StartOffset -gt $commandAst.Extent.StartOffset -and
         $line[$currentElement.Extent.StartOffset - $commandAst.Extent.StartOffset - 1] -match '[''\u2018-\u201B]'
 
-    $currentToken = if ($hasTrailingSpace) {
-        ''
-    }
-    elseif ($currentElement) {
+    $currentToken = if ($currentElement) {
         $currentElement.Extent.Text.Substring(0, $cursorPosition - $currentElement.Extent.StartOffset)
     }
     else {
-        $wordToComplete
+        ''
     }
 
-    [object[]]$completedTokens = @($elements | ForEach-Object { $_.Extent.Text })
+    # Settled arguments are read by their value ('-t' is the -t switch), never evaluated.
+    [object[]]$completedTokens = @($elements | ForEach-Object {
+            if ($_ -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $_.Value } else { $_.Extent.Text }
+        })
 
     $state = Get-TarCompletionState -Tokens $completedTokens
 
-    if (-not $hasTrailingSpace) {
-        $currentValueContext = Get-TarCurrentValueContext -Token $currentToken -KnownMode $state.Mode
-        if ($currentValueContext) {
-            Invoke-TarValueCompletion -ValueKind $currentValueContext.ValueKind -CurrentValue $currentValueContext.CurrentValue -Prefix $currentValueContext.Prefix
-            return
-        }
+    # A pending option value owns the word whatever it looks like ('--format f' is a format,
+    # not a bundle), and after a settled '--' no word is an option or an attached value.
+    $valueContext = if ($state.PendingValue) {
+        [pscustomobject]@{ ValueKind = $state.PendingValue; CurrentValue = $currentToken; Prefix = '' }
+    }
+    elseif (-not $state.OptionTerminated -and -not $hasTrailingSpace) {
+        Get-TarCurrentValueContext -Token $currentToken -KnownMode $state.Mode -AllowBareBundle:($completedTokens.Count -eq 0)
     }
 
-    if ($state.PendingValue) {
-        Invoke-TarValueCompletion -ValueKind $state.PendingValue -CurrentValue $currentToken -Prefix ''
-        return
+    # A value slot owns its word, and so does a path looked up under a -C base, where the
+    # filename fallback would list the shell location instead: a miss keeps the typed text,
+    # and an empty slot gets a null result (no completions on PowerShell 7.7+).
+    $ownedMiss = if ($currentElement) {
+        [System.Management.Automation.CompletionResult]::new($currentElement.Extent.Text, $currentElement.Extent.Text, 'ParameterValue', $currentElement.Extent.Text)
+    }
+    elseif ($PSVersionTable.PSVersion -ge [version]'7.7') {
+        $null
+    }
+    else {
+        @()
+    }
+
+    if ($valueContext) {
+        $results = @(Invoke-TarValueCompletion -ValueKind $valueContext.ValueKind -CurrentValue $valueContext.CurrentValue -Prefix $valueContext.Prefix -BaseDirectory $state.Directory)
+        if ($results.Count -gt 0 -or $valueContext.ValueKind -eq 'ArchivePath' -or ($valueContext.ValueKind -eq 'DirectoryPath' -and -not $state.Directory)) {
+            return $results
+        }
+
+        return $ownedMiss
     }
 
     if (-not $state.Mode) {
@@ -1740,7 +1909,12 @@ function Complete-Tar {
         return
     }
 
-    Invoke-TarPositionalCompletion -Mode $state.Mode -CurrentValue $currentToken -IncludeOptions:((-not $state.OptionTerminated) -and [string]::IsNullOrEmpty($currentToken)) -ArchiveFile $state.ArchiveFile
+    $results = @(Invoke-TarPositionalCompletion -Mode $state.Mode -CurrentValue $currentToken -IncludeOptions:((-not $state.OptionTerminated) -and [string]::IsNullOrEmpty($currentToken)) -ArchiveFile $state.ArchiveFile -OptionsEnded $state.OptionTerminated -BaseDirectory $state.Directory)
+    if ($results.Count -gt 0 -or -not $state.Directory) {
+        return $results
+    }
+
+    $ownedMiss
 }
 
 Register-ArgumentCompleter -Native -CommandName 'tar', 'tar.exe' -ScriptBlock {
