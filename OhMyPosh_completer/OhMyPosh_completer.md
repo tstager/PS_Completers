@@ -41,7 +41,7 @@ The top level contains only `Set-StrictMode`, one `Get-Variable`-guarded cache i
 ## How completion works
 
 1. `Get-OhMyPoshExecutable` resolves the executable once and caches the path.
-2. `Complete-OhMyPosh` walks the command elements before the cursor. Tokens that match a known command extend the command path; tokens that start with `-` are flags, and a flag that takes a value (its help line names a type such as `string` or `int`) consumes the next token.
+2. `Complete-OhMyPosh` walks the command elements before the cursor, classified by their constant value, so a quoted `'init'` or `"init"` routes like `init`. Tokens that match a known command extend the command path; tokens that start with `-` are flags, and a flag that takes a value (its help line names a type such as `string` or `int`) consumes the next token. The word under the cursor is matched on its text left of the cursor (`--shell=p|zz` offers `--shell=powershell` and `--shell=pwsh`); an accepted candidate replaces the whole word.
 3. `Get-OhMyPoshHelp` runs `oh-my-posh <path> --help` with stdin closed for the current command path, parses the `Available Commands:`, `Flags:`, `Global Flags:` and `Usage:` sections, and caches the result in `$script:OhMyPoshCompletionCache.HelpByPath`.
 4. If the word being completed is a value slot, the value provider answers: shell names for `--shell` (the positional values of `oh-my-posh init`), theme files and paths for `--config` and `--data`; other typed flags return nothing so PowerShell's default completion applies.
 5. Otherwise a word starting with `-` lists the flags of the current path, and any other word lists the commands and positional values of the current path. Both take only the first operand slot: once an operand is given (`oh-my-posh auth copilot `, `oh-my-posh init pwsh `) nothing more is offered. A flag the current path does not list (`oh-my-posh auth --shell `) is treated as taking a value, so its slot offers nothing rather than commands or operands.
@@ -73,7 +73,7 @@ Expected behavior:
 ## Dependencies or external command expectations
 
 - `oh-my-posh` on `PATH` for live help; without it the static fallback covers the top-level commands, global flags and the `init` shell names only
-- `$env:POSH_THEMES_PATH` for theme-file suggestions; when it is unset only ordinary paths are offered
+- `$env:POSH_THEMES_PATH` for theme-file suggestions; when it is unset, or names a network location (a `\\server\share` or `//server/share` path, a mapped network drive, or a non-filesystem drive), the theme root is never tested or listed and only ordinary paths are offered
 
 ## Limitations / notes
 
