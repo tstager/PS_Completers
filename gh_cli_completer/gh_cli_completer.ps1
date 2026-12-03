@@ -372,10 +372,11 @@ function ConvertTo-GhCliValueResult {
     )
 
     $typed = if ($null -eq $CurrentWord) { '' } else { $CurrentWord.Trim([char[]]@([char]34, [char]39)) }
+    $quote = if ($null -ne $CurrentWord -and $CurrentWord.StartsWith('"')) { '"' } elseif ($null -ne $CurrentWord -and $CurrentWord.StartsWith("'")) { "'" } else { '' }
     $results = @(
         foreach ($value in @($Values)) {
             if (-not [string]::IsNullOrWhiteSpace($value) -and $value.StartsWith($typed, [System.StringComparison]::OrdinalIgnoreCase)) {
-                $completionText = if ($value -match '\s') { '"' + $value + '"' } else { $Prefix + $value }
+                $completionText = ConvertTo-GhCliArgument -Value ($Prefix + $value) -Quote $quote
                 [System.Management.Automation.CompletionResult]::new($completionText, $value, 'ParameterValue', $ToolTip)
             }
         }
@@ -386,7 +387,8 @@ function ConvertTo-GhCliValueResult {
     }
 
     if ($Placeholder) {
-        $completionText = if ($typed) { $typed } else { $Placeholder }
+        # A typed word that matches nothing is kept as one argument, in the quote it was typed in.
+        $completionText = if ($typed) { ConvertTo-GhCliArgument -Value ($Prefix + $typed) -Quote $quote } else { $Placeholder }
         return @([System.Management.Automation.CompletionResult]::new($completionText, $Placeholder, 'ParameterValue', $ToolTip))
     }
 
