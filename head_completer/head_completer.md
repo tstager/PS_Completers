@@ -68,7 +68,9 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 
 ## Option values
 
-- `-c`, `--bytes`, `-n`, `--lines`: `<num>`, `-<num>` while the value is empty.
+- `-c`, `--bytes`, `-n`, `--lines`: listed as `<num>` and `-<num>` while the value is empty; accepting them inserts the editable counts `10` and `-10`.
+- The option waiting for a value is read from the arguments that end before the cursor, so `head -n 1^ later` keeps the numeric ladder.
+- A committed `--` (not itself the value of `-n` or `-c`) ends option parsing: later words complete only as files, and a dash-leading file is offered as `.\-name`.
 - Once a number is typed (`head -n 1`, `head -n -1`, `head --bytes=1`), the typed number is kept and a short ladder follows (`1`, `10`, `100`). For `-c`/`--bytes` the multiplier suffixes head accepts are offered too (`b`, `K`, `KiB`, `kB`, `M`, `MiB`, `MB`, `G`, `GiB`, `GB`); for `-n`/`--lines` they appear once a suffix letter is typed (`head -n 3M`).
 - The value may be glued to the short option, as head accepts it: `head -n5` and `head -c1K` complete the value and keep the `-n`/`-c` prefix.
 

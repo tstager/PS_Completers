@@ -191,9 +191,48 @@ function Get-HeadPathCompletions {
     }
 }
 
+function Get-HeadSettledState {
+    # Reads only the elements that end before the cursor, by literal value: whether a
+    # committed -- has ended option parsing, and which option is still waiting for its value.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $terminated = $false
+    $pendingOption = $null
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $value = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($pendingOption) {
+            $pendingOption = $null
+            continue
+        }
+
+        if ($value -ceq '--') {
+            $terminated = $true
+            break
+        }
+
+        if ($value -cin @('-c', '--bytes', '-n', '--lines')) {
+            $pendingOption = $value
+        } elseif ($value -cmatch '^-[qvz]+(?<option>[cn])$') {
+            $pendingOption = '-' + $Matches['option']
+        }
+    }
+
+    [pscustomobject]@{
+        Terminated    = $terminated
+        PendingOption = $pendingOption
+    }
+}
+
 function Get-HeadOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
+        [string]$PendingOption,
         [string]$CurrentWord
     )
 
@@ -210,33 +249,19 @@ function Get-HeadOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option
     } elseif (-not $CurrentWord.StartsWith('-') -or $CurrentWord -match '^-\d') {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
+        $option = $PendingOption
     }
 
+    # <num> is menu text only; accepting it inserts an editable count.
+    $counts = @(
+        @{ Text = '10'; List = '<num>'; Tip = 'First NUM units.' }
+        @{ Text = '-10'; List = '-<num>'; Tip = 'All but the last NUM units.' }
+    )
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
-    $table['-c'] = @(
-        @{ Text = '<num>'; Tip = 'First NUM units.' }
-        @{ Text = '-<num>'; Tip = 'All but the last NUM units.' }
-    )
-    $table['--bytes'] = @(
-        @{ Text = '<num>'; Tip = 'First NUM units.' }
-        @{ Text = '-<num>'; Tip = 'All but the last NUM units.' }
-    )
-    $table['-n'] = @(
-        @{ Text = '<num>'; Tip = 'First NUM units.' }
-        @{ Text = '-<num>'; Tip = 'All but the last NUM units.' }
-    )
-    $table['--lines'] = @(
-        @{ Text = '<num>'; Tip = 'First NUM units.' }
-        @{ Text = '-<num>'; Tip = 'All but the last NUM units.' }
-    )
+    $table['-c'] = $counts
+    $table['--bytes'] = $counts
+    $table['-n'] = $counts
+    $table['--lines'] = $counts
     if ([string]::IsNullOrEmpty($option) -or -not $table.ContainsKey($option)) {
         return @()
     }
@@ -285,7 +310,8 @@ function Get-HeadOptionValueCompletions {
     @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-HeadCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                $listText = if ($entry.ContainsKey('List')) { $entry.List } else { $entry.Text }
+                New-HeadCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $listText -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
@@ -315,16 +341,19 @@ function Complete-Head {
         Get-HeadCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -Fallback $wordToComplete
     }
 
-    $optionValues = @(Get-HeadOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
-    if ($optionValues.Count -gt 0) {
-        return $optionValues
+    $state = Get-HeadSettledState -CommandAst $commandAst -CursorPosition $cursorPosition
+    if (-not $state.Terminated) {
+        $optionValues = @(Get-HeadOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord)
+        if ($optionValues.Count -gt 0) {
+            return $optionValues
+        }
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if (-not $state.Terminated -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-HeadCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
