@@ -250,9 +250,48 @@ function Get-DateOptionValueTable {
     $table
 }
 
+function Get-DateCommandState {
+    # Settled state from the elements strictly left of the active word: the predecessor,
+    # and whether a '--' that is not a pending option's value has ended the options.
+    # Each element is read by the value date receives: a constant string (either quote
+    # style, backtick escapes) is decoded; anything that would need evaluating keeps its source text.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $table = Get-DateOptionValueTable
+    $previous = $null
+    $pendingValue = $false
+    $endOfOptions = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        $previous = $text
+        if ($pendingValue) {
+            $pendingValue = $false
+        } elseif (-not $endOfOptions) {
+            if ($text -eq '--') {
+                $endOfOptions = $true
+            } else {
+                # -I / --iso-8601 take only an attached value, so they never own the next word.
+                $pendingValue = $table.ContainsKey($text) -and $text -cne '-I' -and $text -cne '--iso-8601'
+            }
+        }
+    }
+
+    [pscustomobject]@{
+        Previous     = $previous
+        EndOfOptions = $endOfOptions
+    }
+}
+
 function Get-DateOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
+        [AllowNull()][string]$Previous,
         [string]$CurrentWord
     )
 
@@ -265,7 +304,8 @@ function Get-DateOptionValueCompletions {
     $option = $null
     $prefix = $CurrentWord
     $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+    # '=' separates an attached value only for long options; in '-I=s' it is part of the value.
+    if ($CurrentWord -match '^(?<option>--[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
         $option = $Matches['option']
         $prefix = $Matches['value']
         $attached = $option + '='
@@ -278,15 +318,7 @@ function Get-DateOptionValueCompletions {
         $prefix = ''
         $attached = $CurrentWord + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
-
+        $option = $Previous
         if ($attachedOnly -contains $option) {
             return @()
         }
@@ -402,7 +434,7 @@ function Get-DateFormatSpecifierTable {
   %z    +hhmm numeric time zone
   %:z   +hh:mm numeric time zone
   %::z  +hh:mm:ss numeric time zone
-  %:::z numeric time zone with : to necessary precision
+  %:::z  numeric time zone with : to necessary precision
   %Z    alphabetic time zone abbreviation
 '@)
     }
@@ -473,9 +505,12 @@ function Complete-Date {
         Get-DateCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
     }
 
-    $optionValues = @(Get-DateOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
-    if ($optionValues.Count -gt 0) {
-        return $optionValues
+    $state = Get-DateCommandState -CommandAst $commandAst -CursorPosition $cursorPosition
+    if (-not $state.EndOfOptions) {
+        $optionValues = @(Get-DateOptionValueCompletions -Previous $state.Previous -CurrentWord $currentWord)
+        if ($optionValues.Count -gt 0) {
+            return $optionValues
+        }
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
@@ -486,7 +521,7 @@ function Complete-Date {
         return @(Expand-DateFormatToken -CurrentWord $currentWord)
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if (-not $state.EndOfOptions -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-DateCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
