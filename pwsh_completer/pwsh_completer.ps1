@@ -499,6 +499,56 @@ function Complete-Pwsh {
     $currentWord = if ($null -eq $WordToComplete) { '' } else { $WordToComplete }
     $tokensBeforeCurrent = @(Get-PwshArgumentTokens -CommandAst $CommandAst -CursorPosition $CursorPosition)
 
+    # pwsh's own options end at the script operand (the first bare operand or the value of
+    # -File) and at -Command/-CommandWithArgs. Everything after belongs to the script or the
+    # command text, so this is settled before any host option value is offered
+    # ('pwsh demo.ps1 -OutputFormat X' passes -OutputFormat to demo.ps1).
+    # A trailing -File still waits for its script path, unless the boundary already lies before it
+    # ('pwsh demo.ps1 -File x' passes -File to demo.ps1).
+    $fileOptions = @('-File', '-f')
+    $hostTokens = @($tokensBeforeCurrent)
+    if ($hostTokens.Count -gt 0 -and (Test-PwshOptionToken -Token $hostTokens[-1] -Tokens $fileOptions)) {
+        $hostTokens = @($hostTokens | Select-Object -First ($hostTokens.Count - 1))
+    }
+
+    if ((Test-PwshHasTerminalOption -TokensBeforeCurrent $hostTokens -TerminalOptions $fileOptions) -or (Test-PwshHasPositionalScript -TokensBeforeCurrent $hostTokens)) {
+        # A typed script argument is the script's own text. The echo is the typed text of the
+        # innermost element under the cursor (the span PowerShell replaces), not the unescaped
+        # word PowerShell hands over, so quotes and backtick escapes survive.
+        $typedNodes = @($CommandAst.FindAll({
+            param($node)
+            $node -isnot [System.Management.Automation.Language.CommandAst] -and
+                $node -isnot [System.Management.Automation.Language.ArrayLiteralAst] -and
+                $node -isnot [System.Management.Automation.Language.ErrorExpressionAst] -and
+                $node.Extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $node.Extent.EndOffset
+        }, $true))
+        if ($typedNodes.Count -eq 0) {
+            if ([string]::IsNullOrEmpty($currentWord)) {
+                return @(New-PwshCompletionResult -CompletionText '<script-argument>' -ToolTip 'Argument passed to the script file.')
+            }
+
+            # No plain element holds the typed text, so nothing can be echoed safely: a null
+            # result means "no completions" and leaves the line as typed.
+            return $null
+        }
+
+        $typedText = $typedNodes[-1].Extent.Text
+        $pathResults = @()
+        if (Test-PwshPathLike -Value $currentWord) {
+            $pathResults = @(Get-PwshPathCompletions -InputPath $currentWord -Placeholder '')
+        }
+
+        if ($pathResults.Count -gt 0) {
+            return $pathResults
+        }
+
+        return @(New-PwshCompletionResult -CompletionText $typedText -ToolTip 'Argument passed to the script file.')
+    }
+
+    if (Test-PwshHasTerminalOption -TokensBeforeCurrent $tokensBeforeCurrent -TerminalOptions @('-Command', '-c', '-CommandWithArgs', '-cwa')) {
+        return @(Get-PwshCommandTextCompletions -CurrentWord $currentWord)
+    }
+
     if ($currentWord -match '^(?<option>-[^:=]+|/[^:=]+)(?<separator>[:=])(?<value>.*)$') {
         $optionName = $Matches.option
         $attachedSpec = Resolve-PwshOptionSpec -Token $optionName
@@ -515,18 +565,6 @@ function Complete-Pwsh {
     $pendingOption = Get-PwshPendingOption -TokensBeforeCurrent $tokensBeforeCurrent
     if ($pendingOption) {
         return @(Get-PwshValueCompletions -Spec $pendingOption -CurrentWord $currentWord)
-    }
-
-    if ((Test-PwshHasTerminalOption -TokensBeforeCurrent $tokensBeforeCurrent -TerminalOptions @('-File', '-f')) -or (Test-PwshHasPositionalScript -TokensBeforeCurrent $tokensBeforeCurrent)) {
-        if (Test-PwshPathLike -Value $currentWord) {
-            return @(Get-PwshPathCompletions -InputPath $currentWord -Placeholder '<script-argument>')
-        }
-
-        return @(New-PwshCompletionResult -CompletionText '<script-argument>' -ToolTip 'Argument passed to the script file.')
-    }
-
-    if (Test-PwshHasTerminalOption -TokensBeforeCurrent $tokensBeforeCurrent -TerminalOptions @('-Command', '-c', '-CommandWithArgs', '-cwa')) {
-        return @(Get-PwshCommandTextCompletions -CurrentWord $currentWord)
     }
 
     if (-not [string]::IsNullOrEmpty($currentWord) -and ($currentWord.StartsWith('-') -or $currentWord.StartsWith('/'))) {
