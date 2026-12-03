@@ -254,6 +254,29 @@ function Test-Sha1sumCheckMode {
     $false
 }
 
+function Test-Sha1sumTerminated {
+    # True when a committed '--' among the elements strictly left of the cursor word ended
+    # option parsing (sha1sum has no option that takes a value).
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        # Read by the value sha1sum receives: '--', "--" and `-- are the bare spelling.
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($text -ceq '--') {
+            return $true
+        }
+    }
+
+    $false
+}
+
 function Get-Sha1sumExcludedOptionSet {
     param([bool]$Checking)
 
@@ -285,7 +308,15 @@ function Complete-Sha1sumShortFlagCluster {
         }
     }
 
+    # A cluster that already mixes modes ('-bc', '-w' without verify mode) is invalid; offer
+    # nothing rather than extend it.
     $excluded = Get-Sha1sumExcludedOptionSet -Checking ($Checking -or 'c' -cin $usedLetters)
+    foreach ($letter in $usedLetters) {
+        if ($letter -cne 'c' -and ('-' + $letter) -cin $excluded) {
+            return @()
+        }
+    }
+
     @(
         foreach ($flag in $shortFlags) {
             $letter = $flag.Substring(1)
@@ -313,7 +344,8 @@ function Complete-Sha1sum {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    # After a committed '--' every word is a FILE operand, never an option.
+    if ($currentWord.StartsWith('-') -and -not (Test-Sha1sumTerminated -CommandAst $commandAst -CursorPosition $cursorPosition)) {
         $checking = Test-Sha1sumCheckMode -CommandAst $commandAst -CursorPosition $cursorPosition
         $excluded = Get-Sha1sumExcludedOptionSet -Checking $checking
         $optionMatches = @(
