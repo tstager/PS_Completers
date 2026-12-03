@@ -112,11 +112,36 @@ function Get-PrintenvCurrentToken {
     $Fallback
 }
 
+function ConvertTo-PrintenvOperandText {
+    # One literal argument: bare when safe and no quote was typed, otherwise in the quote the
+    # user typed (single by default). PowerShell reads ' and \u2018-\u201B as single quotes
+    # and " and \u201C-\u201E as double quotes. A bare name led by a dash (- or
+    # \u2013-\u2015) would be a parameter token, so it is quoted too.
+    param(
+        [string]$Value,
+        [string]$Quote
+    )
+
+    if (-not $Quote) {
+        if ($Value -notmatch '[\s{}();,|&<>''"`$@#\u2018-\u201E]' -and $Value -notmatch '^[-\u2013-\u2015]') {
+            return $Value
+        }
+
+        $Quote = "'"
+    }
+
+    if ($Quote -eq "'") {
+        return $Quote + ($Value -replace '([''\u2018-\u201B])', '$1$1') + $Quote
+    }
+
+    $Quote + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + $Quote
+}
+
 function Get-PrintenvValueCompletions {
     param([string]$Prefix = '')
 
     # A quoted or half-quoted token ('"PA') is matched on its bare text and the completion is
-    # re-quoted the same way so the replacement stays valid.
+    # rendered as one literal argument in the same quote. Tooltips never carry the value.
     $quote = ''
     $bare = $Prefix
     if ($bare.Length -gt 0 -and ($bare[0] -eq '"' -or $bare[0] -eq "'")) {
@@ -131,7 +156,7 @@ function Get-PrintenvValueCompletions {
     @(
         foreach ($entry in @(Get-ChildItem Env: | Sort-Object -Property Name)) {
             if ($entry.Name -like $pattern) {
-                New-PrintenvCompletionResult -CompletionText ($quote + $entry.Name + $quote) -ListItemText $entry.Name -ResultType 'ParameterValue' -ToolTip $entry.Value
+                New-PrintenvCompletionResult -CompletionText (ConvertTo-PrintenvOperandText -Value $entry.Name -Quote $quote) -ListItemText $entry.Name -ResultType 'ParameterValue' -ToolTip 'Environment variable.'
             }
         }
     )
@@ -172,7 +197,14 @@ function Complete-Printenv {
     }
 
     # printenv's only operand is an environment-variable name; the empty slot lists them all.
-    Get-PrintenvValueCompletions -Prefix $currentWord
+    # With no match the result is $null, which PowerShell reads as handled, so its filename
+    # fallback does not run.
+    $names = @(Get-PrintenvValueCompletions -Prefix $currentWord)
+    if ($names.Count -eq 0) {
+        return $null
+    }
+
+    $names
 }
 
 Register-ArgumentCompleter -Native -CommandName 'printenv', 'printenv.exe' -ScriptBlock {
