@@ -84,97 +84,23 @@ function Get-AttribSlashSwitchSpecs {
     )
 }
 
-function Get-AttribTokenState {
-    param(
-        [string]$Line,
-        [int]$CursorPosition
-    )
-
-    if ($null -eq $Line) {
-        $Line = ''
-    }
-
-    $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
-    $prefix = $Line.Substring(0, $safeCursor)
-    $tokens = New-Object System.Collections.Generic.List[string]
-    $builder = New-Object System.Text.StringBuilder
-    $quoteChar = [char]0
-
-    foreach ($character in $prefix.ToCharArray()) {
-        if (($character -eq [char]34) -or ($character -eq [char]39)) {
-            if ($quoteChar -eq [char]0) {
-                $quoteChar = $character
-            } elseif ($quoteChar -eq $character) {
-                $quoteChar = [char]0
-            }
-
-            [void]$builder.Append($character)
-            continue
-        }
-
-        if ([char]::IsWhiteSpace($character) -and $quoteChar -eq [char]0) {
-            if ($builder.Length -gt 0) {
-                $tokens.Add($builder.ToString())
-                [void]$builder.Clear()
-            }
-
-            continue
-        }
-
-        [void]$builder.Append($character)
-    }
-
-    $hasTrailingSpace = ($quoteChar -eq [char]0) -and ($prefix -match '\s$')
-    if ($builder.Length -gt 0) {
-        $tokens.Add($builder.ToString())
-    }
-
-    if ($hasTrailingSpace) {
-        return [pscustomobject]@{
-            CurrentToken = ''
-        }
-    }
-
-    return [pscustomobject]@{
-        CurrentToken = if ($tokens.Count -gt 0) { $tokens[$tokens.Count - 1] } else { '' }
-    }
-}
-
-function Get-AttribCommandTextForCompletion {
+function Get-AttribCurrentWord {
+    # The source text of the element holding the cursor, up to the cursor. The parser
+    # keeps a backtick-escaped space and the inside of an open quote in that one
+    # element, which is also the span PowerShell replaces.
     param(
         [System.Management.Automation.Language.CommandAst]$CommandAst,
         [int]$CursorPosition
     )
 
-    if ($null -eq $CommandAst) {
-        return [pscustomobject]@{
-            Line           = ''
-            CursorPosition = 0
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            return $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
         }
     }
 
-    $line = if ($null -ne $CommandAst.Extent -and $null -ne $CommandAst.Extent.Text) {
-        $CommandAst.Extent.Text
-    } else {
-        $CommandAst.ToString()
-    }
-
-    if ($null -eq $line) {
-        $line = ''
-    }
-
-    $startOffset = if ($null -ne $CommandAst.Extent) { $CommandAst.Extent.StartOffset } else { 0 }
-    $relativeCursor = [Math]::Max($CursorPosition - $startOffset, 0)
-    $trailingWhitespaceLength = $relativeCursor - $line.Length
-
-    if ($trailingWhitespaceLength -gt 0) {
-        $line += ' ' * $trailingWhitespaceLength
-    }
-
-    [pscustomobject]@{
-        Line           = $line
-        CursorPosition = $relativeCursor
-    }
+    ''
 }
 
 function Get-AttribToggleCompletions {
@@ -222,7 +148,20 @@ function Get-AttribPathCompletions {
     param([string]$CurrentWord)
 
     $results = New-Object System.Collections.Generic.List[System.Management.Automation.CompletionResult]
-    $inputPath = if ($null -eq $CurrentWord) { '' } else { $CurrentWord }
+    $typedWord = if ($null -eq $CurrentWord) { '' } else { $CurrentWord }
+    $inputPath = $typedWord
+
+    # CompleteFilename reads quotes but not backtick escapes in a bare word, so a bare word
+    # goes in as the literal value the tokenizer reads ('C:\Program` Fi' is 'C:\Program Fi').
+    # Only the lookup uses that value; the no-match echo keeps the typed escapes.
+    if ($inputPath.Contains('`') -and $inputPath -notmatch '^[''"\u2018-\u201E]') {
+        $tokens = $null
+        $parseErrors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseInput($inputPath, [ref]$tokens, [ref]$parseErrors)
+        if ($tokens[0] -is [System.Management.Automation.Language.StringLiteralToken]) {
+            $inputPath = $tokens[0].Value
+        }
+    }
 
     foreach ($item in [System.Management.Automation.CompletionCompleters]::CompleteFilename($inputPath)) {
         [void]$results.Add([System.Management.Automation.CompletionResult]::new(
@@ -234,7 +173,7 @@ function Get-AttribPathCompletions {
     }
 
     if ($results.Count -eq 0) {
-        $fallback = if ([string]::IsNullOrWhiteSpace($inputPath)) { '<path>' } else { $inputPath }
+        $fallback = if ([string]::IsNullOrWhiteSpace($typedWord)) { '<path>' } else { $typedWord }
         [void]$results.Add((New-AttribCompletionResult -CompletionText $fallback -ResultType 'ParameterValue' -ToolTip 'File or directory path or wildcard operand.'))
     }
 
@@ -248,9 +187,7 @@ function Complete-Attrib {
         [int]$cursorPosition
     )
 
-    $commandState = Get-AttribCommandTextForCompletion -CommandAst $commandAst -CursorPosition $cursorPosition
-    $tokenState = Get-AttribTokenState -Line $commandState.Line -CursorPosition $commandState.CursorPosition
-    $currentWord = if ($null -eq $tokenState.CurrentToken) { '' } else { $tokenState.CurrentToken }
+    $currentWord = Get-AttribCurrentWord -CommandAst $commandAst -CursorPosition $cursorPosition
 
     if ([string]::IsNullOrEmpty($currentWord)) {
         return @(Get-AttribPathCompletions -CurrentWord '')
