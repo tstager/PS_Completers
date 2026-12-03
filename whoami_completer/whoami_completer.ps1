@@ -64,16 +64,59 @@ function Initialize-WhoamiCompletionCatalog {
         $catalog.SwitchInfo[$entry.Key] = $entry.Value
     }
 
-    # 'whoami' can resolve to GNU coreutils whoami (Git for Windows puts it
-    # ahead of System32 on PATH); that build takes only --help and --version
-    # and rejects every Windows slash switch, so model the binary the shell
-    # will actually launch.
-    $resolved = Get-Command -Name 'whoami' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    $windowsBuild = Join-Path -Path $env:SystemRoot -ChildPath 'System32\whoami.exe'
-    $catalog.GnuBuild = [bool]($resolved -and $resolved.Source -and
-        -not $resolved.Source.Equals($windowsBuild, [System.StringComparison]::OrdinalIgnoreCase))
-
+    $catalog.GnuBuildByCommand = @{}
     $catalog.Initialized = $true
+}
+
+function Test-WhoamiWindowsDirectory {
+    # The Windows build lives in the system directories: System32, SysWOW64 (the 32-bit
+    # copy) and Sysnative (System32 seen from a 32-bit process).
+    param([string]$Path)
+
+    $directory = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($Path))
+    foreach ($name in @('System32', 'SysWOW64', 'Sysnative')) {
+        if ($directory.Equals((Join-Path -Path $env:SystemRoot -ChildPath $name), [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+
+    $false
+}
+
+function Test-WhoamiGnuBuild {
+    # 'whoami' can resolve to GNU coreutils whoami (Git for Windows puts it ahead of
+    # System32 on PATH); that build takes only --help and --version and rejects every
+    # Windows slash switch. The build is the application the command line names, and it
+    # is the Windows one when it sits in a Windows system directory. A bare name is looked
+    # up on PATH once per session. An explicit path is judged from its text alone (made
+    # absolute against the current location), so a typed share path is never touched.
+    param([System.Management.Automation.Language.CommandAst]$CommandAst)
+
+    $catalog = Get-WhoamiCompletionCatalog
+    $nameElement = $CommandAst.CommandElements[0]
+    $invokedName = if ($nameElement -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $nameElement.Value } else { $nameElement.Extent.Text }
+    if ($invokedName -match '[\\/]') {
+        if ([System.IO.Path]::IsPathFullyQualified($invokedName)) {
+            return -not (Test-WhoamiWindowsDirectory -Path $invokedName)
+        }
+
+        $provider = $null
+        $drive = $null
+        try {
+            $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($invokedName, [ref]$provider, [ref]$drive)
+        } catch {
+            return $false
+        }
+
+        return $provider.Name -eq 'FileSystem' -and -not (Test-WhoamiWindowsDirectory -Path $fullPath)
+    }
+
+    if (-not $catalog.GnuBuildByCommand.ContainsKey($invokedName)) {
+        $resolved = Get-Command -Name $invokedName -CommandType Application -ErrorAction Ignore | Select-Object -First 1
+        $catalog.GnuBuildByCommand[$invokedName] = [bool]($resolved -and $resolved.Source -and -not (Test-WhoamiWindowsDirectory -Path $resolved.Source))
+    }
+
+    $catalog.GnuBuildByCommand[$invokedName]
 }
 
 function Get-WhoamiGnuCompletions {
@@ -206,6 +249,7 @@ function Get-WhoamiCommandState {
 function Get-WhoamiFormatCompletions {
     param(
         [string]$CurrentWord,
+        [string]$TypedWord,
         [bool]$NoHeaderAlreadySpecified
     )
 
@@ -227,8 +271,9 @@ function Get-WhoamiFormatCompletions {
         $results.Add((New-WhoamiCompletionResult -CompletionText $value -ResultType 'ParameterValue' -ToolTip 'Output format.'))
     }
 
-    if ($results.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($CurrentWord)) {
-        $results.Add((New-WhoamiCompletionResult -CompletionText $CurrentWord -ResultType 'ParameterValue' -ToolTip 'Output format.'))
+    # An unknown value is kept as typed: the whole word, since that is what is replaced.
+    if ($results.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($TypedWord)) {
+        $results.Add((New-WhoamiCompletionResult -CompletionText $TypedWord -ResultType 'ParameterValue' -ToolTip 'Output format.'))
     }
 
     @($results.ToArray())
@@ -325,29 +370,42 @@ function Complete-Whoami {
         Get-WhoamiCurrentToken -Line $line -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
     }
 
+    # Settled words are read by the argument whoami receives, so a quoted '/UPN' is the
+    # same switch as the bare spelling.
     $tokensBeforeCurrent = @(
         $commandAst.CommandElements |
             Select-Object -Skip 1 |
             Where-Object { $_.Extent.EndOffset -lt $cursorPosition } |
-            ForEach-Object { $_.Extent.Text }
+            ForEach-Object {
+                if ($_ -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $_.Value } else { $_.Extent.Text }
+            }
     )
 
-    if ((Get-WhoamiCompletionCatalog).GnuBuild) {
+    # PowerShell replaces the whole word under the cursor, so text that is kept unchanged
+    # is the whole word, including any part right of the cursor.
+    $typedWord = ''
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $element.Extent.EndOffset) {
+            $typedWord = $element.Extent.Text
+        }
+    }
+
+    if (Test-WhoamiGnuBuild -CommandAst $commandAst) {
         return @(Get-WhoamiGnuCompletions -CurrentWord $currentWord)
     }
 
     $state = Get-WhoamiCommandState -TokensBeforeCurrent $tokensBeforeCurrent
 
     if ($state.UsedSwitchLookup.ContainsKey('/?')) {
-        return @(Get-WhoamiTerminalCompletions -CurrentWord $currentWord -ToolTip 'No further arguments are valid after /?.')
+        return @(Get-WhoamiTerminalCompletions -CurrentWord $typedWord -ToolTip 'No further arguments are valid after /?.')
     }
 
     if ($state.IdentityModeSwitch) {
-        return @(Get-WhoamiTerminalCompletions -CurrentWord $currentWord -ToolTip 'No further arguments are valid after an identity-format switch.')
+        return @(Get-WhoamiTerminalCompletions -CurrentWord $typedWord -ToolTip 'No further arguments are valid after an identity-format switch.')
     }
 
     if ($state.ValueContext -eq '/FO') {
-        return @(Get-WhoamiFormatCompletions -CurrentWord $currentWord -NoHeaderAlreadySpecified:$state.UsedSwitchLookup.ContainsKey('/NH'))
+        return @(Get-WhoamiFormatCompletions -CurrentWord $currentWord -TypedWord $typedWord -NoHeaderAlreadySpecified:$state.UsedSwitchLookup.ContainsKey('/NH'))
     }
 
     if ([string]::IsNullOrWhiteSpace($currentWord) -or $currentWord.StartsWith('/')) {
@@ -357,7 +415,7 @@ function Complete-Whoami {
         }
 
         if ($state.HasAllMode -or $state.HasDetailMode -or $state.HasReportPrelude) {
-            return @(Get-WhoamiTerminalCompletions -CurrentWord $currentWord -ToolTip 'No further arguments are valid for the current whoami mode.')
+            return @(Get-WhoamiTerminalCompletions -CurrentWord $typedWord -ToolTip 'No further arguments are valid for the current whoami mode.')
         }
     }
 

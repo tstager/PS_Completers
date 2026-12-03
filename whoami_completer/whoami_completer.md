@@ -46,6 +46,7 @@ The completer:
   - whether `/FO` is currently expecting a format value
   - the selected `/FO` value, if any
   - whether a report-prelude state exists because `/FO` or `/NH` was entered before the report selector
+- reads those earlier tokens by the argument whoami receives, so a quoted `'/UPN'` or `"/FO"` routes like the bare switch
 
 ## Key completion behaviors / supported values
 ### Root switch completion
@@ -58,11 +59,11 @@ At the root, the completer suggests:
 `/FO` and `/NH` are not advertised on an empty command line, but they are still available when the user explicitly starts typing them, because runtime accepts those switches before `/USER` or `/ALL`.
 
 ### Identity mode
-After `/UPN`, `/FQDN`, or `/LOGONID`, the completer treats the command as terminal: typed text is echoed back unchanged so accepting a completion never rewrites it, and an empty word returns no result rather than a literal space.
+After `/UPN`, `/FQDN`, or `/LOGONID`, the completer treats the command as terminal: typed text is echoed back unchanged so accepting a completion never rewrites it, and an empty word returns no result rather than a literal space. The echo is the whole word under the cursor, because that is what PowerShell replaces: Tab inside `abc|def` keeps `abcdef`.
 
 ### Which whoami binary
 
-`whoami` can resolve to GNU coreutils `whoami.exe` when Git for Windows' `usr\bin` precedes `System32` on `PATH`. That build takes only `--help` and `--version` and rejects every Windows slash switch, so the completer checks which application `Get-Command whoami` resolves first (once per session) and offers `--help` / `--version` instead of the Windows switch set when it is not `System32\whoami.exe`.
+`whoami` can resolve to GNU coreutils `whoami.exe` when Git for Windows' `usr\bin` precedes `System32` on `PATH`. That build takes only `--help` and `--version` and rejects every Windows slash switch, so the completer checks which application the command line names and offers `--help` / `--version` instead of the Windows switch set when it is not in a Windows system directory (`System32`, `SysWOW64` or `Sysnative` under `%SystemRoot%`). A bare `whoami` or `whoami.exe` is looked up on `PATH` (once per session per name). An explicit path such as `C:\Windows\SysWOW64\whoami.exe` is judged from its text alone, made absolute against the current location, so it gets the Windows switches even when bare `whoami` resolves to GNU, and a typed share path (`\\server\share\whoami.exe`) is never looked up.
 
 ### Detail-report mode
 After any of `/USER`, `/GROUPS`, `/CLAIMS`, or `/PRIV`, the completer:
@@ -83,7 +84,7 @@ If `/NH` is already present, `/FO` is restricted to:
 - `TABLE`
 - `CSV`
 
-When the user has typed a non-matching token in the `/FO` value slot, the completer echoes that token back as a `ParameterValue` result to suppress filesystem fallback.
+When the user has typed a non-matching token in the `/FO` value slot, the completer echoes that whole token back as a `ParameterValue` result to suppress filesystem fallback.
 
 ### `/NH` handling
 `/NH` is treated as a switch, not a value. The completer suppresses `/NH` once `/FO LIST` is selected.
