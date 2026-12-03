@@ -54,7 +54,7 @@ offers `/?`.
 
 ### Token-state parsing
 
-The completer reconstructs the current token when needed and scans prior arguments to determine:
+The completer reads the parser's command elements that end before the cursor, by their literal value (either quote style, backtick escapes, nothing evaluated), so `-p 'Demo App'` is one process argument. Text right of the cursor does not change the slot. From those settled arguments it determines:
 
 - whether the current slot is the value for `-c` or `-p`
 - which of handle's three alternative groups the line has committed to
@@ -100,6 +100,12 @@ No sample handle values are offered. `-c` closes an arbitrary handle in another 
 In normal search mode it offers both names and PIDs, with names first: handle's own help for `-p` says "partial name accepted", so names are the primary input and are kept in a separate sorted list rather than being buried behind 500 lexically sorted digits. PID 0 (Idle) is skipped, and each PID's tooltip names its owning process.
 
 In close-handle mode, it falls back to PID-oriented suggestions or a `<pid>` placeholder.
+
+A process name is inserted as one literal argument: a name with a space or a PowerShell metacharacter (`$`, `;`, `#`, quotes and so on) is single-quoted, and the menu shows the raw name. A typed prefix with an opening quote (`-p 'De`) is matched by its value.
+
+### Placeholders
+
+Placeholders such as `<hex-handle>`, `<pid>` and `<name-fragment>` are menu text. Accepting one inserts it single-quoted (`'<hex-handle>'`), one literal argument to replace, never redirection syntax.
 
 ### Trailing search fragment
 

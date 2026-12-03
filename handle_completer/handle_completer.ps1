@@ -28,62 +28,65 @@ function New-HandleCompletionResult {
     param(
         [string]$CompletionText,
         [string]$ResultType,
-        [string]$ToolTip
+        [string]$ToolTip,
+        [string]$ListItemText
     )
 
     if ([string]::IsNullOrWhiteSpace($ToolTip)) {
         $ToolTip = $CompletionText
     }
 
+    if ([string]::IsNullOrEmpty($ListItemText)) {
+        $ListItemText = $CompletionText
+    }
+
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
-        $CompletionText,
+        $ListItemText,
         $ResultType,
         $ToolTip
     )
 }
 
-function Get-HandleCurrentToken {
-    param(
-        [string]$Line,
-        [int]$CursorPosition,
-        [string]$Fallback
-    )
+function ConvertTo-HandleLiteralArgument {
+    # Renders a value as one literal PowerShell argument: bare only when every character
+    # is inert, otherwise single-quoted with ' and the typographic single quotes doubled.
+    param([string]$Value)
 
-    if ([string]::IsNullOrWhiteSpace($Line)) {
-        return $Fallback
+    if ($Value -match '^[\w.\\/:+=][\w.\\/:+=-]*$') {
+        return $Value
     }
 
-    if ($CursorPosition -gt $Line.Length) {
-        return ''
-    }
-
-    $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
-    $prefix = $Line.Substring(0, $safeCursor)
-    if ($prefix -match '\s$') {
-        return ''
-    }
-
-    $parts = @([regex]::Matches($prefix, '"[^"]*"|\S+') | ForEach-Object { $_.Value })
-    if ($parts.Count -gt 0) {
-        return $parts[-1]
-    }
-
-    $Fallback
+    "'" + ($Value -replace "['$([char]0x2018)-$([char]0x201B)]", '$0$0') + "'"
 }
 
 function Remove-HandleOuterQuotes {
+    # The value of a typed word: the tokenizer drops either quote style, an unterminated
+    # opening quote included, and undoes backtick escapes, without evaluating anything.
     param([string]$Value)
 
     if ([string]::IsNullOrEmpty($Value)) {
         return ''
     }
 
-    if ($Value.Length -ge 2 -and $Value.StartsWith('"') -and $Value.EndsWith('"')) {
-        return $Value.Substring(1, $Value.Length - 2)
+    $tokens = $null
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens.Count -gt 0 -and $tokens[0] -is [System.Management.Automation.Language.StringToken]) {
+        return $tokens[0].Value
     }
 
-    $Value.TrimStart('"')
+    $Value
+}
+
+function Get-HandleElementValue {
+    param([System.Management.Automation.Language.Ast]$Element)
+
+    if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $Element.Value
+    }
+
+    $Element.Extent.Text
 }
 
 function Get-HandleStaticSwitchCatalog {
@@ -253,8 +256,10 @@ function New-HandleLiteralValueResults {
     )
 
     if ([string]::IsNullOrWhiteSpace($CurrentValue)) {
+        # The placeholder is display text; accepting it inserts one quoted literal, not
+        # redirection syntax.
         return @(
-            New-HandleCompletionResult -CompletionText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
+            New-HandleCompletionResult -CompletionText (ConvertTo-HandleLiteralArgument -Value $Placeholder) -ListItemText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
         )
     }
 
@@ -310,7 +315,7 @@ function Get-HandleProcessCompletions {
             ([string]::IsNullOrWhiteSpace($typedValue) -or $_.CompletionText.StartsWith($typedValue, [System.StringComparison]::OrdinalIgnoreCase))
         } |
         ForEach-Object {
-            New-HandleCompletionResult -CompletionText $_.CompletionText -ResultType $_.ResultType -ToolTip $_.ToolTip
+            New-HandleCompletionResult -CompletionText (ConvertTo-HandleLiteralArgument -Value $_.CompletionText) -ListItemText $_.CompletionText -ResultType $_.ResultType -ToolTip $_.ToolTip
         }
 
     if (@($results).Count -gt 0) {
@@ -466,27 +471,18 @@ function Complete-Handle {
 
     Initialize-HandleCompletionCatalog
 
-    $line = $commandAst.ToString()
-    $safeCursor = [Math]::Min([Math]::Max($cursorPosition - $commandAst.Extent.StartOffset, 0), $line.Length)
-    $linePrefix = $line.Substring(0, $safeCursor)
-    $commandTokens = @([regex]::Matches($linePrefix, '"[^"]*"|\S+') | ForEach-Object { $_.Value })
-    # Wrap the whole if-expression in @(): an [object[]]-constrained assignment from a
-    # branch that yields nothing binds $null, and re-wrapping that $null manufactures a
-    # one-element array holding $null, which would make every Count -eq 0 test false.
-    $argumentTokens = @(if ($commandTokens.Count -gt 1) { $commandTokens | Select-Object -Skip 1 })
-
-    $currentWord = if ([string]::IsNullOrEmpty($wordToComplete)) {
-        Get-HandleCurrentToken -Line $line -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
-    } else {
-        $wordToComplete
+    # Settled arguments are the parser's elements that end before the cursor, read by
+    # their literal value, so a quoted process name with a space stays one argument.
+    $tokensBeforeCurrent = [System.Collections.Generic.List[string]]::new()
+    $currentWord = ''
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.EndOffset -lt $cursorPosition) {
+            $tokensBeforeCurrent.Add((Get-HandleElementValue -Element $element))
+        } elseif ($extent.StartOffset -lt $cursorPosition) {
+            $currentWord = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset)
+        }
     }
-
-    $hasTrailingSpace = [string]::IsNullOrEmpty($currentWord) -and (($linePrefix -match '\s$') -or (($cursorPosition - $commandAst.Extent.StartOffset) -gt $line.Length))
-    $tokensBeforeCurrent = @(if ($hasTrailingSpace) {
-            $argumentTokens
-        } elseif ($argumentTokens.Count -gt 0) {
-            $argumentTokens | Select-Object -First ($argumentTokens.Count - 1)
-        })
 
     $state = Get-HandleCommandState -TokensBeforeCurrent $tokensBeforeCurrent
 
@@ -520,7 +516,8 @@ function Complete-Handle {
         }
 
         if ($state.Mode -ne 'close' -and -not $state.NameTarget) {
-            $results.Add((New-HandleCompletionResult -CompletionText $script:HandleCompletionCatalog.SearchPlaceholder -ResultType 'ParameterValue' -ToolTip 'Object name fragment to search for.'))
+            $placeholder = $script:HandleCompletionCatalog.SearchPlaceholder
+            $results.Add((New-HandleCompletionResult -CompletionText (ConvertTo-HandleLiteralArgument -Value $placeholder) -ListItemText $placeholder -ResultType 'ParameterValue' -ToolTip 'Object name fragment to search for.'))
         }
 
         return @($results.ToArray())
