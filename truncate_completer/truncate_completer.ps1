@@ -3,6 +3,64 @@
 
 Set-StrictMode -Version 2.0
 
+function Invoke-TruncateHelp {
+    # Standard output of '<Path> --help', or $null. Stdin is closed, one 3-second deadline covers
+    # both the end of the output and the exit, and output goes into a fixed 256 KB buffer, so a
+    # write past the cap faults the copy instead of growing memory. A child that fails, hangs,
+    # floods or exits non-zero yields $null and is killed with its process tree; standard error
+    # is discarded, so diagnostics never reach the parser.
+    param([string]$Path)
+
+    $text = $null
+    $started = $false
+    $errorCountBefore = $Error.Count
+    $process = [System.Diagnostics.Process]::new()
+    $bytes = [byte[]]::new(256KB)
+    $buffer = [System.IO.MemoryStream]::new($bytes, $true)
+    try {
+        $process.StartInfo = [System.Diagnostics.ProcessStartInfo]::new($Path)
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardInput = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        [void]$process.StartInfo.ArgumentList.Add('--help')
+
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $started = $process.Start()
+        $process.StandardInput.Close()
+        $copy = $process.StandardOutput.BaseStream.CopyToAsync($buffer)
+        [void]$process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        if ($copy.Wait(3000) -and
+            $process.WaitForExit([int][math]::Max(0, 3000 - $clock.ElapsedMilliseconds)) -and
+            $process.ExitCode -eq 0) {
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes, 0, [int]$buffer.Position)
+        }
+    } catch {
+        $text = $null
+    } finally {
+        if ($started) {
+            try {
+                if (-not $process.HasExited) {
+                    $process.Kill($true)
+                }
+            } catch {
+                $text = $null
+            }
+        }
+
+        $process.Dispose()
+        $buffer.Dispose()
+        # A tool that fails, hangs or floods means the static fallback, not a fault to leave
+        # in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+    }
+
+    $text
+}
+
 function Get-TruncateCompletionOptions {
     $cache = Get-Variable -Name 'TruncateCompletionOptions' -Scope Script -ErrorAction Ignore
     if ($null -ne $cache -and $null -ne $cache.Value) {
@@ -10,41 +68,36 @@ function Get-TruncateCompletionOptions {
     }
 
     $fallbackOptions = @('-c', '--no-create', '-o', '--io-blocks', '-r', '--reference', '-s', '--size', '--help', '--version')
-    $commandCandidates = @('truncate.exe', 'truncate')
-    foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
-        if ($null -eq $command) {
-            continue
-        }
+    # Only the first application found is asked for help, so one deadline bounds the cold Tab.
+    $command = @('truncate.exe', 'truncate' | ForEach-Object { Get-Command -Name $_ -CommandType Application -ErrorAction Ignore }) | Select-Object -First 1
+    $helpOutput = if ($null -ne $command) { Invoke-TruncateHelp -Path $command.Source }
+    if (-not [string]::IsNullOrWhiteSpace($helpOutput)) {
+        $helpOutput = $helpOutput -replace '\e\[[0-9;?]*[ -/]*[@-~]', ''
 
-        try {
-            $helpOutput = $null | & $command.Source --help 2>&1 | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' } | Out-String
-        } catch {
-            continue
-        }
-
-        if ([string]::IsNullOrWhiteSpace($helpOutput)) {
-            continue
-        }
-
+        # Options come only from declaration rows: an indented line that starts with the option
+        # spellings ('-c, --no-create', '-d, --date=STRING', '-t STAMP') followed by two spaces
+        # and the description, or by nothing. Prose, notes and diagnostics that merely mention
+        # an option are not rows.
         $options = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $descriptions = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+        $spelling = '-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:\[?=[^\s,\]]+\]?|\s<[^>]+>|\s[A-Z][A-Z_]*)?'
         foreach ($line in ([regex]::Split($helpOutput, '\r?\n'))) {
-            foreach ($match in [regex]::Matches($line, '(?<!\S)(--?[A-Za-z0-9][A-Za-z0-9-]*)(?=(\s|,|=|\[|$))')) {
-                $rawOption = $match.Groups[1].Value
-                $normalized = $rawOption.Trim()
-                if ($normalized.StartsWith('--')) {
-                    $normalized = $normalized -replace '\[.*$', ''
-                    $normalized = $normalized -replace '=.*$', ''
-                }
-                if ($normalized -match '^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$') {
-                    [void]$options.Add($normalized)
-                if (-not $descriptions.ContainsKey($normalized)) {
-                    $description = ($line -replace '^\s*(?:-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:[=\[]\S*)?[,\s]+)+', '').Trim()
-                    if ($description -and $description -ne $line.Trim()) {
-                        $descriptions[$normalized] = $description
-                    }
-                }
+            $row = [regex]::Match($line, "^\s{1,8}(?<decl>$spelling(?:,\s*$spelling)*)(?:\s{2,}(?<desc>\S.*?))?\s*$")
+            if (-not $row.Success) {
+                continue
+            }
+
+            # The spellings are the declaration's comma-separated names plus any marked alias
+            # field in the description ('[alias: -C]').
+            $names = @([regex]::Matches($row.Groups['decl'].Value, '(?:^|,\s*)(?<name>-{1,2}[A-Za-z0-9][A-Za-z0-9-]*)') | ForEach-Object { $_.Groups['name'].Value })
+            foreach ($aliasField in [regex]::Matches($row.Groups['desc'].Value, '\[(?:short )?alias(?:es)?: (?<list>[^\]]+)\]')) {
+                $names += @([regex]::Matches($aliasField.Groups['list'].Value, '(?<![\w-])-{1,2}[A-Za-z0-9][A-Za-z0-9-]*') | ForEach-Object { $_.Value })
+            }
+
+            foreach ($normalized in $names) {
+                [void]$options.Add($normalized)
+                if ($row.Groups['desc'].Success -and -not $descriptions.ContainsKey($normalized)) {
+                    $descriptions[$normalized] = $row.Groups['desc'].Value
                 }
             }
         }
@@ -202,9 +255,47 @@ function Get-TruncatePathCompletions {
     }
 }
 
+function Get-TruncateWordState {
+    # Reads the elements that end before the active word: a separate -r/-s (or long form)
+    # leaves its value pending, and a '--' that is not such a value ends option parsing. A
+    # quoted or escaped element counts by the argument truncate receives. Text right of the
+    # cursor is never read.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $valueOptions = @('-r', '--reference', '-s', '--size')
+    $pendingOption = $null
+    $optionsEnded = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($null -ne $pendingOption) {
+            $pendingOption = $null
+        } elseif ($optionsEnded) {
+            continue
+        } elseif ($text -ceq '--') {
+            $optionsEnded = $true
+        } elseif ($text -cin $valueOptions) {
+            $pendingOption = $text
+        }
+    }
+
+    [pscustomobject]@{
+        PendingOption = $pendingOption
+        OptionsEnded  = $optionsEnded
+    }
+}
+
 function Get-TruncateOptionValueCompletions {
     param(
-        [string[]]$TokensBeforeCurrent,
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition,
+        [AllowNull()][string]$PendingOption,
         [string]$CurrentWord
     )
 
@@ -213,9 +304,10 @@ function Get-TruncateOptionValueCompletions {
     $table['--reference'] = 'path'
     # SIZE grammar from the help: optional modifier prefix, integer, optional unit (K/M/G/T/P/E/Z/Y
     # are powers of 1024, KB/MB/GB/... powers of 1000). '<' and '>' are PowerShell operators, so
-    # those two forms are emitted quoted.
+    # those two forms are emitted quoted. The plain form inserts an editable example; '<size>'
+    # is only its list text.
     $sizes = @(
-        @{ Text = '<size>'; Tip = 'Set the size to SIZE bytes (or I/O blocks with --io-blocks).' }
+        @{ Text = '1'; List = '<size>'; Tip = 'Set the size to SIZE bytes (or I/O blocks with --io-blocks).' }
         @{ Text = '+1M'; Tip = "'+' extend by SIZE." }
         @{ Text = '-1M'; Tip = "'-' reduce by SIZE." }
         @{ Text = '<1M'; Quoted = "'<1M'"; Tip = "'<' at most SIZE." }
@@ -232,17 +324,16 @@ function Get-TruncateOptionValueCompletions {
     $table['-s'] = $sizes
     $table['--size'] = $sizes
 
-    $option = $null
+    # A pending option comes from the words before the cursor, so mid-line editing keeps the
+    # value slot and a leading '-' (the reduce-by form) stays in the SIZE slot instead of the
+    # option catalog.
+    $option = $PendingOption
     $prefix = $CurrentWord
     $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+    if ([string]::IsNullOrEmpty($option) -and $CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
         $option = $Matches['option']
         $prefix = $Matches['value']
         $attached = $option + '='
-    } elseif ($null -ne $TokensBeforeCurrent -and $TokensBeforeCurrent.Count -gt 0 -and $table.ContainsKey($TokensBeforeCurrent[-1])) {
-        # The option is the token before the cursor, so mid-line editing keeps the value slot and
-        # a leading '-' (the reduce-by form) stays in the SIZE slot instead of the option catalog.
-        $option = $TokensBeforeCurrent[-1]
     }
 
     if ([string]::IsNullOrEmpty($option) -or -not $table.ContainsKey($option)) {
@@ -268,7 +359,7 @@ function Get-TruncateOptionValueCompletions {
         }
     }
 
-    @(
+    $results = @(
         foreach ($entry in $spec) {
             if (-not $entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
                 continue
@@ -282,9 +373,23 @@ function Get-TruncateOptionValueCompletions {
                 $entry.Text
             }
 
-            New-TruncateCompletionResult -CompletionText ($attached + $completion) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+            $listText = if ($entry.ContainsKey('List')) { $entry.List } else { $entry.Text }
+            New-TruncateCompletionResult -CompletionText ($attached + $completion) -ListItemText $listText -ResultType 'ParameterValue' -ToolTip $entry.Tip
         }
     )
+    if ($results.Count -gt 0) {
+        return $results
+    }
+
+    # The SIZE slot is owned even when no sample matches (1f, 12345): the whole typed word is
+    # kept, so PowerShell's filename fallback cannot offer a file in its place.
+    foreach ($element in $CommandAst.CommandElements) {
+        if ($element.Extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $element.Extent.EndOffset) {
+            return @(New-TruncateCompletionResult -CompletionText $element.Extent.Text -ResultType 'ParameterValue' -ToolTip 'SIZE: an integer with an optional modifier prefix and unit.')
+        }
+    }
+
+    @()
 }
 
 function Get-TruncateOptionDescription {
@@ -308,15 +413,18 @@ function Complete-Truncate {
 
     $currentWord = Get-TruncateCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $tokensBeforeCurrent = @(
-        foreach ($element in ($commandAst.CommandElements | Select-Object -Skip 1)) {
-            if ($element.Extent.EndOffset -lt $cursorPosition) {
-                $element.Extent.Text
-            }
-        }
-    )
+    $wordState = Get-TruncateWordState -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-TruncateOptionValueCompletions -TokensBeforeCurrent $tokensBeforeCurrent -CurrentWord $currentWord)
+    # After '--' every word is a FILE operand, a dash-leading one too.
+    if ($wordState.OptionsEnded) {
+        if ([string]::IsNullOrEmpty($currentWord)) {
+            return @()
+        }
+
+        return Get-TruncatePathCompletions -InputPath $currentWord
+    }
+
+    $optionValues = @(Get-TruncateOptionValueCompletions -CommandAst $commandAst -CursorPosition $cursorPosition -PendingOption $wordState.PendingOption -CurrentWord $currentWord)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
