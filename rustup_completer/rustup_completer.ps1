@@ -10,6 +10,7 @@ function Get-RustupCache {
         HelpByKey      = @{}
         Toolchains     = $null
         Installed      = $null
+        Default        = $null
         Targets        = @{}
         Components     = @{}
         HostTriples    = $null
@@ -30,7 +31,7 @@ function Resolve-RustupCommandPath {
         return $cache.CommandPath
     }
 
-    $command = Get-Command -Name 'rustup.exe', 'rustup' -ErrorAction Ignore | Select-Object -First 1
+    $command = Get-Command -Name 'rustup.exe', 'rustup' -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($command) {
         $cache.CommandPath = if ($command.Source) { $command.Source } else { $command.Name }
     }
@@ -283,8 +284,11 @@ function Get-RustupKnownToolchains {
 
     $names = New-Object System.Collections.Generic.List[string]
     foreach ($line in (Invoke-RustupText -Arguments @('toolchain', 'list'))) {
-        if ($line -match '^([^\s]+)') {
+        if ($line -match '^([^\s]+)(?:\s+\((?<marks>[^)]*)\))?') {
             $value = $matches[1].Trim()
+            if ($matches['marks'] -match '\bdefault\b') {
+                $cache.Default = $value
+            }
             if (-not [string]::IsNullOrWhiteSpace($value) -and -not $names.Contains($value)) {
                 $names.Add($value)
             }
@@ -306,18 +310,34 @@ function Get-RustupKnownToolchains {
 function Resolve-RustupScopeToolchain {
     param([string]$Name)
 
-    # Only an installed toolchain scopes a list: 'stable' or '1.95.0' match
-    # their host-qualified names. Anything else keeps the unscoped list, so a
-    # lookup never asks rustup about (or auto-installs) a missing toolchain.
+    # Only an installed toolchain scopes a list, and the list is asked for by its full
+    # installed name. rustup completes a short name ('stable', '1.95.0') with the default
+    # host triple, taken here from the default toolchain's name, so a short name resolves
+    # only to '<name>-<that host>'. A rolling 'nightly' is not an installed dated nightly,
+    # 'my' is not the custom 'my-toolchain', and another host's 'stable' is not picked.
+    # Anything else keeps the unscoped list, so a lookup never asks rustup about (or
+    # auto-installs) a missing toolchain.
     $Name = Remove-RustupOuterQuotes -Value $Name
     if ([string]::IsNullOrWhiteSpace($Name)) {
         return $null
     }
 
     $null = Get-RustupKnownToolchains
-    foreach ($installed in @((Get-RustupCache).Installed)) {
-        if ($installed -ceq $Name -or $installed.StartsWith($Name + '-', [System.StringComparison]::Ordinal)) {
-            return $Name
+    $cache = Get-RustupCache
+    if (@($cache.Installed) -ccontains $Name) {
+        return $Name
+    }
+
+    $default = [string]$cache.Default
+    foreach ($installed in @($cache.Installed)) {
+        if (-not $installed.StartsWith($Name + '-', [System.StringComparison]::Ordinal)) {
+            continue
+        }
+
+        $hostTriple = $installed.Substring($Name.Length + 1)
+        if ($hostTriple -cmatch '^[a-z][a-z0-9_.]*(?:-[a-z0-9_.]+){2,3}$' -and
+            $default.EndsWith('-' + $hostTriple, [System.StringComparison]::Ordinal)) {
+            return $installed
         }
     }
 
