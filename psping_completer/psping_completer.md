@@ -4,7 +4,7 @@
 
 `psping_completer.ps1` registers a native PowerShell argument completer for `psping` and `psping.exe`.
 
-The completer follows the repository's standalone pattern: a single self-contained `.ps1` script plus this companion markdown document. It uses static mode and switch metadata for the command grammar, while doing a lightweight local root-help check once per session when `psping` is installed. The grammar is still owned by static metadata because the local WindowsApps help surface is incomplete for some modes.
+The completer follows the repository's standalone pattern: a single self-contained `.ps1` script plus this companion markdown document. It uses static mode and switch metadata for the command grammar and never starts `psping` during completion, because the local WindowsApps help surface is incomplete for some modes.
 
 ## Registration and command names
 
@@ -43,7 +43,7 @@ That keeps the registered runtime behavior aligned with the actual PsPing help g
 
 ### Mode-sensitive switch completion
 
-The completer tracks a lightweight command state from the tokens before the cursor and chooses one of these syntax surfaces:
+The completer tracks a lightweight command state from the arguments that end before the word being completed (with the cursor right after `-i` in `psping -i 1 -b`, the later `1 -b` does not count, so `-i` is still offered) and chooses one of these syntax surfaces:
 
 - generic / undecided
 - ICMP ping
@@ -123,7 +123,7 @@ The completer also covers:
 
 ## Why the grammar is mostly static
 
-Local `psping.exe` is commonly available through a WindowsApps alias and its help output is not complete enough to serve as the sole source of truth. In particular, the locally observed TCP help omits `-l`, while the Microsoft Sysinternals documentation includes it in the TCP ping usage. Because of that, this completer keeps the grammar static and only uses a cached local root-help read as a lightweight validation signal.
+Local `psping.exe` is commonly available through a WindowsApps alias and its help output is not complete enough to serve as the sole source of truth. In particular, the locally observed TCP help omits `-l`, while the Microsoft Sysinternals documentation includes it in the TCP ping usage. Because of that, this completer keeps the grammar static and does not read local help at all.
 
 ## Usage / loading example
 

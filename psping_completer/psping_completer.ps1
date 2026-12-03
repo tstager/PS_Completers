@@ -5,14 +5,11 @@ Set-StrictMode -Version 2.0
 
 if (-not (Get-Variable -Name PsPingCompletionCatalog -Scope Script -ErrorAction Ignore)) {
     $script:PsPingCompletionCatalog = @{
-        Initialized       = $false
-        CommandName       = $null
-        RootHelpText      = $null
-        RootHelpValidated = $false
-        HelpModes         = @()
-        HelpModeLookup    = @{}
-        SwitchOrder       = @()
-        SwitchInfo        = @{}
+        Initialized    = $false
+        HelpModes      = @()
+        HelpModeLookup = @{}
+        SwitchOrder    = @()
+        SwitchInfo     = @{}
     }
 }
 
@@ -79,83 +76,6 @@ function Get-PsPingCurrentToken {
     $Fallback
 }
 
-function Resolve-PsPingCommandName {
-    if ($script:PsPingCompletionCatalog.CommandName) {
-        return $script:PsPingCompletionCatalog.CommandName
-    }
-
-    foreach ($candidate in @('psping.exe', 'psping')) {
-        $command = Get-Command $candidate -ErrorAction SilentlyContinue
-        if ($null -eq $command) {
-            continue
-        }
-
-        $resolvedName = if ($command.Path) {
-            $command.Path
-        } elseif ($command.Source) {
-            $command.Source
-        } else {
-            $command.Name
-        }
-
-        if (-not [string]::IsNullOrWhiteSpace($resolvedName)) {
-            $script:PsPingCompletionCatalog.CommandName = $resolvedName
-            return $script:PsPingCompletionCatalog.CommandName
-        }
-    }
-
-    $null
-}
-
-function Get-PsPingRootHelpText {
-    if ($script:PsPingCompletionCatalog.RootHelpText) {
-        return $script:PsPingCompletionCatalog.RootHelpText
-    }
-
-    $commandName = Resolve-PsPingCommandName
-    if ([string]::IsNullOrWhiteSpace($commandName)) {
-        return $null
-    }
-
-    # psping writes its help as UTF-16LE when redirected, so the capture decodes
-    # stdout/stderr as Unicode; stdin is closed and the call is bounded so a
-    # prompt (EULA) or a hang can never stall the completion thread.
-    $text = ''
-    try {
-        $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-        $startInfo.FileName = $commandName
-        $startInfo.ArgumentList.Add('-nobanner')
-        $startInfo.ArgumentList.Add('-?')
-        $startInfo.UseShellExecute = $false
-        $startInfo.CreateNoWindow = $true
-        $startInfo.RedirectStandardInput = $true
-        $startInfo.RedirectStandardOutput = $true
-        $startInfo.RedirectStandardError = $true
-        $startInfo.StandardOutputEncoding = [System.Text.Encoding]::Unicode
-        $startInfo.StandardErrorEncoding = [System.Text.Encoding]::Unicode
-
-        $process = [System.Diagnostics.Process]::Start($startInfo)
-        try {
-            $process.StandardInput.Close()
-            $outputTask = $process.StandardOutput.ReadToEndAsync()
-            $errorTask = $process.StandardError.ReadToEndAsync()
-            if ($process.WaitForExit(5000)) {
-                $text = ($outputTask.Result + $errorTask.Result) -replace '\e\[[0-9;?]*[ -/]*[@-~]', ''
-            } else {
-                $process.Kill()
-            }
-        } finally {
-            $process.Dispose()
-        }
-    } catch {
-        Write-Debug ('psping completer: help capture failed: ' + $_.Exception.Message)
-        $text = ''
-    }
-
-    $script:PsPingCompletionCatalog.RootHelpText = $text
-    $script:PsPingCompletionCatalog.RootHelpText
-}
-
 function Initialize-PsPingCompletionCatalog {
     if ($script:PsPingCompletionCatalog.Initialized) {
         return
@@ -211,12 +131,6 @@ function Initialize-PsPingCompletionCatalog {
         '-6'        = @{ Description = 'Force using IPv6.' }
         '-nobanner' = @{ Description = 'Do not display the startup banner and copyright message.' }
         '-accepteula' = @{ Description = 'Accept the Sysinternals license agreement silently (undocumented in psping -?, accepted by every Sysinternals tool).' }
-    }
-
-    $rootHelpText = Get-PsPingRootHelpText
-    if (-not [string]::IsNullOrWhiteSpace($rootHelpText) -and
-        $rootHelpText -match 'psping\s+-\?\s+\[i\|t\|l\|b\]') {
-        $script:PsPingCompletionCatalog.RootHelpValidated = $true
     }
 
     $script:PsPingCompletionCatalog.Initialized = $true
@@ -735,25 +649,13 @@ function Complete-PsPing {
         Get-PsPingCurrentToken -Line $line -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback ''
     }
 
-    $commandTokens = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
+    # Settled state comes only from elements that end before the active word; the word under the
+    # cursor and anything right of it do not change the mode or mark a switch as used.
     $tokensBeforeCurrent = @(
-        if ($commandTokens.Count -gt 0) {
-            $commandTokens | Select-Object -Skip 1
-        } else {
-            @()
-        }
+        $commandAst.CommandElements | Select-Object -Skip 1 |
+            Where-Object { $_.Extent.EndOffset -lt $cursorPosition } |
+            ForEach-Object { $_.Extent.Text }
     )
-
-    if (-not [string]::IsNullOrEmpty($currentWord) -and $tokensBeforeCurrent.Count -gt 0) {
-        $lastToken = $tokensBeforeCurrent[-1]
-        if ($lastToken.Equals($currentWord, [System.StringComparison]::OrdinalIgnoreCase)) {
-            if ($tokensBeforeCurrent.Count -eq 1) {
-                $tokensBeforeCurrent = @()
-            } else {
-                $tokensBeforeCurrent = $tokensBeforeCurrent[0..($tokensBeforeCurrent.Count - 2)]
-            }
-        }
-    }
 
     $state = Get-PsPingCommandState -TokensBeforeCurrent $tokensBeforeCurrent -CurrentWord $currentWord
     $results = New-Object System.Collections.Generic.List[object]
