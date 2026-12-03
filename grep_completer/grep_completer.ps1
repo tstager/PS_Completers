@@ -470,6 +470,13 @@ function Get-GrepPathCompletions {
             $completionText += [System.IO.Path]::DirectorySeparatorChar
         }
 
+        if (-not $quote -and -not $Prefix -and $completionText -match '^[-\u2013-\u2015]') {
+            # A bare word starting with a dash is split by PowerShell even after `--`;
+            # anchor it to the current directory as PowerShell's own file completion does.
+            # (After `--`, PowerShell only calls this completer for a bare `-`, not `-d`.)
+            $completionText = '.' + [System.IO.Path]::DirectorySeparatorChar + $completionText
+        }
+
         $completionText = ConvertTo-GrepQuotedValue -Value $completionText -Quote $quote
         $completionText = $Prefix + $completionText
 
@@ -779,6 +786,16 @@ Register-ArgumentCompleter -Native -CommandName 'grep', 'grep.exe' -ScriptBlock 
     $tokensBeforeCurrent = Get-GrepArgumentTokens -CommandAst $commandAst -CursorPosition $cursorPosition
     $context = Get-GrepCompletionContext -TokensBeforeCurrent $tokensBeforeCurrent
 
+    # A pending option owns the word whatever it looks like (`-e --color=a` is a pattern),
+    # and after a settled `--` every word is an operand.
+    if ($context.PendingOption) {
+        return @(Get-GrepValueCompletions -OptionSpec $context.PendingOption -CurrentValue $currentToken)
+    }
+
+    if ($context.EndOfOptions) {
+        return @(Get-GrepPositionalCompletions -CurrentWord $currentToken -Context $context)
+    }
+
     if ($currentToken -match '^(--[^=]+)=(.*)$') {
         $optionKey = Get-GrepCanonicalOptionKey -Token $matches[1]
         $valuePrefix = $matches[2]
@@ -797,11 +814,7 @@ Register-ArgumentCompleter -Native -CommandName 'grep', 'grep.exe' -ScriptBlock 
         }
     }
 
-    if ($context.PendingOption) {
-        return @(Get-GrepValueCompletions -OptionSpec $context.PendingOption -CurrentValue $currentToken)
-    }
-
-    if ($currentToken -match '^-\d+$' -and -not $context.EndOfOptions) {
+    if ($currentToken -match '^-\d+$') {
         # GNU's documented -NUM shortcut: keep the typed number, it is the same as --context=NUM.
         return @(New-GrepCompletionResult -CompletionText $currentToken -ResultType 'ParameterName' -ToolTip ('same as --context=' + $currentToken.Substring(1)))
     }
