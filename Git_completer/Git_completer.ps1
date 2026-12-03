@@ -350,6 +350,32 @@ function Complete-GitNative {
         $aliases
     }
 
+    # Commands that answer '-h' with usage and nothing else: those compiled into git, and the
+    # scripts git ships whose leading '-h' reaches git-sh-setup or 'rev-parse --parseopt' before
+    # any other work. A script counts only while git's exec-path holds it ('--list-cmds=main');
+    # otherwise git would run a 'git-<name>' found on PATH. Every other listed command is an
+    # external program or a script that acts first ('gui' starts wish, 'update' runs the
+    # updater, 'filter-branch' sleeps 10 seconds), so it is never run for help.
+    $getGitHelpCommands = {
+        if ($metadataCache.ContainsKey('<help-commands>')) {
+            return $metadataCache['<help-commands>']
+        }
+
+        $listCommands = {
+            param([string]$kind)
+            @(git "--list-cmds=$kind" 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
+        }
+
+        $execPathCommands = & $listCommands 'main'
+        $scriptedHelpCommands = @(
+            'mergetool', 'quiltimport', 'request-pull', 'send-email', 'submodule', 'subtree'
+        ) | Where-Object { $execPathCommands -ccontains $_ }
+
+        $helpCommands = @(& $listCommands 'builtins') + @($scriptedHelpCommands)
+        $metadataCache['<help-commands>'] = $helpCommands
+        $helpCommands
+    }
+
     # A non-shell alias whose body names a real git command completes as that command. Shell
     # aliases ('!cmd') and alias chains resolve to nothing.
     $resolveGitAliasTarget = {
@@ -684,6 +710,19 @@ function Complete-GitNative {
                 $metadataCache[$cacheKey] = $aliasMetadata
                 return $aliasMetadata
             }
+
+            # Other commands are offered by name but never run for help.
+            if (@(& $getGitHelpCommands) -cnotcontains $commandPath[0]) {
+                $externalMetadata = [pscustomobject]@{
+                    Flags              = @()
+                    Subcommands        = @()
+                    OptionSpecs        = @{}
+                    OptionDescriptions = @{}
+                }
+
+                $metadataCache[$cacheKey] = $externalMetadata
+                return $externalMetadata
+            }
         }
 
         $helpLines = @(
@@ -693,8 +732,9 @@ function Complete-GitNative {
 
         $optionPattern = '(?<!\w)(--\[(?:no-)\][A-Za-z0-9][A-Za-z0-9-]*|--[A-Za-z0-9][A-Za-z0-9-]*|-[A-Za-z])'
         $flags = [System.Collections.Generic.List[string]]::new()
-        $optionSpecs = @{}
-        $optionDescriptions = @{}
+        # git's short options are case-distinct ('-u' takes no value, '-U <n>' does).
+        $optionSpecs = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+        $optionDescriptions = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
         $describedOptions = @()
         foreach ($line in $helpLines) {
             foreach ($match in [regex]::Matches($line, $optionPattern)) {
@@ -1006,13 +1046,14 @@ function Complete-GitNative {
                 continue
             }
 
-            if ($argument -eq '--') {
-                $afterDoubleDash = $true
+            # A pending option takes the next word as its value, even '--' ('checkout -b -- x').
+            if ($pendingValueOption) {
+                $pendingValueOption = $null
                 continue
             }
 
-            if ($pendingValueOption) {
-                $pendingValueOption = $null
+            if ($argument -eq '--') {
+                $afterDoubleDash = $true
                 continue
             }
 
@@ -1429,6 +1470,70 @@ function Complete-GitNative {
         default { @() }
     }
 
+    # 'git config -h' shows only '[<file-option>]', so its value options never reach OptionSpecs.
+    $configValueOptions = @('-f', '--file', '--blob', '--type', '--default', '--comment')
+    $unlistedValueOptions = if ($subcommand -eq 'config') { $configValueOptions } else { @() }
+
+    # A settled '--' that is not the value of an option before it ends option parsing. Each word
+    # is read as the value git receives, so a quoted or escaped '--' is a terminator too; quotes
+    # and escapes are decoded, nothing is evaluated.
+    $terminatorConsumed = $false
+    $optionValuePending = $false
+    foreach ($argument in $argsAfterPath) {
+        if ($optionValuePending) {
+            $optionValuePending = $false
+            continue
+        }
+
+        $argumentValue = $argument
+        $parsedCommand = [System.Management.Automation.Language.Parser]::ParseInput("git $argument", [ref]$null, [ref]$null).Find(
+            { $args[0] -is [System.Management.Automation.Language.CommandAst] }, $false)
+        if ($parsedCommand -and $parsedCommand.CommandElements.Count -eq 2 -and $parsedCommand.CommandElements[1].Extent.Text -ceq $argument) {
+            $element = $parsedCommand.CommandElements[1]
+            if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+                ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and @($element.NestedExpressions).Count -eq 0)) {
+                $argumentValue = $element.Value
+            }
+        }
+
+        if ($argumentValue -ceq '--') {
+            $terminatorConsumed = $true
+            break
+        }
+
+        # A long option or a short cluster leaves the next word as its value when its last
+        # option takes a required one ('-m', '-am'). A value-taking short option inside a
+        # cluster takes the rest of the cluster instead ('-U5', '-uno').
+        if ($argumentValue -cmatch '^--[^=]+$') {
+            $optionValuePending = $unlistedValueOptions -ccontains $argumentValue -or
+                ($optionSpecs.ContainsKey($argumentValue) -and -not $optionSpecs[$argumentValue].StartsWith('['))
+        }
+        elseif ($argumentValue -cmatch '^-[^-]') {
+            for ($clusterIndex = 1; $clusterIndex -lt $argumentValue.Length; $clusterIndex++) {
+                $shortOption = '-' + $argumentValue[$clusterIndex]
+                if ($unlistedValueOptions -ccontains $shortOption -or $optionSpecs.ContainsKey($shortOption)) {
+                    $optionValuePending = $clusterIndex -eq $argumentValue.Length - 1 -and
+                        ($unlistedValueOptions -ccontains $shortOption -or -not $optionSpecs[$shortOption].StartsWith('['))
+                    break
+                }
+            }
+        }
+    }
+
+    # After '--' every remaining argument is a pathspec, whatever the command: tracked and
+    # untracked files for the index-editing commands, the filesystem for everything else.
+    # No option name or attached option value is offered there.
+    if ($terminatorConsumed) {
+        if ($subcommand -in @('add', 'restore', 'rm', 'mv')) {
+            & $completePathList (& $getFiles)
+        }
+        else {
+            & $completeFileSystemPaths $currentWordText
+        }
+
+        return
+    }
+
     if ($commandText -eq 'init') {
         $attachedInitValueMatch = [regex]::Match(
             $wordToComplete,
@@ -1520,26 +1625,13 @@ function Complete-GitNative {
         }
     }
 
-    # After '--' every remaining argument is a pathspec, whatever the command: tracked and
-    # untracked files for the index-editing commands, the filesystem for everything else.
-    if ($argsAfterPath -contains '--') {
-        if ($subcommand -in @('add', 'restore', 'rm', 'mv')) {
-            & $completePathList (& $getFiles)
-        }
-        else {
-            & $completeFileSystemPaths $currentWordText
-        }
-
-        return
-    }
-
     if ($commandText -eq 'help' -and $positionalsAfterPath.Count -eq 0) {
         & $completeOrderedList $wordToComplete @(@(& $getTopLevelSubcommands) + @(& $getHelpGuides))
         return
     }
 
     if ($subcommand -eq 'config') {
-        $configAnalysis = & $analyzeArguments $argsAfterPath @('-f', '--file', '--blob', '--type', '--default', '--comment')
+        $configAnalysis = & $analyzeArguments $argsAfterPath $configValueOptions
 
         if ($configAnalysis.PendingValueOption -in @('-f', '--file')) {
             & $completeFileSystemPaths $currentWordText
