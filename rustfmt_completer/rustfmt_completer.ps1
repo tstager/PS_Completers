@@ -122,27 +122,30 @@ function Remove-RustfmtOuterQuotes {
 }
 
 function ConvertTo-RustfmtQuotedValue {
+    # Renders a value as one literal PowerShell argument: bare when no argument-mode
+    # metacharacter (typographic quotes included) is present and no quote was typed,
+    # otherwise single-quoted, or double-quoted with every expanding character escaped
+    # when the user typed a double quote.
     param(
         [string]$Value,
         [string]$OriginalToken = ''
     )
 
-    if ([string]::IsNullOrWhiteSpace($Value)) {
+    if ([string]::IsNullOrEmpty($Value)) {
         return $Value
     }
 
-    $needsQuote = $Value -match '\s'
-    $preferSingle = $OriginalToken.StartsWith("'")
-
-    if (-not $needsQuote -and -not $OriginalToken.StartsWith('"') -and -not $preferSingle) {
+    $typedDouble = $OriginalToken -match '^["\u201C-\u201E]'
+    if (-not $typedDouble -and -not ($OriginalToken -match '^[''\u2018-\u201B]') -and
+        $Value -notmatch '[\s{}();,|&<>''"`$@#\u2018-\u201E]') {
         return $Value
     }
 
-    if ($preferSingle -and -not $Value.Contains("'")) {
-        return "'" + $Value + "'"
+    if ($typedDouble) {
+        return '"' + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + '"'
     }
 
-    '"' + $Value.Replace('`', '``').Replace('"', '`"') + '"'
+    "'" + ($Value -replace '([''\u2018-\u201B])', '$1$1') + "'"
 }
 
 function Split-RustfmtPathToken {
@@ -205,7 +208,13 @@ function Get-RustfmtPathCompletions {
             continue
         }
 
-        $completionPath = $split.Prefix + $item.Name
+        # A bare name led by a dash would parse as a parameter, and quoted it would reach
+        # rustfmt as an option: prefix it as PowerShell's own file completion does.
+        $completionPath = if (-not $split.Prefix -and $item.Name -match '^[-\u2013-\u2015]') {
+            '.' + [IO.Path]::DirectorySeparatorChar + $item.Name
+        } else {
+            $split.Prefix + $item.Name
+        }
         if ($item.PSIsContainer) {
             $completionPath += [IO.Path]::DirectorySeparatorChar
         }
