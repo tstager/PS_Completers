@@ -50,13 +50,12 @@ Delete mode offers path completion plus delete-oriented switches such as `-r`, `
 
 Switch names are only added to an operand slot when the word under the cursor is empty. Once the user has typed any non-empty operand text the completer returns operand matches alone, so `sdelete no<TAB>` completes `notes.md` instead of replacing it with `-c`.
 
-Tokenization is quote-state aware, so an unterminated quote is handled: `sdelete "Program Files\<TAB>` completes inside that directory rather than losing the path context.
+Tokenization is quote-state aware, so an unterminated quote is handled: `sdelete "Program Files\<TAB>` completes inside that directory rather than losing the path context, and whitespace typed inside a still-open quote stays part of the path (`sdelete "Fixture <TAB>` offers only names that start with `Fixture `).
 
 Free-space mode offers:
 
 - drive-letter targets like `D:`, taken from single-letter filesystem drives and cached for the session
-- sample physical disk numbers like `0`
-- placeholders such as `<drive:>` and `<physical-disk-number>`
+- the menu labels `<drive:>` and `<physical-disk-number>`, which insert no target: accepting one keeps the typed text (an open quote included) or, on an empty word, adds a single space. No disk number is guessed for this destructive mode, and a typed target that matches no drive is kept as typed
 - mode-compatible switches only
 
 ### Value handling
@@ -72,7 +71,7 @@ If the user already typed a custom number, the completer echoes that token back 
 
 ### Ambiguous bare-letter safety
 
-In delete mode, a single bare letter can be confused with disk targeting. When the user types an ambiguous bare-letter token without `-f`, the completer returns an explanatory result first and then the real path matches for that letter, so the warning is visible without blocking Tab from reaching an unambiguous path such as `ab.txt`.
+In delete mode, a single bare letter can be confused with disk targeting. A file or directory whose whole name is one letter is therefore offered anchored to the current directory (`sdelete A<TAB>` gives `.\A`), alongside longer matches such as `ab.txt`. When the typed bare letter matches no local path and `-f` is absent, the completer keeps the typed letter as its only result, with a tooltip that explains the ambiguity.
 
 ## Usage examples
 
@@ -92,6 +91,6 @@ sdelete -f A<TAB>
 
 ## Limitations / notes
 
-- Physical disk numbers are intentionally conservative sample hints rather than live disk enumeration.
+- Physical disk numbers are neither enumerated nor suggested; type the disk number yourself.
 - The completer does not attempt to validate whether a typed drive or disk target is safe to clean.
 - `/?` is treated as terminal for completion.
