@@ -4,12 +4,13 @@
 
 factor_completer.ps1 registers a standalone native PowerShell completer for factor and factor.exe.
 
-It is a small help-driven completer for integer inputs. The script exposes the common help flags and then offers a placeholder for the first operand slot so the completer stays useful without relying on noisy filesystem fallback.
+It is a small help-driven completer for integer inputs. The script exposes the common help flags and then offers a `<number>` hint (inserting an example) for an empty operand slot so the completer stays useful without relying on noisy filesystem fallback.
 
 The completer covers:
 
 - option-name suggestions for `--help` and `--version`
-- a placeholder operand suggestion for the factor input position
+- a `<number>` hint for an empty operand slot; accepting it inserts the editable example `12`, never the placeholder text
+- a committed `--` ends option dispatch: later words are number operands and get no option names; a quoted or backtick-escaped `'--'`, `"--"` or `` `-- `` counts like the bare spelling
 - a simple import-safe registration shape that can be loaded directly in PowerShell
 
 ## Registration and command names
@@ -44,7 +45,7 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 
 - Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
-- Operand slots return nothing, so PowerShell's default filename completion applies.
+- An empty operand slot offers the `<number>` hint, which inserts `12`; a typed operand returns nothing, so PowerShell's default filename completion applies.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 

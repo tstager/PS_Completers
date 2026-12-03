@@ -112,15 +112,38 @@ function Get-FactorCurrentToken {
 function Get-FactorValueCompletions {
     param([string]$WordToComplete)
 
-    # The placeholder is only safe in an empty slot; returned against a typed prefix it would
-    # replace the user's digits with the literal '<number>'.
+    # The hint is only offered in an empty slot; against a typed prefix it would replace the
+    # user's digits. '<number>' is the menu label only: accepting it inserts an editable example.
     if (-not [string]::IsNullOrEmpty($WordToComplete)) {
         return @()
     }
 
     @(
-        New-FactorCompletionResult -CompletionText '<number>' -ListItemText '<number>' -ResultType 'ParameterValue' -ToolTip 'Integer operand for factor.'
+        New-FactorCompletionResult -CompletionText '12' -ListItemText '<number>' -ResultType 'ParameterValue' -ToolTip 'Integer operand for factor; inserts the example 12.'
     )
+}
+
+function Test-FactorTerminated {
+    # True when a committed '--' among the elements strictly left of the cursor word ended
+    # option parsing (factor has no option that takes a value).
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        # Read by the value factor receives: '--', "--" and `-- are the bare spelling.
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($text -ceq '--') {
+            return $true
+        }
+    }
+
+    $false
 }
 
 function Get-FactorOptionDescription {
@@ -159,7 +182,8 @@ function Complete-Factor {
         return Get-FactorValueCompletions -WordToComplete ''
     }
 
-    if ($currentWord.StartsWith('-')) {
+    # After a committed '--' every word is a NUMBER operand, never an option.
+    if ($currentWord.StartsWith('-') -and -not (Test-FactorTerminated -CommandAst $commandAst -CursorPosition $cursorPosition)) {
         return @(
             foreach ($option in Get-FactorCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
