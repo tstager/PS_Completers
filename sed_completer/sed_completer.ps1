@@ -542,26 +542,42 @@ function Initialize-SedCompletionCatalog {
 
     # Help is additive: any option the installed build documents but the static table lacks is
     # synthesized from its synopsis line, so the static table is only an offline fallback.
+    # A help group that shares a token with a known definition merges its other spellings (and
+    # any grammar keys the known definition lacks) into that definition.
     foreach ($helpDefinition in $helpDefinitions) {
-        $known = $false
+        $target = $null
         foreach ($token in @($helpDefinition.Tokens)) {
             if ($tokenMap.ContainsKey($token)) {
-                $known = $true
+                $target = $tokenMap[$token]
                 break
             }
         }
 
-        if ($known) {
-            continue
+        if ($null -eq $target) {
+            $target = $helpDefinition
+            [void]$definitions.Add($target)
+        } else {
+            foreach ($key in @($helpDefinition.Keys)) {
+                if (-not $target.ContainsKey($key)) {
+                    $target[$key] = $helpDefinition[$key]
+                }
+            }
         }
 
-        [void]$definitions.Add($helpDefinition)
         foreach ($token in @($helpDefinition.Tokens)) {
-            $tokenMap[$token] = $helpDefinition
+            if ($tokenMap.ContainsKey($token)) {
+                continue
+            }
+
+            if (@($target.Tokens) -cnotcontains $token) {
+                $target.Tokens = @($target.Tokens) + $token
+            }
+
+            $tokenMap[$token] = $target
             [void]$suggestions.Add(
                 [pscustomobject]@{
                     CompletionText = $token
-                    ToolTip = if ($helpDefinition.Description) { $helpDefinition.Description } else { $token }
+                    ToolTip = if ($target.Description) { $target.Description } else { $token }
                 }
             )
         }

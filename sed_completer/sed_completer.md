@@ -71,7 +71,7 @@ sed --help
 - `-z`
 - `--null-data`
 
-Help is additive: static definitions are kept only when the installed build documents at least one of their tokens, and every help group the static table lacks (for example `--follow-symlinks` on stock GNU builds) is added with a value kind inferred from its placeholder (`script`, `script-file`, `SUFFIX`, `N`, `locale-name`). If help probing fails, the script falls back to the embedded option metadata so completion still works.
+Help is additive: static definitions are kept only when the installed build documents at least one of their tokens, and every help group the static table lacks (for example `--follow-symlinks` on stock GNU builds) is added with a value kind inferred from its placeholder (`script`, `script-file`, `SUFFIX`, `N`, `locale-name`). A help group that shares a token with a static definition adds its other spellings to that definition, so a new long alias documented next to `-n` completes and dispatches like `-n`. If help probing fails, the script falls back to the embedded option metadata so completion still works.
 
 `--zero-terminated` is intentionally added even though the local help output omits it, because runtime verification showed that alias is accepted by the installed build.
 
