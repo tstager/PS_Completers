@@ -45,6 +45,7 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
 - Value-bearing options complete their documented values in the separate form (`--opt value`), the attached form (`--opt=value`) and for a partially typed value. Path-valued options use the script's own path completion. See the table below.
+- The option that owns a value slot, and a committed `--`, are read only from the words strictly left of the cursor, so later words (`fold --width 7<cursor> next`) do not change the candidates. Those words are read by the value `fold` receives, so a quoted or backtick-escaped `'--'`, `"-w"` or `` `-- `` counts like its bare spelling. After a `--` that is not `-w`'s value, every word is a FILE: no option names and no attached `--opt=value` values are offered, and dash-leading files complete as `.\-name`.
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
 - The current word is cut from the `CommandAst` element that contains the cursor, up to the cursor. An unterminated quote is one token, so `fold "my d` completes `my dir` rather than a file named `d*`.
 - A path is quoted when the user opened a quote or the path holds whitespace, any of `{ } ( ) ; , | & < > ' " $ @ #`, a backtick, or a typographic quote (U+2018-U+201E, which PowerShell reads as quotes). It keeps the quote the user typed, and single quotes are the default. Single quotes double every single-quote character, typographic ones included; double quotes escape `` ` ``, `"`, `$` and U+201C-U+201E with a backtick.
@@ -53,7 +54,7 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 
 ## Option values
 
-- `-w`, `--width`: `72`, `80`, `<width>`
+- `-w`, `--width`: `72`, `80` (editable examples; a bare `<width>` would reparse as a redirection, so it is not offered)
 
 ## Representative validation scenarios
 

@@ -176,6 +176,41 @@ function Get-FoldCurrentToken {
     ''
 }
 
+function Get-FoldArgumentState {
+    # Settled state from the elements strictly left of the word at the cursor: whether a
+    # committed '--' ended option parsing, and the option still waiting for its value.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $valueOptions = @('-w', '--width')
+    $terminated = $false
+    $pendingOption = $null
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        # Read a settled word by the value fold receives: '--', "-w" and `-- are the bare spellings.
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($pendingOption) {
+            $pendingOption = $null
+        } elseif (-not $terminated) {
+            if ($text -ceq '--') {
+                $terminated = $true
+            } elseif ($text -cin $valueOptions) {
+                $pendingOption = $text
+            }
+        }
+    }
+
+    [pscustomobject]@{
+        Terminated    = $terminated
+        PendingOption = $pendingOption
+    }
+}
+
 function Get-FoldPathCompletions {
     param([string]$InputPath)
 
@@ -221,7 +256,7 @@ function Get-FoldPathCompletions {
 
 function Get-FoldOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
+        [string]$PendingOption,
         [string]$CurrentWord
     )
 
@@ -233,26 +268,18 @@ function Get-FoldOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
+        $option = $PendingOption
     }
 
+    # Editable example widths only: a bare '<width>' would reparse as a redirection.
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
     $table['-w'] = @(
-        @{ Text = '72'; Tip = '72 columns.' }
-        @{ Text = '80'; Tip = '80 columns, the default.' }
-        @{ Text = '<width>'; Tip = 'Column width.' }
+        @{ Text = '72'; Tip = 'Column width: 72 columns.' }
+        @{ Text = '80'; Tip = 'Column width: 80 columns, the default.' }
     )
     $table['--width'] = @(
-        @{ Text = '72'; Tip = '72 columns.' }
-        @{ Text = '80'; Tip = '80 columns, the default.' }
-        @{ Text = '<width>'; Tip = 'Column width.' }
+        @{ Text = '72'; Tip = 'Column width: 72 columns.' }
+        @{ Text = '80'; Tip = 'Column width: 80 columns, the default.' }
     )
     if ([string]::IsNullOrEmpty($option) -or -not $table.ContainsKey($option)) {
         return @()
@@ -297,8 +324,14 @@ function Complete-Fold {
     )
 
     $currentWord = Get-FoldCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $state = Get-FoldArgumentState -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-FoldOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    # After a committed '--' every word is a FILE operand, dash-leading ones included.
+    if ($state.Terminated) {
+        return Get-FoldPathCompletions -InputPath $currentWord
+    }
+
+    $optionValues = @(Get-FoldOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
