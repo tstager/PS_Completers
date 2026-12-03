@@ -9,7 +9,7 @@ function Get-Base32CompletionOptions {
         return $cache.Value
     }
 
-    $fallbackOptions = @('-d', '--decode', '--ignore-garbage', '-w', '--wrap', '--help', '--version')
+    $fallbackOptions = @('-d', '--decode', '-i', '--ignore-garbage', '-w', '--wrap', '--help', '--version')
     $commandCandidates = @('base32.exe', 'base32')
     foreach ($candidate in $commandCandidates) {
         $command = Get-Command -Name $candidate -ErrorAction Ignore
@@ -144,6 +144,48 @@ function Get-Base32CurrentToken {
     ''
 }
 
+function Get-Base32ElementValue {
+    # The argument base32 receives for a settled element: a quoted or escaped constant by its
+    # value ('--' is --), anything else by its source text. Nothing is evaluated.
+    param([System.Management.Automation.Language.Ast]$Element)
+
+    if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $Element.Value
+    }
+
+    $Element.Extent.Text
+}
+
+function Test-Base32OptionsEnded {
+    # True when a '--' left of the active word ends option parsing. A '--' given as the
+    # separate value of -w/--wrap is that option's argument, not the terminator.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $pendingValue = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = Get-Base32ElementValue -Element $element
+        if ($pendingValue) {
+            $pendingValue = $false
+            continue
+        }
+
+        if ($text -ceq '--') {
+            return $true
+        }
+
+        $pendingValue = $text -cin @('-w', '--wrap')
+    }
+
+    $false
+}
+
 function Get-Base32PathCompletions {
     param([string]$InputPath)
 
@@ -186,7 +228,8 @@ function Get-Base32PathCompletions {
 function Get-Base32OptionValueCompletions {
     param(
         [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
+        [string]$CurrentWord,
+        [int]$CursorPosition
     )
 
     $option = $null
@@ -197,13 +240,11 @@ function Get-Base32OptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
+        # The option owning the slot is the word that ends before the cursor, not the line's
+        # last word, so a value slot followed by a later operand still completes its values.
+        $before = @($commandAst.CommandElements | Where-Object { $_.Extent.EndOffset -lt $CursorPosition } | ForEach-Object { Get-Base32ElementValue -Element $_ })
+        if ($before.Count -gt 1) {
+            $option = $before[-1]
         }
     }
 
@@ -262,7 +303,11 @@ function Complete-Base32 {
 
     $currentWord = Get-Base32CurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-Base32OptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    if (Test-Base32OptionsEnded -CommandAst $commandAst -CursorPosition $cursorPosition) {
+        return Get-Base32PathCompletions -InputPath $currentWord
+    }
+
+    $optionValues = @(Get-Base32OptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -CursorPosition $cursorPosition)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }

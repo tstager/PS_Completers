@@ -58,6 +58,8 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - Value-bearing options complete their documented values in the separate form (`--opt value`), the attached form (`--opt=value`) and for a partially typed value. Path-valued options use the script's own path completion. See the table below.
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
+- A separate-form value slot belongs to the word that ends before the cursor, not the line's last word, so editing `base32 -w  file.txt` with the cursor in the gap still offers the `-w` values.
+- A `--` left of the cursor (bare or quoted, since base32 receives `--` either way) ends option parsing: later words, including dash-leading ones, complete as paths, never as options or option values. A `--` given as the separate value of `-w`/`--wrap` is that option's argument, not the terminator.
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Option values
