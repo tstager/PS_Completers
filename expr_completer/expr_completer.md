@@ -10,7 +10,7 @@ The completer covers:
 
 - option-name suggestions for `--help` and `--version`, offered only as the first argument
 - the operand forms of the expression grammar (`match`, `substr`, `index`, `length`, `(`, `+`) and the infix operators (`|`, `&`, `<`, `<=`, `=`, `!=`, `>=`, `>`, `+`, `-`, `*`, `/`, `%`, `:`, and `)` inside a group)
-- argument placeholders for the keyword operators (`<string>`, `<regexp>`, `<pos>`, `<length>`, `<chars>`) and for `+ TOKEN`
+- argument hints for the keyword operators (`<string>`, `<regexp>`, `<pos>`, `<length>`, `<chars>`) and for `+ TOKEN`; the hint is the menu label, and accepting it inserts an editable example
 - a simple import-safe registration shape that can be loaded directly in PowerShell
 
 ## Registration and command names
@@ -49,7 +49,7 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 - `--help` and `--version` are offered only for the first argument, because expr accepts an option only as its sole argument. After a completed `--help` or `--version` the completer returns nothing.
 - The arguments before the cursor are read from the command AST and walked through the expr grammar. Where an operand is expected, it offers `match`, `substr`, `index`, `length`, `(` and `+`. After a completed operand, it offers the infix operators, plus `)` while a `(` group is open. A leading `-` in an operand slot is a negative number or a string, so it is not completed as an option.
-- Keyword arity follows the help: `match STRING REGEXP`, `substr STRING POS LENGTH`, `index STRING CHARS`, `length STRING`. With an empty word, each argument slot shows its placeholder, such as `<regexp>`. A typed prefix in that slot is matched against the operand forms, because a keyword argument can itself be a nested primary (`expr length length abc` prints `1`). The token after `+` shows `<token>`.
+- Keyword arity follows the help: `match STRING REGEXP`, `substr STRING POS LENGTH`, `index STRING CHARS`, `length STRING`. With an empty word, each argument slot shows its placeholder, such as `<regexp>`, as the menu label; accepting it inserts an example argument instead of the placeholder text (`<string>` `abc`, `<regexp>` `a.c`, `<pos>` `1`, `<length>` `2`, `<chars>` `bc`), none containing a glob character. A typed prefix in that slot is matched against the operand forms, because a keyword argument can itself be a nested primary (`expr length length abc` prints `1`). The token after `+` shows `<token>` and inserts `match`.
 - Operators that contain PowerShell metacharacters (`|`, `&`, `<`, `<=`, `>=`, `>`, `(`, `)`) are emitted in single quotes. If the word was started with a `'` or `"`, that quote character is kept.
 - The Windows expr builds expand an unquoted `*` as a file wildcard, even when PowerShell passes it quoted, so `*` works only where it matches no file. Its tooltip says so.
 
@@ -67,6 +67,6 @@ expr 1 -
 Expected behavior:
 
 - `-` and `--` as the first argument show matching option suggestions with descriptions taken from the tool's help
-- `expr ` offers the operand forms, `expr 1 ` offers the infix operators, and `expr match abc ` shows `<regexp>`
+- `expr ` offers the operand forms, `expr 1 ` offers the infix operators, and `expr match abc ` shows `<regexp>`, which inserts `a.c`
 - `expr 1 -` keeps `-` as the subtraction operator instead of offering `--help`
 - the completer remains importable through `Import-CompleterScript`

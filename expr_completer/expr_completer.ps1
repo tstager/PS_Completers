@@ -321,7 +321,11 @@ function Complete-Expr {
 
     if ($state.Slot) {
         if ([string]::IsNullOrEmpty($currentWord)) {
-            return New-ExprCompletionResult -CompletionText $state.Slot -ListItemText $state.Slot -ResultType 'ParameterValue' -ToolTip $state.SlotTip
+            # The slot name is the menu label only; accepting it inserts an editable example
+            # without glob characters, which the Windows expr builds would expand.
+            $examples = @{ '<string>' = 'abc'; '<regexp>' = 'a.c'; '<pos>' = '1'; '<length>' = '2'; '<chars>' = 'bc'; '<token>' = 'match' }
+            $example = $examples[$state.Slot]
+            return New-ExprCompletionResult -CompletionText $example -ListItemText $state.Slot -ResultType 'ParameterValue' -ToolTip ($state.SlotTip + ' Inserts the example ' + $example + '.')
         }
         if ($state.Slot -ceq '<token>') {
             return
