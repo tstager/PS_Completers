@@ -752,7 +752,8 @@ function Get-GroffPlaceholderValueCompletions {
     }
 
     $hints = @($hintSource[$OptionToken])
-    $cleanValue = Remove-GroffOuterQuotes -InputText $CurrentValue
+    $quoteCharacter = if ($CurrentValue -match '^[''"\u2018-\u201E]') { $CurrentValue.Substring(0, 1) } else { '' }
+    $cleanValue = ConvertFrom-GroffTypedWord -Value $CurrentValue
     $results = New-Object System.Collections.Generic.List[object]
 
     foreach ($hint in $hints) {
@@ -760,16 +761,60 @@ function Get-GroffPlaceholderValueCompletions {
             continue
         }
 
-        $completionText = if ([string]::IsNullOrWhiteSpace($TokenPrefix)) { $hint } else { $TokenPrefix + $hint }
-        [void]$results.Add((New-GroffCompletionResult -CompletionText $completionText -ResultType 'ParameterValue' -ToolTip ($OptionToken + ' value')))
+        # An angle-bracketed hint is metasyntax: it stays the menu label and is never inserted.
+        if ($hint -match '^<.+>$') {
+            $completionText = Get-GroffTypedValueText -Value $cleanValue -QuoteCharacter $quoteCharacter -TokenPrefix $TokenPrefix
+            $listItemText = $hint
+        } else {
+            $completionText = $TokenPrefix + (ConvertTo-GroffQuotedValue -Value $hint -QuoteCharacter $quoteCharacter)
+            $listItemText = $TokenPrefix + $hint
+        }
+
+        [void]$results.Add((New-GroffCompletionResult -CompletionText $completionText -ListItemText $listItemText -ResultType 'ParameterValue' -ToolTip ($OptionToken + ' value')))
     }
 
     if ($results.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($cleanValue)) {
-        $completionText = if ([string]::IsNullOrWhiteSpace($TokenPrefix)) { $cleanValue } else { $TokenPrefix + $cleanValue }
-        [void]$results.Add((New-GroffCompletionResult -CompletionText $completionText -ResultType 'ParameterValue' -ToolTip ($OptionToken + ' value')))
+        $completionText = Get-GroffTypedValueText -Value $cleanValue -QuoteCharacter $quoteCharacter -TokenPrefix $TokenPrefix
+        [void]$results.Add((New-GroffCompletionResult -CompletionText $completionText -ListItemText ($TokenPrefix + $cleanValue) -ResultType 'ParameterValue' -ToolTip ($OptionToken + ' value')))
     }
 
     @($results.ToArray())
+}
+
+function Get-GroffTypedValueText {
+    # The typed value as one literal argument after its option. With nothing typed, the
+    # separate form gets an empty quoted argument and the attached form stays as typed. A
+    # bare value with backtick escapes is read as PowerShell reads it (`"hello is "hello) and
+    # single-quoted, so a decoded leading dash stays part of the value; nothing is evaluated.
+    param(
+        [string]$Value,
+        [string]$QuoteCharacter,
+        [string]$TokenPrefix
+    )
+
+    if (-not $QuoteCharacter -and $Value.Contains('`')) {
+        $command = [System.Management.Automation.Language.Parser]::ParseInput("groff $Value", [ref]$null, [ref]$null).Find(
+            { $args[0] -is [System.Management.Automation.Language.CommandAst] }, $false)
+        if ($command -and $command.CommandElements.Count -eq 2 -and $command.CommandElements[1].Extent.Text -ceq $Value) {
+            $element = $command.CommandElements[1]
+            if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+                ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and @($element.NestedExpressions).Count -eq 0)) {
+                $Value = $element.Value
+                $QuoteCharacter = "'"
+            }
+        }
+    }
+
+    if ([string]::IsNullOrEmpty($Value)) {
+        if ($TokenPrefix) {
+            return $TokenPrefix
+        }
+
+        $quote = if ($QuoteCharacter) { $QuoteCharacter } else { "'" }
+        return $quote + $quote
+    }
+
+    $TokenPrefix + (ConvertTo-GroffQuotedValue -Value $Value -QuoteCharacter $QuoteCharacter)
 }
 
 function Get-GroffDirectoryValueCompletions {
@@ -778,21 +823,20 @@ function Get-GroffDirectoryValueCompletions {
         [string]$TokenPrefix
     )
 
-    if ([string]::IsNullOrWhiteSpace($CurrentValue)) {
-        $completionText = if ([string]::IsNullOrWhiteSpace($TokenPrefix)) { '<directory>' } else { $TokenPrefix + '<directory>' }
-        return @(
-            New-GroffCompletionResult -CompletionText $completionText -ListItemText '<directory>' -ResultType 'ParameterValue' -ToolTip 'Directory path.'
-        )
+    $quoteCharacter = if ($CurrentValue -match '^[''"\u2018-\u201E]') { $CurrentValue.Substring(0, 1) } else { '' }
+    $cleanValue = ConvertFrom-GroffTypedWord -Value $CurrentValue
+
+    if (-not [string]::IsNullOrWhiteSpace($CurrentValue)) {
+        $results = @(Get-GroffPathCompletions -InputPath $CurrentValue -TokenPrefix $TokenPrefix -DirectoriesOnly)
+
+        if ($results.Count -gt 0) {
+            return $results
+        }
     }
 
-    $results = @(Get-GroffPathCompletions -InputPath $CurrentValue -TokenPrefix $TokenPrefix -DirectoriesOnly)
-
-    if ($results.Count -gt 0) {
-        return $results
-    }
-
-    # No matching subdirectory: suppress PowerShell's filename fallback, which would offer files here.
-    $completionText = if ([string]::IsNullOrWhiteSpace($TokenPrefix)) { '<directory>' } else { $TokenPrefix + '<directory>' }
+    # Empty slot or no matching subdirectory: suppress PowerShell's filename fallback, which would
+    # offer files here. `<directory>` is only the label; accepting it keeps the typed text.
+    $completionText = Get-GroffTypedValueText -Value $cleanValue -QuoteCharacter $quoteCharacter -TokenPrefix $TokenPrefix
     @(New-GroffCompletionResult -CompletionText $completionText -ListItemText '<directory>' -ResultType 'ParameterValue' -ToolTip 'Directory path.')
 }
 

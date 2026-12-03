@@ -105,6 +105,8 @@ If a value-taking option appears with no attached remainder, the parser marks th
 
 That placeholder behavior is intentional. It keeps the completer side-effect free and avoids pretending to validate groff-specific expressions too aggressively.
 
+Every accepted value is one literal argument. Examples and typed values are quoted when they hold whitespace or a PowerShell metacharacter, in the quote you opened (`groff -d "hello wor<TAB>` gives `"hello wor"`, `groff -d'x;y<TAB>` gives `-d'x;y'`). A bare value with backtick escapes is read as PowerShell reads it and then single-quoted (``groff -d a`;b<TAB>`` gives `'a;b'`). Angle-bracketed placeholders such as `<directory>`, `<spooler-arg>` and `<postprocessor-arg>` are menu labels only: accepting one keeps the text you typed, or inserts an empty quoted argument `''` in an empty separate slot and leaves an attached option (`-F`, `-L`) as typed.
+
 ### 5. Positional operands
 
 Outside of option-value slots, the completer keeps normal operand completion available for `[file ...]`.
@@ -194,7 +196,7 @@ groff -- -<TAB>
 - The completer intentionally keeps the long-option surface narrow: only `--help` and `--version` are suggested.
 - `-d`, `-r`, `-o`, `-n`, `-L`, and `-P` use placeholder-style value handling rather than deep semantic validation.
 - `-f` completes font families (not font names): the device selected by an earlier `-T` (default `ps`) has its `DESC` `styles` line read and the style suffixes stripped from the font file names, keeping only families that have a font for the first style (`<family>R`, which troff needs or it exits fatally), so `devps` yields `A BM C H HN N P T ZD` and `devdvi` yields `H T`; the classic list is the fallback.
-- Directory-only slots (`-F`, `-I`, `-M`) fall back to a `<directory>` placeholder when nothing matches, so PowerShell never offers files there.
+- Directory-only slots (`-F`, `-I`, `-M`) fall back to a `<directory>` menu entry when nothing matches, so PowerShell never offers files there; accepting it keeps the typed text.
 - The empty operand slot lists the current directory; an all-flag cluster such as `-ab` is offered as typed plus every one-flag extension.
 - Words are rebuilt from the command element extents and the word under the cursor is completed, so editing an earlier token (`groff -T ut|f8 file.ms`) works.
 - Output-device and macro-package discovery is local-install-based and cached for the current session.
