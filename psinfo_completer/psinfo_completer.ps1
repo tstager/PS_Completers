@@ -130,6 +130,34 @@ function Get-PsInfoArgumentState {
     }
 }
 
+function Test-PsInfoLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') { return $false }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) { $Error.RemoveAt(0) }
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') { return $false }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) { return $false }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-PsInfoAtFileCompletions {
     param([string]$CurrentWord, [string]$SpanText, [bool]$StrandedAt = $false)
     $trimmed = Remove-PsInfoOuterQuotes -Value $CurrentWord
@@ -143,7 +171,7 @@ function Get-PsInfoAtFileCompletions {
     $quote = Get-PsInfoTypedQuote -Value $CurrentWord
     # The typed leaf is matched literally: '[' or '`' in it is not a wildcard.
     $items = @(
-        if (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore) {
+        if ((Test-PsInfoLocalDirectory -Path $parent) -and (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
             Get-ChildItem -LiteralPath $parent -ErrorAction Ignore |
                 Where-Object { $_.Name -like ([System.Management.Automation.WildcardPattern]::Escape($leaf) + '*') }
         }
@@ -221,6 +249,14 @@ function Complete-PsInfo {
         }
 
         if (-not $filter) { $filter = $token }
+    }
+
+    # Help ends the command line: PsInfo prints usage and ignores the rest, so nothing
+    # more is offered and a typed word is kept as it is. An empty word gets a single space,
+    # so the engine does not fall back to file names.
+    if ($used.ContainsKey('-?') -or $used.ContainsKey('/?')) {
+        $helpText = if ([string]::IsNullOrEmpty($spanText)) { ' ' } else { $spanText }
+        return @(New-PsInfoCompletionResult -CompletionText $helpText -ResultType 'ParameterValue' -ToolTip 'PsInfo help ignores further arguments.')
     }
 
     switch ($valueContext) {
