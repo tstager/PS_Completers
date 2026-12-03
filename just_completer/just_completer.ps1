@@ -15,6 +15,21 @@ function Resolve-JustCommandName {
     $script:JustCompletionCommandName
 }
 
+function ConvertFrom-JustTypedWord {
+    # The value of typed text: the tokenizer drops either quote style, an unterminated
+    # opening quote included, and undoes backtick escapes, without evaluating anything.
+    param([string]$Value)
+
+    $tokens = $null
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens.Count -gt 0 -and $tokens[0] -is [System.Management.Automation.Language.StringToken]) {
+        return $tokens[0].Value
+    }
+
+    $Value
+}
+
 function Get-JustCompletionArguments {
     param($CommandAst, [int]$CursorPosition, [string]$WordToComplete)
 
@@ -30,7 +45,8 @@ function Get-JustCompletionArguments {
 
         $end = $element.Extent.EndOffset - $CommandAst.Extent.StartOffset
         if ($end -gt $relativeCursor) {
-            $arguments.Add($element.Extent.Text.Substring(0, $relativeCursor - $start))
+            # A word cut at the cursor is sent as its decoded prefix, never with its quote.
+            $arguments.Add((ConvertFrom-JustTypedWord -Value $element.Extent.Text.Substring(0, $relativeCursor - $start)))
             break
         }
 
