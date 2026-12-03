@@ -146,6 +146,75 @@ function Get-Base64CurrentToken {
     ''
 }
 
+function Get-Base64PendingValueOption {
+    # The value-taking option a settled word leaves waiting for a separate value: -w, --wrap,
+    # or a cluster of known short flags ending in w ('-diw'). Anything else returns $null.
+    # Settled words never start discovery: the flags come from the cache when help was
+    # already read, otherwise from the static short flags.
+    param([string]$Text)
+
+    if ($Text -cin @('-w', '--wrap')) {
+        return $Text
+    }
+
+    if ($Text -cnotmatch '^-[A-Za-z]+w$') {
+        return $null
+    }
+
+    $cache = Get-Variable -Name 'Base64CompletionOptions' -Scope Script -ErrorAction Ignore
+    $knownOptions = if ($null -ne $cache -and $null -ne $cache.Value) { $cache.Value } else { @('-d', '-i', '-w') }
+    $shortFlags = @($knownOptions | Where-Object { $_ -cmatch '^-[A-Za-z]$' })
+    foreach ($letter in $Text.Substring(1, $Text.Length - 2).ToCharArray()) {
+        if ($letter -ceq 'w' -or ('-' + $letter) -cnotin $shortFlags) {
+            return $null
+        }
+    }
+
+    '-w'
+}
+
+function Get-Base64ElementValue {
+    # The argument base64 receives for a settled element: a quoted or escaped constant by its
+    # value ('--' is --), anything else by its source text. Nothing is evaluated.
+    param([System.Management.Automation.Language.Ast]$Element)
+
+    if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $Element.Value
+    }
+
+    $Element.Extent.Text
+}
+
+function Test-Base64OptionsEnded {
+    # True when a '--' left of the active word ends option parsing. A '--' given as the
+    # separate value of a pending -w is that option's argument, not the terminator.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $pendingValue = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = Get-Base64ElementValue -Element $element
+        if ($pendingValue) {
+            $pendingValue = $false
+            continue
+        }
+
+        if ($text -ceq '--') {
+            return $true
+        }
+
+        $pendingValue = $null -ne (Get-Base64PendingValueOption -Text $text)
+    }
+
+    $false
+}
+
 function Get-Base64PathCompletions {
     param([string]$InputPath)
 
@@ -202,9 +271,9 @@ function Get-Base64OptionValueCompletions {
     } elseif (-not $CurrentWord.StartsWith('-')) {
         # The option owning the slot is the word that ends before the cursor, not the line's
         # last word, so a value slot followed by a later operand still completes its values.
-        $before = @($commandAst.CommandElements | Where-Object { $_.Extent.EndOffset -lt $CursorPosition } | ForEach-Object { $_.Extent.Text })
+        $before = @($commandAst.CommandElements | Where-Object { $_.Extent.EndOffset -lt $CursorPosition } | ForEach-Object { Get-Base64ElementValue -Element $_ })
         if ($before.Count -gt 1) {
-            $option = $before[-1]
+            $option = Get-Base64PendingValueOption -Text $before[-1]
         }
     }
 
@@ -297,14 +366,23 @@ function Complete-Base64 {
 
     $currentWord = Get-Base64CurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
+    # 'With no FILE, or when FILE is -, read standard input': the documented '-' operand leads
+    # the empty slot and the bare '-' word, ahead of the paths and options.
+    $stdinResult = New-Base64CompletionResult -CompletionText '-' -ListItemText '-' -ResultType 'ParameterValue' -ToolTip 'Read standard input instead of a FILE.'
+
+    if (Test-Base64OptionsEnded -CommandAst $commandAst -CursorPosition $cursorPosition) {
+        return @(
+            if ($currentWord -ceq '' -or $currentWord -ceq '-') {
+                $stdinResult
+            }
+            Get-Base64PathCompletions -InputPath $currentWord
+        )
+    }
+
     $optionValues = @(Get-Base64OptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -CursorPosition $cursorPosition)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
-
-    # 'With no FILE, or when FILE is -, read standard input': the documented '-' operand leads
-    # the empty slot and the bare '-' word, ahead of the paths and options.
-    $stdinResult = New-Base64CompletionResult -CompletionText '-' -ListItemText '-' -ResultType 'ParameterValue' -ToolTip 'Read standard input instead of a FILE.'
 
     if ([string]::IsNullOrEmpty($currentWord)) {
         return @(
