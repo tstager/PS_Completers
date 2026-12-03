@@ -158,6 +158,43 @@ function Get-StatCurrentToken {
     ''
 }
 
+function Test-StatLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-StatPathCompletions {
     param([string]$InputPath)
 
@@ -178,6 +215,17 @@ function Get-StatPathCompletions {
     }
 
     $parent = if ($directoryText) { $directoryText } else { '.' }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-StatLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return New-StatCompletionResult -CompletionText $InputPath -ListItemText $InputPath -ResultType 'ParameterValue' -ToolTip $InputPath
+    }
+
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
     }
@@ -268,10 +316,50 @@ function Test-StatFileSystemMode {
     $false
 }
 
+function Get-StatSettledState {
+    # Reads only the elements that end before the cursor, by literal value: whether a
+    # committed -- has ended option parsing, and which option is still waiting for its value.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $terminated = $false
+    $pendingOption = $null
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $value = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($pendingOption) {
+            # A separate value is the option's argument even when it reads '--'.
+            $pendingOption = $null
+            continue
+        }
+
+        if ($value -ceq '--') {
+            $terminated = $true
+            break
+        }
+
+        if ($value -cin @('-c', '--format', '--printf', '--cached')) {
+            $pendingOption = $value
+        }
+    }
+
+    [pscustomobject]@{
+        Terminated    = $terminated
+        PendingOption = $pendingOption
+    }
+}
+
 function Get-StatOptionValueCompletions {
     param(
         [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
+        [string]$PendingOption,
+        [string]$CurrentWord,
+        [string]$RawWord
     )
 
     $option = $null
@@ -282,14 +370,7 @@ function Get-StatOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
+        $option = $PendingOption
     }
 
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
@@ -330,7 +411,7 @@ function Get-StatOptionValueCompletions {
     }
 
     $values = if ($spec -is [scriptblock]) { @(& $spec) } else { @($spec) }
-    @(
+    $results = @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
                 $text = if ($quote -eq "'") {
@@ -345,6 +426,13 @@ function Get-StatOptionValueCompletions {
             }
         }
     )
+    if ($results.Count -gt 0 -or [string]::IsNullOrEmpty($RawWord)) {
+        return $results
+    }
+
+    # The slot is owned by the option (a free format string, or a MODE): echo the word as
+    # typed so PowerShell's filename fallback cannot offer a file in its place.
+    @(New-StatCompletionResult -CompletionText $RawWord -ListItemText $RawWord -ResultType 'ParameterValue' -ToolTip "Value for $option.")
 }
 
 function Get-StatOptionDescription {
@@ -368,7 +456,20 @@ function Complete-Stat {
 
     $currentWord = Get-StatCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-StatOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    $state = Get-StatSettledState -CommandAst $commandAst -CursorPosition $cursorPosition
+    if ($state.Terminated) {
+        return Get-StatPathCompletions -InputPath $currentWord
+    }
+
+    $rawWord = ''
+    foreach ($element in $commandAst.CommandElements) {
+        if ($element.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $element.Extent.EndOffset) {
+            $rawWord = $element.Extent.Text
+            break
+        }
+    }
+
+    $optionValues = @(Get-StatOptionValueCompletions -commandAst $commandAst -PendingOption $state.PendingOption -CurrentWord $currentWord -RawWord $rawWord)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
