@@ -309,7 +309,8 @@ function Get-PyRuntimeTagCatalog {
 
     if (-not $loaded) {
         # Legacy launcher (or JSON unavailable): scrape 'py -0p'. The display notation '3.14[-64]'
-        # means an optional platform suffix, so it expands to '3.14' and '3.14-64'.
+        # means an optional platform suffix, so it expands to '3.14' and '3.14-64'. The listing
+        # omits the company only for PythonCore, so an unqualified tag belongs to PythonCore.
         $text = Invoke-PyProcessOutput -Arguments @('-0p')
         foreach ($line in @(($text -split '\r?\n'))) {
             $match = [regex]::Match($line, '(?i)-V:(?<selector>\S+)')
@@ -318,7 +319,7 @@ function Get-PyRuntimeTagCatalog {
             }
 
             $selector = $match.Groups['selector'].Value.Trim()
-            $company = ''
+            $company = 'PythonCore'
             $tag = $selector
             $separator = $selector.IndexOfAny([char[]]@('/', '\'))
             if ($separator -ge 0) {
@@ -372,7 +373,11 @@ function Get-PyCommandLineState {
     }
 
     $safeCursor = [Math]::Min([Math]::Max($relativeCursor, 0), $line.Length)
-    $prefix = $line.Substring(0, $safeCursor)
+    # Arguments start after the command-name element, so an invocation operator in front
+    # of it ('& py') is never read as an argument.
+    $argumentStart = if ($null -eq $CommandAst) { 0 } else { $CommandAst.CommandElements[0].Extent.EndOffset - $CommandAst.Extent.StartOffset }
+    $argumentStart = [Math]::Min($argumentStart, $safeCursor)
+    $prefix = $line.Substring($argumentStart, $safeCursor - $argumentStart)
     $tokens = New-Object System.Collections.Generic.List[string]
     $builder = New-Object System.Text.StringBuilder
     $quoteChar = [char]0
@@ -438,20 +443,10 @@ function Get-PyCommandLineState {
 function Get-PyArgumentState {
     param([pscustomobject]$CommandLineState)
 
-    $tokensBeforeCurrent = @($CommandLineState.TokensBeforeCurrent)
     $currentArgument = if ($null -eq $CommandLineState.CurrentToken) { '' } else { $CommandLineState.CurrentToken }
-    $argumentsBeforeCurrent = if ($tokensBeforeCurrent.Count -gt 0) {
-        @($tokensBeforeCurrent | Select-Object -Skip 1)
-    } else {
-        @()
-    }
-
-    if ($tokensBeforeCurrent.Count -eq 0 -and $currentArgument -match '^(?i:py(?:\.exe)?)$') {
-        $currentArgument = ''
-    }
 
     [pscustomobject]@{
-        ArgumentsBeforeCurrent = $argumentsBeforeCurrent
+        ArgumentsBeforeCurrent = @($CommandLineState.TokensBeforeCurrent)
         CurrentArgument        = $currentArgument
     }
 }
@@ -601,7 +596,9 @@ function Get-PyPlaceholderCompletions {
         [string]$ToolTip
     )
 
-    $completionText = if ([string]::IsNullOrWhiteSpace($CurrentWord)) { $Placeholder } else { $CurrentWord }
+    # The placeholder is menu text only ('<' is a redirection to PowerShell): accepting it
+    # keeps the typed word.
+    $completionText = if ([string]::IsNullOrWhiteSpace($CurrentWord)) { ' ' } else { $CurrentWord }
     @(
         New-PyCompletionResult -CompletionText $completionText -ResultType 'ParameterValue' -ToolTip $ToolTip -ListItemText $Placeholder
     )
@@ -668,8 +665,7 @@ function Get-PyPathCompletions {
     }
 
     if ($results.Count -eq 0) {
-        $fallback = if ([string]::IsNullOrWhiteSpace($CurrentWord)) { $AttachedPrefix + $Placeholder } else { $AttachedPrefix + $CurrentWord }
-        return @(New-PyCompletionResult -CompletionText $fallback -ResultType 'ParameterValue' -ToolTip 'Filesystem path.' -ListItemText $Placeholder)
+        return @(Get-PyPlaceholderCompletions -CurrentWord ($AttachedPrefix + $CurrentWord) -Placeholder $Placeholder -ToolTip 'Filesystem path.')
     }
 
     @($results.ToArray())
@@ -687,8 +683,9 @@ function Get-PyOptionCompletionList {
         foreach ($token in $spec.Tokens) {
             # Ordinal: py's options are case-sensitive (-v is --verbose, -V: is the runtime selector).
             if ([string]::IsNullOrEmpty($CurrentWord) -or $token.StartsWith($CurrentWord, [System.StringComparison]::Ordinal)) {
-                # PowerShell rejects a bare '-V:' as a parameter missing its argument, so offer the selector placeholder.
-                $completionText = if (-not [string]::IsNullOrWhiteSpace($spec.ValueKind) -and $token.StartsWith('--')) { $token + '=' } elseif ($token.EndsWith(':', [System.StringComparison]::Ordinal)) { $token + '<TAG>' } else { $token }
+                # PowerShell rejects a bare '-V:' as a parameter missing its argument, so the entry
+                # inserts '-V', which the next Tab expands to the installed selectors.
+                $completionText = if (-not [string]::IsNullOrWhiteSpace($spec.ValueKind) -and $token.StartsWith('--')) { $token + '=' } elseif ($token.EndsWith(':', [System.StringComparison]::Ordinal)) { $token.TrimEnd(':') } else { $token }
                 [void]$results.Add((New-PyCompletionResult -CompletionText $completionText -ResultType 'ParameterName' -ToolTip $spec.Description -ListItemText $token))
             }
         }
@@ -708,10 +705,13 @@ function Get-PyVCompletions {
     if ($separatorIndex -ge 0) {
         # COMPANY\TAG (the documented form) or COMPANY/TAG; keep whichever separator was typed.
         $companyPrefix = $suffix.Substring(0, $separatorIndex + 1)
+        $typedCompany = $suffix.Substring(0, $separatorIndex)
         $tagPrefix = $suffix.Substring($separatorIndex + 1)
 
-        foreach ($tag in @($catalog.Tags)) {
-            if (Test-PyStartsWith -Candidate $tag -Prefix $tagPrefix) {
+        # Only tags installed under the typed company: COMPANY\TAG names one runtime.
+        foreach ($selector in @($catalog.QualifiedSelectors)) {
+            $company, $tag = $selector -split '\\', 2
+            if ($company -eq $typedCompany -and (Test-PyStartsWith -Candidate $tag -Prefix $tagPrefix)) {
                 [void]$results.Add((New-PyCompletionResult -CompletionText "-V:$companyPrefix$tag" -ResultType 'ParameterName' -ToolTip 'Runtime selector by COMPANY\TAG.'))
             }
         }
@@ -736,8 +736,8 @@ function Get-PyVCompletions {
     }
 
     if ([string]::IsNullOrWhiteSpace($suffix)) {
-        [void]$results.Add((New-PyCompletionResult -CompletionText '-V:<TAG>' -ResultType 'ParameterName' -ToolTip 'Runtime selector by tag.'))
-        [void]$results.Add((New-PyCompletionResult -CompletionText '-V:<COMPANY\TAG>' -ResultType 'ParameterName' -ToolTip 'Runtime selector by COMPANY\TAG.'))
+        # The selector form is menu text only; accepting it keeps the typed word.
+        [void]$results.Add((New-PyCompletionResult -CompletionText $CurrentWord -ListItemText '-V:<TAG>' -ResultType 'ParameterName' -ToolTip 'Runtime selector by TAG or COMPANY\TAG.'))
     } elseif ($results.Count -eq 0) {
         return @(Get-PyPlaceholderCompletions -CurrentWord $CurrentWord -Placeholder '-V:<TAG>' -ToolTip 'Runtime selector.')
     }
@@ -955,14 +955,6 @@ function Get-PyLaunchSlotCompletionList {
 
     $results = New-Object System.Collections.Generic.List[object]
 
-    if ($CurrentWord.StartsWith('-V:', [System.StringComparison]::Ordinal)) {
-        return @(Get-PyVCompletions -CurrentWord $CurrentWord)
-    }
-
-    if ([string]::Equals($CurrentWord, '-V', [System.StringComparison]::Ordinal)) {
-        return @(Get-PyVCompletions -CurrentWord '-V:')
-    }
-
     if ($RuntimeSelected) {
         # Only one selector is accepted; what follows are regular Python options or the script.
         if ($CurrentWord.StartsWith('-', [System.StringComparison]::Ordinal)) {
@@ -970,6 +962,14 @@ function Get-PyLaunchSlotCompletionList {
         }
 
         return @(Get-PyPathCompletions -CurrentWord $CurrentWord -Placeholder '<script-path>')
+    }
+
+    if ($CurrentWord.StartsWith('-V:', [System.StringComparison]::Ordinal)) {
+        return @(Get-PyVCompletions -CurrentWord $CurrentWord)
+    }
+
+    if ([string]::Equals($CurrentWord, '-V', [System.StringComparison]::Ordinal)) {
+        return @(Get-PyVCompletions -CurrentWord $CurrentWord)
     }
 
     if ($CurrentWord.StartsWith('-', [System.StringComparison]::Ordinal)) {
@@ -1084,8 +1084,41 @@ function Complete-Py {
     @(Get-PyUniqueResults -Results $results.ToArray())
 }
 
+# PowerShell reads a typed '-name:value' word (-V:3.14) as a parameter with an attached
+# argument and replaces only the text after the colon. Returns that '-name:' lead, or ''.
+function Get-PyAttachedParameterLead {
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in @($CommandAst.CommandElements)) {
+        if ($element -isnot [System.Management.Automation.Language.CommandParameterAst] -or
+            $CursorPosition -le $element.Extent.StartOffset -or $CursorPosition -gt $element.Extent.EndOffset) {
+            continue
+        }
+
+        $lead = '-' + $element.ParameterName + ':'
+        if ($element.Extent.Text.StartsWith($lead, [System.StringComparison]::Ordinal) -and
+            $CursorPosition -ge $element.Extent.StartOffset + $lead.Length) {
+            return $lead
+        }
+    }
+
+    ''
+}
+
 Register-ArgumentCompleter -Native -CommandName @('py', 'py.exe') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
-    Complete-Py -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition
+    # Candidates are whole words; after a typed '-name:' they drop that lead to fit the engine span.
+    $lead = Get-PyAttachedParameterLead -CommandAst $commandAst -CursorPosition $cursorPosition
+    foreach ($result in @(Complete-Py -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition)) {
+        if ($lead -and $result.CompletionText.StartsWith($lead, [System.StringComparison]::Ordinal)) {
+            $text = $result.CompletionText.Substring($lead.Length)
+            [System.Management.Automation.CompletionResult]::new($(if ($text) { $text } else { ' ' }), $result.ListItemText, $result.ResultType, $result.ToolTip)
+        } else {
+            $result
+        }
+    }
 }

@@ -30,10 +30,15 @@ The first completion classifies the installed `py` once per session, without run
 - It reconstructs command text from `CommandAst.Extent.Text` plus `cursorPosition`, so trailing-space and attached-token handling follow the real native completion path.
 - Runtime tags come from `py list -f=json` (`company`, `tag`, `install-for`, `run-for`) on the manager, and from `py -0p` on the legacy launcher, where the display notation `3.14[-64]` is expanded to `3.14` and `3.14-64`; both probes run with stdin closed under a 5 s timeout and are cached for 300 s.
 - Tag and filter operands may be quoted. PowerShell treats `<` and `>` as redirection, so the comparison filters documented by `py help list` can only be typed quoted (`py list '>=3.1<Tab>` gives `'>=3.14-64'`, ...). The completer matches the text inside the quote (typographic quotes included) and keeps the user's quote character, escaping for it, in each completion.
-- PowerShell rejects a bare `-V:` (a parameter missing its argument), so the option list offers `-V:<TAG>` to type over and `py -V<Tab>` expands straight to the installed selectors.
+- PowerShell rejects a bare `-V:` (a parameter missing its argument), so the option list entry `-V:` inserts `-V`, and `py -V<Tab>` expands straight to the installed selectors.
+- Placeholders such as `-V:<TAG>`, `<CMD>` or `<script-path>` are menu text only (`<` is a redirection to PowerShell): accepting one keeps the typed word.
+- PowerShell replaces only the text after the colon of a typed `-V:` word, so candidates there carry just the selector (`py -V:3.1<Tab>` gives `py -V:3.14`, never `-V:-V:3.14`).
+- The `py -0p` listing omits the company only for PythonCore, so its unqualified tags also complete as `-V:PythonCore\TAG`.
+- Arguments are read from after the command name, so `& py ...` and `1; py ...` complete like `py ...`.
 - File and directory candidates (script operand, `--config`, `--target`, `--download`, attached `--opt=` forms included) are quoted for PowerShell only when needed, in the quote the user typed (`'` by default, typographic quotes honoured), directories end in a separator, and a typed `.\`, `./`, `..\` or `../` prefix is kept as typed; `py` receives the literal path, never PowerShell's wildcard escapes.
+- After `-V:COMPANY\` (or `COMPANY/`) only tags installed under that company are offered, so `-V:One\3` never pairs `One` with another company's tag.
 - `-V:prefix` and `-V:COMPANY\` (or `COMPANY/`) remain in selector mode and use placeholders when no installed-tag match is available, rather than falling back to filesystem completion.
-- Only one runtime selector is accepted, so after `-V:<TAG>` or `-3<VERSION>` the completer offers the script path slot and a `<python-option>` placeholder instead of re-offering the launcher table.
+- Only one runtime selector is accepted, so after `-V:<TAG>` or `-3<VERSION>` the completer offers the script path slot and a `<python-option>` placeholder instead of re-offering the launcher table or a second `-V:` selector.
 - After the first script/file operand is present, launcher switch completion stops. Subsequent completion is limited to path-like arguments or placeholder sentinels.
 
 ## Import-safe top-level shape
