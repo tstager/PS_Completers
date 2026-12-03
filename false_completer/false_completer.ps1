@@ -109,6 +109,46 @@ function Get-FalseCurrentToken {
     $Fallback
 }
 
+function Get-FalseTypedQuote {
+    # The quote the user opened the word with, as its ASCII form ('' when bare). PowerShell
+    # reads U+2018-U+201B as single quotes and U+201C-U+201E as double quotes.
+    param([string]$Value)
+
+    if ($Value -match '^[''\u2018-\u201B]') {
+        return "'"
+    }
+
+    if ($Value -match '^["\u201C-\u201E]') {
+        return '"'
+    }
+
+    ''
+}
+
+function ConvertFrom-FalseTypedWord {
+    # The value false receives for a typed word. The word is parsed as an argument of 'false'
+    # (as a statement, a dash-leading word would be a '--'/'-' operator expression), so the parser
+    # drops its quotes and undoes backtick escapes and doubled quotes without evaluating
+    # anything; a word still open at the cursor is closed first.
+    param([string]$Value)
+
+    foreach ($candidate in @($Value, ($Value + (Get-FalseTypedQuote -Value $Value)))) {
+        $parseErrors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput("false $candidate", [ref]$null, [ref]$parseErrors)
+        if ($parseErrors.Count -gt 0) {
+            continue
+        }
+
+        $command = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)
+        $arguments = @($command.CommandElements | Select-Object -Skip 1)
+        if ($arguments.Count -eq 1 -and $arguments[0] -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $arguments[0].Extent.Text -eq $candidate) {
+            return $arguments[0].Value
+        }
+    }
+
+    $Value
+}
+
 function Get-FalseOptionDescription {
     param([string]$Option)
 
@@ -137,11 +177,15 @@ function Complete-False {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    # Match on the value false receives: a quoted ('--he, "--he) or backtick-escaped prefix is
+    # decoded first, and a typed quote is kept on the candidate.
+    $quote = Get-FalseTypedQuote -Value $currentWord
+    $typedValue = ConvertFrom-FalseTypedWord -Value $currentWord
+    if ($typedValue.StartsWith('-')) {
         return @(
             foreach ($option in Get-FalseCompletionOptions) {
-                if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
-                    New-FalseCompletionResult -CompletionText $option -ListItemText $option -ResultType 'ParameterName' -ToolTip (Get-FalseOptionDescription -Option $option)
+                if ($option.StartsWith($typedValue, [System.StringComparison]::Ordinal)) {
+                    New-FalseCompletionResult -CompletionText ($quote + $option + $quote) -ListItemText $option -ResultType 'ParameterName' -ToolTip (Get-FalseOptionDescription -Option $option)
                 }
             }
         )
