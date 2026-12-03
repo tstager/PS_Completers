@@ -99,11 +99,13 @@ function Get-WtValueCompletionData {
 function ConvertTo-WtQuotedValue {
     param([string]$Value, [string]$Quote)
 
+    # PowerShell reads U+2018-U+201B as single quotes and U+201C-U+201E as double quotes, so
+    # they are escaped like their ASCII counterparts.
     if ($Quote -eq '"') {
-        return '"' + $Value.Replace('`', '``').Replace('"', '`"').Replace('$', '`$') + '"'
+        return '"' + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + '"'
     }
 
-    "'" + $Value.Replace("'", "''") + "'"
+    "'" + ($Value -replace '([''\u2018-\u201B])', '$1$1') + "'"
 }
 
 function Get-WtUnquotedWord {
@@ -261,9 +263,11 @@ function Complete-WtNative {
         'x-save' = @()
     }
 
+    # One value-option set per subcommand, used both to walk the tokens and to complete the
+    # value: a top-level value option repeated after new-tab/split-pane still takes its value.
     $subcommandValueOptions = @{
-        'new-tab' = $newTerminalValueOptions
-        'split-pane' = $splitPaneValueOptions
+        'new-tab' = $newTerminalValueOptions + $topLevelValueOptions
+        'split-pane' = $splitPaneValueOptions + $topLevelValueOptions
         'focus-tab' = $focusTabValueOptions
         'move-focus' = @()
         'move-pane' = $movePaneValueOptions
@@ -353,9 +357,8 @@ function Complete-WtNative {
         }
 
         $isNewTerminal = $selectedSubcommand -in 'new-tab', 'split-pane'
-        # A top-level value option repeated after new-tab/split-pane still consumes its value,
-        # so '1,1' in 'nt --pos 1,1' is not the start of the child commandline.
-        if ($subcommandValueOptions[$selectedSubcommand] -ccontains $token -or ($isNewTerminal -and $topLevelValueOptions -ccontains $token)) {
+        # '1,1' in 'nt --pos 1,1' is a value, not the start of the child commandline.
+        if ($subcommandValueOptions[$selectedSubcommand] -ccontains $token) {
             $expectingValueOption = $token
         }
         elseif ($isNewTerminal -and -not $token.StartsWith('-')) {
@@ -423,10 +426,13 @@ function Complete-WtNative {
         }
     }
 
-    # Whitespace or an argument-mode metacharacter would split or end a bare word.
-    $quotePattern = '[\s{}();,|&<>''"`$]|^[@#]'
+    # Whitespace, an argument-mode metacharacter or a quote (ASCII or typographic) would split,
+    # end or open a bare word.
+    $quotePattern = '[\s{}();,|&<>''"`$\u2018-\u201E]|^[@#]'
     foreach ($item in $completionData) {
-        if ($item.Text -notlike "$matchPrefix*" -and $item.Display -notlike "$matchPrefix*") {
+        # A literal prefix: profile names such as 'Lab[1]' are not wildcard patterns.
+        if (-not ([string]$item.Text).StartsWith($matchPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and
+            -not ([string]$item.Display).StartsWith($matchPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
             continue
         }
 

@@ -36,7 +36,7 @@ Words come from the parser's command elements, not a whitespace split: a quoted 
 - No subcommand: top-level options plus the `new-tab` options (which `wt` accepts before any subcommand) plus subcommand names.
 - `move-focus` / `swap-pane`: direction values.
 - Other subcommands: that subcommand's options.
-- A value slot after `-p`/`--profile` lists profile names; after `--colorScheme` it lists scheme names; after `-w`/`--window` it lists the reserved window ids `new`, `last`, `-1` and `0`. The attached form `--option=value` completes the value for the same options and keeps `--option=` in the inserted text. A name containing whitespace or an argument-mode metacharacter is quoted: in the quote the user typed, or single quotes when none was typed. Other value slots return nothing so PowerShell's default completion applies.
+- A value slot after `-p`/`--profile` lists profile names; after `--colorScheme` it lists scheme names; after `-w`/`--window` it lists the reserved window ids `new`, `last`, `-1` and `0`, also when the top-level option is repeated after `new-tab`/`split-pane` (`wt nt -w l` completes `last`). The attached form `--option=value` completes the value for the same options and keeps `--option=` in the inserted text. The typed prefix is compared literally and case-insensitively, so `-p Lab[` matches a profile named `Lab[1]`. A name containing whitespace, an argument-mode metacharacter or a quote (ASCII or typographic, such as the U+2019 apostrophe) is quoted: in the quote the user typed, or single quotes when none was typed, with quote characters inside the name escaped for that quote style. Other value slots return nothing so PowerShell's default completion applies.
 
 ## Key completion behaviors / supported values
 
@@ -66,7 +66,7 @@ Expected behavior:
 - after `` `; `` the `split-pane` options are offered
 - `ft` completes when `wt` follows another statement on the line
 - `move-focus ` lists the direction values
-- `-w ` lists `new`, `last`, `-1`, `0`; `--window=l` completes to `--window=last`
+- `-w ` lists `new`, `last`, `-1`, `0`; `--window=l` completes to `--window=last`, and so do `nt -w l` and `nt --window=l`
 - `nt pwsh -` returns nothing, because `-` belongs to the child commandline
 
 ## Dependencies or external command expectations
