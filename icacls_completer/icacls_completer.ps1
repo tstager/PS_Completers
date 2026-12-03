@@ -362,6 +362,41 @@ function ConvertTo-IcaclsQuotedPath {
     $QuoteChar + ($Path -replace '([`"$\u201C-\u201E])', '`$1') + $QuoteChar
 }
 
+function Test-IcaclsOptionWord {
+    param([string]$Word)
+
+    $Word.StartsWith('/') -and -not $Word.StartsWith('//')
+}
+
+function Test-IcaclsLocalPath {
+    # True only when a path resolves, without touching it, to a local FileSystem location:
+    # UNC in either spelling, a drive whose root is a share, a network drive letter and
+    # non-filesystem providers are all nonlocal.
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        $Path = '.'
+    }
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    try {
+        $provider = $null
+        $drive = $null
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -notmatch '^[A-Za-z]:') {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($resolved.Substring(0, 1)).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-IcaclsPathCompletions {
     param([string]$InputPath)
 
@@ -382,6 +417,16 @@ function Get-IcaclsPathCompletions {
 
             $leaf = Split-Path -Path $cleanInput -Leaf
         }
+    }
+
+    # Split-Path turns a bare '//host' into '\', so the typed word itself is checked for UNC too.
+    if ($cleanInput -match '^[\\/]{2}' -or -not (Test-IcaclsLocalPath -Path $parent)) {
+        # Echo the typed word so the engine's own path completion does not retry it.
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return @(New-IcaclsCompletionResult -CompletionText $InputPath -ResultType 'ParameterValue' -ToolTip 'Only local paths are completed.')
     }
 
     $items = @(Get-ChildItem -LiteralPath $parent -ErrorAction Ignore | Where-Object {
@@ -444,8 +489,9 @@ function Get-IcaclsIdentityList {
     }
 
     $aclNames = @()
-    if (-not [string]::IsNullOrWhiteSpace($OperandPath)) {
-        $cleanPath = ConvertFrom-IcaclsTypedWord -Value $OperandPath
+    $cleanPath = if ([string]::IsNullOrWhiteSpace($OperandPath)) { '' } else { ConvertFrom-IcaclsTypedWord -Value $OperandPath }
+    # The operand's ACL is read only when the operand is positively local.
+    if ($cleanPath -and (Test-IcaclsLocalPath -Path $cleanPath)) {
         $cache = $script:IcaclsCompletionCatalog.AclIdentityCache
         $entry = if ($cache.ContainsKey($cleanPath)) { $cache[$cleanPath] } else { $null }
         if ($entry -and ((Get-Date) - $entry.UpdatedAt).TotalSeconds -lt 30) {
@@ -474,12 +520,12 @@ function Get-IcaclsIdentityCompletions {
         [switch]$PermissionStage
     )
 
-    # Sid operands (/setowner, /findsid, /remove, /substitute) complete as the bare
-    # principal; the Sid:perm slots (/grant, /deny) complete as 'Identity:' so the
-    # permission engine takes over after the colon.
+    # Sid operands (/setowner, /findsid, /remove, /substitute) complete as the principal,
+    # one literal argument; the Sid:perm slots (/grant, /deny) complete as 'Identity:' so
+    # the permission engine takes over after the colon. The menu shows the raw name.
     $word = if ($null -eq $WordToComplete) { '' } else { $WordToComplete }
-    $isQuoted = $word.StartsWith('"')
-    $prefix = $word.Trim('"')
+    $quoteChar = if ($word -match '^[''"\u2018-\u201E]') { $word.Substring(0, 1) } else { '' }
+    $prefix = if ([string]::IsNullOrEmpty($word)) { '' } else { ConvertFrom-IcaclsTypedWord -Value $word }
 
     foreach ($identity in @(Get-IcaclsIdentityList -OperandPath $OperandPath)) {
         $leafName = if ($identity.Contains('\')) { $identity.Substring($identity.LastIndexOf('\') + 1) } else { $identity }
@@ -489,13 +535,19 @@ function Get-IcaclsIdentityCompletions {
             continue
         }
 
-        $needsQuote = $isQuoted -or ($identity -match '\s')
         if ($PermissionStage) {
-            # Leave the quote open so the permission part can still be typed inside it.
-            if ($needsQuote) { '"' + $identity + ':' } else { $identity + ':' }
+            # Leave a needed quote open so the permission part can still be typed inside it.
+            $listText = $identity + ':'
+            $text = ConvertTo-IcaclsQuotedPath -Path $listText -QuoteChar $quoteChar
+            if ($text -ne $listText) {
+                $text = $text.Substring(0, $text.Length - 1)
+            }
         } else {
-            if ($needsQuote) { '"' + $identity + '"' } else { $identity }
+            $listText = $identity
+            $text = ConvertTo-IcaclsQuotedPath -Path $identity -QuoteChar $quoteChar
         }
+
+        [pscustomobject]@{ Text = $text; List = $listText }
     }
 }
 
@@ -719,8 +771,10 @@ function Get-IcaclsPermissionCompletions {
         return @()
     }
 
-    $isQuoted = $WordToComplete.StartsWith('"')
-    $normalizedWord = $WordToComplete.Trim('"')
+    # A quoted Sid:perm word (either quote style) is matched by its value and returned in
+    # the same quote, escaped for it, so a principal with '$' or ';' stays one literal.
+    $quoteChar = if ($WordToComplete -match "^['`"$([char]0x2018)-$([char]0x201E)]") { $WordToComplete.Substring(0, 1) } else { '' }
+    $normalizedWord = if ($quoteChar) { ConvertFrom-IcaclsTypedWord -Value $WordToComplete } else { $WordToComplete }
     if (-not $normalizedWord.Contains(':')) {
         return @()
     }
@@ -743,8 +797,8 @@ function Get-IcaclsPermissionCompletions {
         )
     }
 
-    if ($isQuoted) {
-        return $completions | ForEach-Object { '"' + $_ + '"' }
+    if ($quoteChar) {
+        return $completions | ForEach-Object { ConvertTo-IcaclsQuotedPath -Path $_ -QuoteChar $quoteChar }
     }
 
     $completions
@@ -889,7 +943,8 @@ Register-ArgumentCompleter -Native -CommandName 'icacls', 'icacls.exe' -ScriptBl
     $activeCommand = Get-IcaclsActiveCommand -Tokens $tokensBeforeCurrent -KnownCommands $script:IcaclsCompletionCatalog.Commands
     $hasModifyOperation = Test-IcaclsHasModifyOperation -Tokens $tokensBeforeCurrent
     $expectedValueOption = Get-IcaclsExpectedValueOption -TokensBeforeCurrent $tokensBeforeCurrent
-    $hasTargetPath = ($tokensBeforeCurrent.Count -gt 0) -and (-not $tokensBeforeCurrent[0].StartsWith('/'))
+    # '//host/share' is a UNC path, not an option: it routes to the path branch and its guard.
+    $hasTargetPath = ($tokensBeforeCurrent.Count -gt 0) -and -not (Test-IcaclsOptionWord -Word $tokensBeforeCurrent[0])
     $operandPath = if ($hasTargetPath) { $tokensBeforeCurrent[0] } else { '' }
 
     $inlineOptionCompletions = @(Get-IcaclsInlineOptionCompletions -WordToComplete $currentWord)
@@ -903,13 +958,13 @@ Register-ArgumentCompleter -Native -CommandName 'icacls', 'icacls.exe' -ScriptBl
         # Sid:perm slots complete the principal first, then hand over to the permission engine.
         if ($expectedValueOption -in @('/grant', '/grant:r', '/deny') -and -not $currentWord.Trim('"').Contains(':')) {
             return @(Get-IcaclsIdentityCompletions -WordToComplete $currentWord -OperandPath $operandPath -PermissionStage) | ForEach-Object {
-                New-IcaclsCompletionResult -CompletionText $_ -ResultType 'ParameterValue' -ToolTip $_
+                New-IcaclsCompletionResult -CompletionText $_.Text -ListItemText $_.List -ResultType 'ParameterValue' -ToolTip $_.List
             }
         }
 
         if ($expectedValueOption -in @('/setowner', '/findsid', '/remove', '/remove:g', '/remove:d', '/substitute')) {
             return @(Get-IcaclsIdentityCompletions -WordToComplete $currentWord -OperandPath $operandPath) | ForEach-Object {
-                New-IcaclsCompletionResult -CompletionText $_ -ResultType 'ParameterValue' -ToolTip $_
+                New-IcaclsCompletionResult -CompletionText $_.Text -ListItemText $_.List -ResultType 'ParameterValue' -ToolTip $_.List
             }
         }
 
@@ -986,7 +1041,7 @@ Register-ArgumentCompleter -Native -CommandName 'icacls', 'icacls.exe' -ScriptBl
     }
 
     if (-not $hasTargetPath) {
-        if ([string]::IsNullOrWhiteSpace($currentWord) -or -not $currentWord.StartsWith('/')) {
+        if ([string]::IsNullOrWhiteSpace($currentWord) -or -not (Test-IcaclsOptionWord -Word $currentWord)) {
             return Get-IcaclsPathCompletions -InputPath $currentWord
         }
 
@@ -997,7 +1052,7 @@ Register-ArgumentCompleter -Native -CommandName 'icacls', 'icacls.exe' -ScriptBl
             }
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($currentWord) -and -not $currentWord.StartsWith('/')) {
+    if (-not [string]::IsNullOrWhiteSpace($currentWord) -and -not (Test-IcaclsOptionWord -Word $currentWord)) {
         return Get-IcaclsPathCompletions -InputPath $currentWord
     }
 
