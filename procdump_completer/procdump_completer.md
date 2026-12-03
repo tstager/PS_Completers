@@ -45,6 +45,8 @@ The completer tracks:
 - when `-e` is waiting for the optional first-chance `1`
 - whether a capture target or dump path has already been supplied
 
+Earlier words are the parser's elements, read by the value ProcDump receives, so a quoted comment with spaces (`-dc 'two words'`) is one value. `-r` takes an optional clone limit of 1 to 5: only such a count is consumed as its value, so in `procdump -r Dummy ` and `procdump -r Alp` the word after `-r` is the capture target.
+
 ### Local process hints
 
 For capture targets and `-cancel`, the script uses `Get-Process` to build a short-lived cache of:
@@ -80,6 +82,8 @@ For `-p` and `-pl`:
 - first value -> representative counter paths plus `<counter>`
 - second value -> numeric threshold samples plus `<threshold>`
 
+A counter path holds spaces and parentheses, so it is inserted single-quoted (`'\Process(*)\Handle Count'`), or in the quote the user typed; the menu shows the raw path.
+
 ### Free-form and path slots
 
 Genuinely path-shaped slots are completed from the filesystem with
@@ -103,6 +107,8 @@ At the capture target position, the completer offers:
 - local process names
 - local process IDs
 - `<service-name>`
+
+A process name with spaces or PowerShell syntax (`Alpha Process`, `semi;colon`) is inserted as one single-quoted argument, or in the quote the user typed.
 
 ## Dependencies or external command expectations
 
