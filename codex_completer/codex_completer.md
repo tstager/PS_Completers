@@ -35,8 +35,11 @@ Execution flow:
 1. `Set-StrictMode -Version Latest` is enabled.
 2. On first completion request, the script resolves a launcher path, preferring
    `codex.cmd`, then `codex`, then `codex.ps1`.
-3. It runs `completion powershell` against that resolved launcher and captures
-   stdout only.
+3. It runs `completion powershell` against that resolved launcher (a `.ps1`
+   launcher through the current `pwsh -NoProfile -File`) with stdin closed, and
+   captures stdout only, within a 5 s deadline and a 4 MB output cap. A launcher
+   that fails, hangs or floods is killed with its child processes, and the load
+   is not retried for 60 s.
 4. It rewrites the generated `Register-ArgumentCompleter` line into a named
    script block assignment.
 5. It compiles the rewritten source with `[scriptblock]::Create(...)` and caches
@@ -69,11 +72,20 @@ Execution flow:
     `mcp get|remove|login|logout`, from the `[plugins."..."]` and
     `[mcp_servers.*]` table headers in `config.toml` (names only, never values)
   - feature keys for `--enable`/`--disable` and `features enable|disable`,
-    from the read-only `codex features list` (run once per session with a 5 s
-    timeout; removed features are skipped)
+    from the read-only `codex features list` (run once per session under the
+    same deadline and output cap; removed features are skipped)
   These slots never fall back to the generated option list; an empty source
   leaves PowerShell's default completion. Every other slot still goes to the
   generated script.
+- The overlay finds the subcommand by skipping options and the values of
+  value-taking options (every one listed by `codex <cmd> --help`), so
+  `codex --model=foo resume <TAB>`, `codex -m foo resume <TAB>` and
+  `codex mcp login --scopes read <TAB>` still reach their state slots. Quoted
+  words are read as the argument codex receives.
+- After a standalone `--`, quoted or not, every word is an operand: the overlay
+  offers no option names or `--opt=value` values and does not hand the word to
+  the generated script. Positional state slots still complete (`codex resume --
+  <TAB>` offers sessions); elsewhere PowerShell's default completion applies.
 - Import time stays cheap because the script does not call `codex` until a real
   completion request occurs.
 
