@@ -30,8 +30,9 @@ Instead, it focuses on the documented syntax shapes for both local-account and d
   - hints are filtered by the typed prefix, so `Adm<Tab>` narrows to `Administrator`
 - New password slot:
   - returns `<new-password>` when blank
-  - echoes the user-typed token when not blank, to suppress filesystem fallback without exposing secret-specific behavior
-- Once both `<Account>` and `[NewPassword]` are present nothing else is offered, matching the usage line
+  - echoes the whole user-typed token when not blank (also with the cursor inside it), to suppress filesystem fallback without exposing secret-specific behavior
+  - is handled before any `@file` lookup, so a new password that starts with `@` is never replaced by a filename
+- Once both `<Account>` and `[NewPassword]` are present nothing else is offered, matching the usage line: a typed word is echoed unchanged and an empty position returns no completions, so no filenames are listed
 - Only tokens that end at or before the cursor count as prior state, so editing an earlier switch mid-line still offers the switch list
 
 ## Registration
@@ -45,6 +46,6 @@ Register-ArgumentCompleter -Native -CommandName @('pspasswd', 'pspasswd.exe') -S
 
 ## Notes
 
-- `@file` completion is local-only and path-aware. A name with spaces or PowerShell metacharacters is quoted as one argument (`'@sp ace.txt'`), keeping the quote style already typed, including typographic quotes. After a bare `@` that the parser split from its path (`@.\`), candidates are `('@.\path')` so the `@` stays valid.
+- `@file` completion is offered only in the target slot, before the account, and is local-only and path-aware: a UNC parent in either spelling (`@\\host\share\`, `@//host/share/`), a mapped network drive or a non-filesystem location is never tested or enumerated, and the typed word is echoed unchanged. A name with spaces or PowerShell metacharacters is quoted as one argument (`'@sp ace.txt'`), keeping the quote style already typed, including typographic quotes. After a bare `@` that the parser split from its path (`@.\`), candidates are `('@.\path')` so the `@` stays valid.
 - Domain-account syntax is represented as placeholders only; no directory lookups are attempted. A placeholder offered after a typed opening quote stays inside that quote (`'Administrator'`).
 
