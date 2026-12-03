@@ -92,33 +92,33 @@ function New-TestlimitCompletionResult {
     )
 }
 
-function Get-TestlimitCurrentToken {
-    param(
-        [string]$Line,
-        [int]$CursorPosition,
-        [string]$Fallback
-    )
+function ConvertFrom-TestlimitTypedWord {
+    # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
+    # the PowerShell tokenizer, which drops the quotes without evaluating anything.
+    param([string]$Value)
 
-    if ([string]::IsNullOrWhiteSpace($Line)) {
-        return $Fallback
+    if ($Value -notmatch '^[''"\u2018-\u201E]') {
+        return $Value
     }
 
-    if ($CursorPosition -gt $Line.Length) {
-        return ''
+    $tokens = $null
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens[0] -isnot [System.Management.Automation.Language.StringToken]) {
+        return $Value
     }
 
-    $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
-    $prefix = $Line.Substring(0, $safeCursor)
-    if ($prefix -match '\s$') {
-        return ''
+    $tokens[0].Value
+}
+
+function Get-TestlimitNoCompletion {
+    # Testlimit takes no operand, so no slot holds a file name. PowerShell 7.7+ reads a null
+    # result as "no completions"; older versions cannot be stopped without inserting text.
+    if ($PSVersionTable.PSVersion -ge [version]'7.7') {
+        return $null
     }
 
-    $parts = @([regex]::Matches($prefix, '"[^"]*"|\S+') | ForEach-Object { $_.Value })
-    if ($parts.Count -gt 0) {
-        return $parts[-1]
-    }
-
-    $Fallback
+    @()
 }
 
 function Get-TestlimitSwitchGroup {
@@ -263,15 +263,19 @@ function Get-TestlimitSwitchCompletions {
 }
 
 function Get-TestlimitValueCompletions {
+    # CurrentValue is the decoded word cut at the cursor and filters the samples; WholeValue is
+    # the decoded whole word, which the engine replaces.
     param(
         [string]$ValueContext,
         [string]$CurrentValue,
+        [string]$WholeValue,
         [pscustomobject]$State,
         [bool]$NoArgumentsYet
     )
 
     $spec = $script:TestlimitCompletionCatalog.ValueSpec[$ValueContext]
-    $typedValue = if ([string]::IsNullOrWhiteSpace($CurrentValue)) { '' } else { $CurrentValue.Trim('"') }
+    $typedValue = if ([string]::IsNullOrWhiteSpace($CurrentValue)) { '' } else { $CurrentValue }
+    $toolTip = $spec.Placeholder + ': ' + $spec.ToolTip
     $results = [System.Collections.Generic.List[object]]::new()
 
     foreach ($sample in $spec.Samples) {
@@ -279,18 +283,13 @@ function Get-TestlimitValueCompletions {
             continue
         }
 
-        $results.Add((New-TestlimitCompletionResult -CompletionText $sample -ResultType 'ParameterValue' -ToolTip $spec.ToolTip))
+        $results.Add((New-TestlimitCompletionResult -CompletionText $sample -ResultType 'ParameterValue' -ToolTip $toolTip))
     }
 
-    if (-not $typedValue -or $spec.Placeholder.StartsWith($typedValue, [System.StringComparison]::OrdinalIgnoreCase)) {
-        $results.Add((New-TestlimitCompletionResult -CompletionText $spec.Placeholder -ResultType 'ParameterValue' -ToolTip $spec.ToolTip))
-    } elseif ($typedValue -match '^\d+$' -and @($spec.Samples) -notcontains $typedValue) {
-        # A number the sample ladder does not list is still a valid value.
-        $results.Add((New-TestlimitCompletionResult -CompletionText $typedValue -ResultType 'ParameterValue' -ToolTip $spec.ToolTip))
-    }
-
-    if ($results.Count -eq 0) {
-        $results.Add((New-TestlimitCompletionResult -CompletionText $spec.Placeholder -ResultType 'ParameterValue' -ToolTip $spec.ToolTip))
+    # The placeholder ('<count>') is notation for the tooltip only; it is never inserted.
+    if ($WholeValue -match '^\d+$' -and @($spec.Samples) -notcontains $WholeValue) {
+        # A number the sample ladder does not list is still a valid value, kept whole.
+        $results.Add((New-TestlimitCompletionResult -CompletionText $WholeValue -ResultType 'ParameterValue' -ToolTip $toolTip))
     }
 
     # Every value is optional, so the still-legal switches remain reachable -
@@ -305,60 +304,55 @@ function Get-TestlimitValueCompletions {
 }
 
 function Complete-Testlimit {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'wordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; wordToComplete spans past the cursor.')]
     param(
         [string]$wordToComplete,
         [System.Management.Automation.Language.CommandAst]$commandAst,
         [int]$cursorPosition
     )
 
-    $line = $commandAst.ToString()
-    $relativeCursor = $cursorPosition - $commandAst.Extent.StartOffset
-    $safeCursor = [Math]::Min([Math]::Max($relativeCursor, 0), $line.Length)
-    $linePrefix = $line.Substring(0, $safeCursor)
-    $commandTokens = @([regex]::Matches($linePrefix, '"[^"]*"|\S+') | ForEach-Object { $_.Value })
-
-    $argumentTokens = @()
-    if ($commandTokens.Count -gt 1) {
-        $argumentTokens = @($commandTokens | Select-Object -Skip 1)
-    }
-
-    $currentWord = if ([string]::IsNullOrEmpty($wordToComplete)) {
-        Get-TestlimitCurrentToken -Line $line -CursorPosition $relativeCursor -Fallback $wordToComplete
-    } else {
-        $wordToComplete
-    }
-
-    $hasTrailingSpace = [string]::IsNullOrEmpty($currentWord) -and (($linePrefix -match '\s$') -or ($relativeCursor -gt $line.Length))
+    # Settled arguments are the elements that end before the cursor, read by the argument
+    # Testlimit receives ('-c' quoted is -c). The current word is the element under the
+    # cursor cut at the cursor, so text right of it ('-^accepteula') does not filter; it is
+    # read by value too, so an open quote ('-) is still a switch prefix.
     $tokensBeforeCurrent = @()
-    if ($hasTrailingSpace) {
-        $tokensBeforeCurrent = @($argumentTokens)
-    } elseif ($argumentTokens.Count -gt 1) {
-        $tokensBeforeCurrent = @($argumentTokens | Select-Object -First ($argumentTokens.Count - 1))
+    $currentWord = ''
+    $wholeWord = ''
+    foreach ($element in ($commandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.EndOffset -lt $cursorPosition) {
+            $tokensBeforeCurrent += if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $extent.Text }
+        } elseif ($extent.StartOffset -lt $cursorPosition) {
+            $currentWord = ConvertFrom-TestlimitTypedWord -Value $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset)
+            $wholeWord = ConvertFrom-TestlimitTypedWord -Value $extent.Text
+        }
     }
 
     $state = Get-TestlimitCommandState -TokensBeforeCurrent $tokensBeforeCurrent
     $noArgumentsYet = ($tokensBeforeCurrent.Count -eq 0)
 
+    # Help is terminal: nothing may follow it.
     if ($state.HelpRequested) {
-        return @(
-            New-TestlimitCompletionResult -CompletionText '-?' -ResultType 'ParameterName' -ToolTip 'Display Testlimit help.'
-        )
+        return Get-TestlimitNoCompletion
     }
 
-    # A dash or slash always means a switch, even inside an optional value slot.
-    if ($currentWord -and ($currentWord.StartsWith('-') -or $currentWord.StartsWith('/'))) {
-        return @(Get-TestlimitSwitchCompletions -CurrentWord $currentWord -State $state -NoArgumentsYet $noArgumentsYet)
+    # A dash or slash always means a switch, even inside an optional value slot. Wherever no
+    # sample or legal switch is left, the slot still holds no file name.
+    $results = @(
+        if ($currentWord -and ($currentWord.StartsWith('-') -or $currentWord.StartsWith('/'))) {
+            Get-TestlimitSwitchCompletions -CurrentWord $currentWord -State $state -NoArgumentsYet $noArgumentsYet
+        } elseif ($state.ValueContext) {
+            Get-TestlimitValueCompletions -ValueContext $state.ValueContext -CurrentValue $currentWord -WholeValue $wholeWord -State $state -NoArgumentsYet $noArgumentsYet
+        } elseif ([string]::IsNullOrWhiteSpace($currentWord)) {
+            Get-TestlimitSwitchCompletions -CurrentWord $currentWord -State $state -NoArgumentsYet $noArgumentsYet
+        }
+    )
+
+    if ($results.Count -eq 0) {
+        return Get-TestlimitNoCompletion
     }
 
-    if ($state.ValueContext) {
-        return @(Get-TestlimitValueCompletions -ValueContext $state.ValueContext -CurrentValue $currentWord -State $state -NoArgumentsYet $noArgumentsYet)
-    }
-
-    if ([string]::IsNullOrWhiteSpace($currentWord)) {
-        return @(Get-TestlimitSwitchCompletions -CurrentWord $currentWord -State $state -NoArgumentsYet $noArgumentsYet)
-    }
-
-    @()
+    $results
 }
 
 Register-ArgumentCompleter -Native -CommandName @('testlimit', 'testlimit.exe', 'Testlimit', 'Testlimit.exe') -ScriptBlock {
