@@ -12,7 +12,7 @@ function Get-LnCompletionOptions {
     $fallbackOptions = @('-b', '--backup', '-f', '--force', '-i', '--interactive', '-L', '--logical', '-n', '--no-dereference', '-P', '--physical', '-r', '--relative', '-S', '--suffix', '-s', '--symbolic', '-t', '--target-directory', '-T', '--no-target-directory', '-v', '--verbose', '-h', '--help', '-V', '--version')
     $commandCandidates = @('ln.exe', 'ln')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -146,11 +146,67 @@ function Get-LnCurrentToken {
     ''
 }
 
+function Get-LnWordTail {
+    # The text of the word under the cursor that lies right of the cursor. PowerShell replaces
+    # the whole word with the accepted result, so an echo of the typed word carries it too.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -lt $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-LnLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-LnPathCompletions {
     param(
         [string]$InputPath,
         [switch]$ContainersOnly,
-        [string]$DefaultQuote = "'"
+        [string]$DefaultQuote = "'",
+        [string]$Tail = ''
     )
 
     $cleanInput = ConvertFrom-LnTypedWord -Value $InputPath
@@ -161,6 +217,18 @@ function Get-LnPathCompletions {
     $dirText = if ($Matches['dir']) { $Matches['dir'] } else { '' }
     $leaf = $Matches['leaf']
     $parent = if ($dirText) { $dirText } else { '.' }
+
+    # Only a local file system directory is looked up. Anything else echoes the whole typed word
+    # (Tail is the text right of the cursor, which PowerShell replaces too), so PowerShell's own
+    # file completion does not retry the same location.
+    if (-not (Test-LnLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        $typedWord = $InputPath + $Tail
+        return New-LnCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -236,7 +304,8 @@ function Get-LnSettledState {
 function Get-LnOptionValueCompletions {
     param(
         [string]$PendingOption,
-        [string]$CurrentWord
+        [string]$CurrentWord,
+        [string]$Tail = ''
     )
 
     $option = $null
@@ -287,7 +356,7 @@ function Get-LnOptionValueCompletions {
     $spec = $table[$option]
     if ($spec -is [string] -and $spec -eq 'directory') {
         $results = @(
-            foreach ($result in Get-LnPathCompletions -InputPath $prefix -ContainersOnly) {
+            foreach ($result in Get-LnPathCompletions -InputPath $prefix -ContainersOnly -Tail $Tail) {
                 New-LnCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip
             }
         )
@@ -309,9 +378,11 @@ function Get-LnOptionValueCompletions {
     }
 
     if ($results.Count -eq 0 -and -not [string]::IsNullOrEmpty($CurrentWord)) {
-        # The slot belongs to the option even when nothing matches: echo the typed word so
-        # PowerShell's filename fallback cannot offer a regular file for a directory or suffix.
-        return @(New-LnCompletionResult -CompletionText $CurrentWord -ListItemText $CurrentWord -ResultType 'ParameterValue' -ToolTip ('No match for {0}.' -f $option))
+        # The slot belongs to the option even when nothing matches: echo the whole typed word
+        # (text right of the cursor included) so PowerShell's filename fallback cannot offer a
+        # regular file for a directory or suffix.
+        $typedWord = $CurrentWord + $Tail
+        return @(New-LnCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip ('No match for {0}.' -f $option))
     }
 
     $results
@@ -337,10 +408,11 @@ function Complete-Ln {
     )
 
     $currentWord = Get-LnCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $tail = Get-LnWordTail -CommandAst $commandAst -CursorPosition $cursorPosition
 
     $state = Get-LnSettledState -CommandAst $commandAst -CursorPosition $cursorPosition
     if (-not $state.Terminated) {
-        $optionValues = @(Get-LnOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord)
+        $optionValues = @(Get-LnOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord -Tail $tail)
         if ($optionValues.Count -gt 0) {
             return $optionValues
         }
@@ -364,7 +436,7 @@ function Complete-Ln {
     # candidate there would form a '' escape and merge with it, so quote with " instead.
     $wordStart = $cursorPosition - $currentWord.Length - $commandAst.Extent.StartOffset
     $defaultQuote = if ($wordStart -gt 0 -and $commandAst.Extent.Text[$wordStart - 1] -match '[''\u2018-\u201B]') { '"' } else { "'" }
-    Get-LnPathCompletions -InputPath $currentWord -DefaultQuote $defaultQuote
+    Get-LnPathCompletions -InputPath $currentWord -DefaultQuote $defaultQuote -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'ln', 'ln.exe' -ScriptBlock {
