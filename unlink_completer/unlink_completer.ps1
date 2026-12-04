@@ -12,7 +12,7 @@ function Get-UnlinkCompletionOptions {
     $fallbackOptions = @('--help', '--version')
     $commandCandidates = @('unlink.exe', 'unlink')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -175,11 +175,60 @@ function Get-UnlinkCurrentToken {
     $Fallback
 }
 
+function Test-UnlinkLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-UnlinkPathCompletions {
-    param([string]$InputPath)
+    # InputPath is the word cut at the cursor; WholeWord is the whole element, which the
+    # engine replaces.
+    param(
+        [string]$InputPath,
+        [string]$WholeWord
+    )
 
     $cleanInput = ConvertFrom-UnlinkTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
+
+    # A UNC path in any spelling (\\host, //host, /\host\share), a bare host included, gets the
+    # whole typed word back before Split-Path sees it (Split-Path turns //host into \), so
+    # neither this completer nor PowerShell's own file completion reaches the share.
+    if ($cleanInput -match '^[\\/]{2}') {
+        return New-UnlinkCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
+    }
 
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
         $parent = '.'
@@ -194,6 +243,16 @@ function Get-UnlinkPathCompletions {
         }
 
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-UnlinkLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($WholeWord)) {
+            return @()
+        }
+
+        return New-UnlinkCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
@@ -288,6 +347,14 @@ function Complete-Unlink {
         }
     }
 
+    # The engine replaces the whole word under the cursor, so an echo is the whole word.
+    $typedWord = $currentWord
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $element.Extent.EndOffset) {
+            $typedWord = $element.Extent.Text
+        }
+    }
+
     if ($operandCount -ge 1) {
         # unlink takes exactly one FILE: keep a typed word as it is, offer nothing new.
         if ([string]::IsNullOrEmpty($currentWord)) {
@@ -301,14 +368,6 @@ function Complete-Unlink {
             return @()
         }
 
-        # The engine replaces the whole word under the cursor, so the echo is the whole word.
-        $typedWord = $currentWord
-        foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
-            if ($element.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $element.Extent.EndOffset) {
-                $typedWord = $element.Extent.Text
-            }
-        }
-
         return @(New-UnlinkCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip 'unlink takes exactly one FILE operand.')
     }
 
@@ -316,7 +375,7 @@ function Complete-Unlink {
         return @()
     }
 
-    Get-UnlinkPathCompletions -InputPath $currentWord
+    Get-UnlinkPathCompletions -InputPath $currentWord -WholeWord $typedWord
 }
 
 Register-ArgumentCompleter -Native -CommandName 'unlink', 'unlink.exe' -ScriptBlock {
