@@ -106,7 +106,7 @@ At the capture target position, the completer offers:
 
 - local process names
 - local process IDs
-- `<service-name>`
+- `<service-name>`, a menu label that inserts an empty quoted value (`''`) to fill in, since `<` is a PowerShell redirection; every other `<name>` placeholder works the same way, and after `-u` (uninstall) nothing is offered
 
 A process name with spaces or PowerShell syntax (`Alpha Process`, `semi;colon`) is inserted as one single-quoted argument, or in the quote the user typed.
 

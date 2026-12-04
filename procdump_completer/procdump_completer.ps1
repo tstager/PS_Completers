@@ -88,6 +88,11 @@ function New-ProcDumpCompletionResult {
         $ListItemText = $CompletionText
     }
 
+    # A '<name>' placeholder is menu text only: '<' is a redirection, so it inserts an empty
+    # quoted value to fill in, or just the option prefix typed before it.
+    if ($CompletionText -match '^(?<lead>[^<>]*)<[^<>]+>$') {
+        $CompletionText = if ($Matches.lead) { $Matches.lead } else { "''" }
+    }
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
         $ListItemText,
@@ -696,7 +701,9 @@ function Complete-ProcDump {
 
         switch ($state.Mode) {
             'uninstall' {
-                $results.Add((New-ProcDumpCompletionResult -CompletionText '<no-more-arguments>' -ResultType 'ParameterValue' -ToolTip 'Uninstall usage is "procdump.exe -u" with no additional options.'))
+                # Uninstall usage is "procdump.exe -u" with no additional options: a handled
+                # no-result, so filename completion does not run either.
+                return $null
             }
             'install' {
                 if ($state.Positionals.Count -eq 0) {
