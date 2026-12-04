@@ -577,9 +577,50 @@ function Get-FdCommandNames {
     $names
 }
 
+function Test-FdLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it. The root
+    # comes from GetPathRoot, so a local path on Linux or macOS ('/home/me') passes too.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-FdPathCompletions {
+    # InputPath is the word up to the cursor; EchoText is the whole word, the text PowerShell
+    # replaces, so an echo never drops what follows the cursor.
     param(
         [string]$InputPath,
+        [string]$EchoText,
         [switch]$DirectoriesOnly
     )
 
@@ -598,6 +639,17 @@ function Get-FdPathCompletions {
     $leaf = $typedValue.Substring($prefix.Length)
     $parent = if ($prefix) { $prefix } else { '.' }
     $directorySuffix = if ($prefix.EndsWith('/')) { '/' } else { '\' }
+
+    # Only a local file system directory is looked up. Anything else (a typed UNC path in
+    # either spelling included) echoes the typed word, so PowerShell's own file completion
+    # does not retry the same location.
+    if ($typedValue -match '^[\\/]{2}' -or -not (Test-FdLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return @(New-FdCompletionResult -CompletionText $EchoText -ListItemText $EchoText -ToolTip $EchoText)
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -637,18 +689,23 @@ function Get-FdPlaceholderCompletions {
 }
 
 function Get-FdValueCompletions {
+    # CurrentWord is the value up to the cursor; EchoText is the whole value, kept by an echo.
     param(
         [object]$Spec,
-        [string]$CurrentWord
+        [string]$CurrentWord,
+        [string]$EchoText
     )
 
     $kind = [string]$Spec.ValueKind
     if ($kind -eq 'Path' -or $kind -eq 'Directory') {
         # -C/--base-directory and --search-path reject a file, --ignore-file takes one.
-        $results = @(Get-FdPathCompletions -InputPath $CurrentWord -DirectoriesOnly:($kind -eq 'Directory'))
+        $results = @(Get-FdPathCompletions -InputPath $CurrentWord -EchoText $EchoText -DirectoriesOnly:($kind -eq 'Directory'))
         if ($results.Count -eq 0) {
+            # <dir> and <path> are menu text only: a miss keeps the typed word, and an empty
+            # slot gets an empty quoted argument to fill in.
             $placeholder = if ($kind -eq 'Directory') { '<dir>' } else { '<path>' }
-            return @(New-FdCompletionResult -CompletionText (ConvertTo-FdQuotedValue -Value $placeholder) -ListItemText $placeholder -ToolTip 'Filesystem path value.')
+            $text = if ([string]::IsNullOrEmpty($CurrentWord)) { "''" } else { $EchoText }
+            return @(New-FdCompletionResult -CompletionText $text -ListItemText $placeholder -ToolTip 'Filesystem path value.')
         }
 
         return $results
@@ -656,6 +713,15 @@ function Get-FdValueCompletions {
 
     if ($kind -eq 'Format' -or $kind -eq 'CommandTail') {
         return Get-FdPlaceholderCompletions -CurrentWord $CurrentWord
+    }
+
+    if ($kind -eq 'Pattern') {
+        # <pattern> is menu text only; accepting it on an empty slot inserts an empty quoted pattern.
+        if ([string]::IsNullOrEmpty($CurrentWord)) {
+            return @(New-FdCompletionResult -CompletionText "''" -ListItemText '<pattern>' -ToolTip 'Additional required search pattern.')
+        }
+
+        return @()
     }
 
     $values = switch ($kind) {
@@ -669,7 +735,6 @@ function Get-FdValueCompletions {
         'DateOrDuration' { @{ Values = @('1day', '2weeks', '10h', '35min', (Get-Date).ToString('yyyy-MM-dd')); Tip = 'Date or duration filter.' } }
         'Integer' { @{ Values = @('1', '2', '4', '8', '16'); Tip = 'Integer value.' } }
         'GlobPattern' { @{ Values = @('*.log', '*.tmp', 'node_modules', 'bin'); Tip = 'Glob pattern.' } }
-        'Pattern' { @{ Values = @('<pattern>'); Tip = 'Additional required search pattern.' } }
         'Name' { @{ Values = @('.git', 'node_modules', '.venv'); Tip = 'Directory marker name.' } }
         default { $null }
     }
@@ -847,8 +912,11 @@ function Select-FdSegmentCompletion {
 }
 
 function Get-FdWordCompletion {
+    # CurrentWord is the word up to the cursor; EchoText is the text PowerShell replaces, which
+    # an echo returns so the text after the cursor is kept.
     param(
         [string]$CurrentWord,
+        [string]$EchoText,
         [string[]]$TokensBeforeCurrent
     )
 
@@ -859,7 +927,7 @@ function Get-FdWordCompletion {
     # '--opt=value' and no -x/-X context.
     if (Test-FdTerminated -TokensBeforeCurrent $tokensBeforeCurrent) {
         if ((Get-FdPositionalCount -TokensBeforeCurrent $tokensBeforeCurrent) -ge 1 -or (Test-FdPathLikeInput -Value $currentWord)) {
-            return @(Get-FdPathCompletions -InputPath $currentWord)
+            return @(Get-FdPathCompletions -InputPath $currentWord -EchoText $EchoText)
         }
 
         return @()
@@ -883,7 +951,7 @@ function Get-FdWordCompletion {
     if ($execContext -eq 'Tail') {
         return @(
             Get-FdPlaceholderCompletions -CurrentWord $currentWord
-            Get-FdPathCompletions -InputPath $currentWord
+            Get-FdPathCompletions -InputPath $currentWord -EchoText $EchoText
         )
     }
 
@@ -892,8 +960,10 @@ function Get-FdWordCompletion {
         $optionText = $Matches['option']
         $valueText = $Matches['value']
         if ($catalog.OptionByToken.ContainsKey($optionText) -and $catalog.OptionByToken[$optionText].ValueKind) {
+            # The word up to the cursor starts with 'option=', so the echoed word does too.
+            $valueEcho = $EchoText.Substring($optionText.Length + 1)
             return @(
-                foreach ($result in Get-FdValueCompletions -Spec $catalog.OptionByToken[$optionText] -CurrentWord $valueText) {
+                foreach ($result in Get-FdValueCompletions -Spec $catalog.OptionByToken[$optionText] -CurrentWord $valueText -EchoText $valueEcho) {
                     New-FdCompletionResult -CompletionText ($optionText + '=' + $result.CompletionText) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip
                 }
             )
@@ -904,7 +974,7 @@ function Get-FdWordCompletion {
 
     $expectedValue = Get-FdExpectedValueSpec -TokensBeforeCurrent $tokensBeforeCurrent
     if ($expectedValue) {
-        return @(Get-FdValueCompletions -Spec $expectedValue -CurrentWord $currentWord)
+        return @(Get-FdValueCompletions -Spec $expectedValue -CurrentWord $currentWord -EchoText $EchoText)
     }
 
     if (-not [string]::IsNullOrEmpty($currentWord) -and $currentWord.StartsWith('-')) {
@@ -913,7 +983,7 @@ function Get-FdWordCompletion {
 
     $positionalCount = Get-FdPositionalCount -TokensBeforeCurrent $tokensBeforeCurrent
     if ($positionalCount -ge 1 -or (Test-FdPathLikeInput -Value $currentWord)) {
-        $pathResults = @(Get-FdPathCompletions -InputPath $currentWord)
+        $pathResults = @(Get-FdPathCompletions -InputPath $currentWord -EchoText $EchoText)
         if ($pathResults.Count -gt 0) {
             return $pathResults
         }
@@ -922,7 +992,8 @@ function Get-FdWordCompletion {
     if ($positionalCount -eq 0) {
         $results = New-Object System.Collections.Generic.List[object]
         if ([string]::IsNullOrWhiteSpace($currentWord)) {
-            [void]$results.Add((New-FdCompletionResult -CompletionText (ConvertTo-FdQuotedValue -Value '<pattern>') -ListItemText '<pattern>' -ToolTip 'Search pattern (regex by default, glob with --glob).'))
+            # <pattern> is menu text only; accepting it inserts an empty quoted pattern to fill in.
+            [void]$results.Add((New-FdCompletionResult -CompletionText "''" -ListItemText '<pattern>' -ToolTip 'Search pattern (regex by default, glob with --glob).'))
         }
 
         foreach ($item in @(Get-FdOptionCompletions -CurrentWord $currentWord)) {
@@ -958,24 +1029,44 @@ function Complete-Fd {
     # which parses as an error expression) is the exception: PowerShell replaces only the
     # segment after the last comma, so the whole element is completed and the candidates are
     # cut back to that segment.
+    # An echo of the typed word (a nonlocal path, a missed value) is the word PowerShell
+    # replaces, text after the cursor included; in a comma list that is the segment's.
     $segmentPrefix = ''
+    $echoText = $currentWord
     $cursorElement = $CommandAst.CommandElements | Select-Object -Skip 1 |
         Where-Object { $_.Extent.StartOffset -lt $CursorPosition -and $_.Extent.EndOffset -ge $CursorPosition } |
         Select-Object -First 1
     if ($cursorElement) {
         $elementText = $cursorElement.Extent.Text.Substring(0, $CursorPosition - $cursorElement.Extent.StartOffset)
+        $afterCursor = $cursorElement.Extent.Text.Substring($elementText.Length)
         $isList = $cursorElement -is [System.Management.Automation.Language.ArrayLiteralAst] -or
             $cursorElement -is [System.Management.Automation.Language.ErrorExpressionAst]
         if (-not $isList) {
             $currentWord = $elementText
+            $echoText = $cursorElement.Extent.Text
+
+            # The parser splits '@//host/share' into '@' and '//host/share', while PowerShell
+            # replaces both.
+            $previous = $CommandAst.CommandElements | Where-Object { $_.Extent.EndOffset -eq $cursorElement.Extent.StartOffset } | Select-Object -First 1
+            if ($previous -and $previous.Extent.Text -eq '@' -and $echoText -match '^[\\/]') {
+                $echoText = '@' + $echoText
+            }
         } elseif ($elementText.EndsWith(',' + $WordToComplete, [System.StringComparison]::Ordinal)) {
             $currentWord = $elementText
             $segmentPrefix = $elementText.Substring(0, $elementText.Length - $WordToComplete.Length)
+            $echoText = $elementText + ($afterCursor -split ',', 2)[0]
         }
     }
 
+    # A UNC path in either spelling is never an option or a value name. Every slot keeps it as
+    # typed, the path slots and the others alike (a pattern, an extension, a -x command), so
+    # PowerShell's own file completion never looks it up.
+    if (-not $segmentPrefix -and (ConvertFrom-FdTypedWord -Value $currentWord) -match '^[\\/]{2}') {
+        return @(New-FdCompletionResult -CompletionText $echoText -ListItemText $echoText -ToolTip $echoText)
+    }
+
     $tokensBeforeCurrent = @(Get-FdArgumentTokens -CommandAst $CommandAst -CursorPosition $CursorPosition)
-    $results = @(Get-FdWordCompletion -CurrentWord $currentWord -TokensBeforeCurrent $tokensBeforeCurrent)
+    $results = @(Get-FdWordCompletion -CurrentWord $currentWord -EchoText $echoText -TokensBeforeCurrent $tokensBeforeCurrent)
     if (-not $segmentPrefix) {
         return $results
     }
