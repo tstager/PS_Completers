@@ -6,7 +6,9 @@
 function Complete-GitNative {
     param($wordToComplete, $commandAst, $cursorPosition)
 
-    if (-not (Get-Command git -ErrorAction Ignore)) {
+    # Only the resolved git Application starts, never a same-named function, alias or script.
+    $gitPath = @(Get-Command -Name git -CommandType Application -ErrorAction Ignore | Select-Object -First 1 | ForEach-Object Source)[0]
+    if (-not $gitPath) {
         return
     }
 
@@ -219,17 +221,17 @@ function Complete-GitNative {
 
     $getRefs = {
         @(
-            git @gitRepoArgs for-each-ref --format='%(refname:short)' refs/heads refs/remotes refs/tags 2>$null
-            git @gitRepoArgs rev-parse --short HEAD 2>$null
+            & $gitPath @gitRepoArgs for-each-ref --format='%(refname:short)' refs/heads refs/remotes refs/tags 2>$null
+            & $gitPath @gitRepoArgs rev-parse --short HEAD 2>$null
         ) | Where-Object { $_ }
     }
 
     $getLocalBranches = {
-        @(git @gitRepoArgs for-each-ref --format='%(refname:short)' refs/heads 2>$null) | Where-Object { $_ }
+        @(& $gitPath @gitRepoArgs for-each-ref --format='%(refname:short)' refs/heads 2>$null) | Where-Object { $_ }
     }
 
     $getTags = {
-        @(git @gitRepoArgs for-each-ref --format='%(refname:short)' refs/tags 2>$null) | Where-Object { $_ }
+        @(& $gitPath @gitRepoArgs for-each-ref --format='%(refname:short)' refs/tags 2>$null) | Where-Object { $_ }
     }
 
     # Branch names on one remote, without the '<remote>/' prefix, as fetch/pull refspecs name them.
@@ -237,18 +239,18 @@ function Complete-GitNative {
         param([string]$remoteName)
 
         $prefix = "$remoteName/"
-        @(git @gitRepoArgs for-each-ref --format='%(refname:short)' "refs/remotes/$remoteName" 2>$null) |
+        @(& $gitPath @gitRepoArgs for-each-ref --format='%(refname:short)' "refs/remotes/$remoteName" 2>$null) |
             Where-Object { $_ -and $_.StartsWith($prefix) } |
             ForEach-Object { $_.Substring($prefix.Length) } |
             Where-Object { $_ -ne 'HEAD' }
     }
 
     $getStashEntries = {
-        @(git @gitRepoArgs stash list --format='%gd' 2>$null) | Where-Object { $_ }
+        @(& $gitPath @gitRepoArgs stash list --format='%gd' 2>$null) | Where-Object { $_ }
     }
 
     $getRemotes = {
-        @(git @gitRepoArgs remote 2>$null)
+        @(& $gitPath @gitRepoArgs remote 2>$null)
     }
 
     # git C-quotes a path that holds non-ASCII or control bytes ("it\342\200\231s.txt"). Decoding
@@ -274,14 +276,14 @@ function Complete-GitNative {
 
     $getFiles = {
         @(
-            git @gitRepoArgs ls-files 2>$null
-            git @gitRepoArgs ls-files --others --exclude-standard 2>$null
+            & $gitPath @gitRepoArgs ls-files 2>$null
+            & $gitPath @gitRepoArgs ls-files --others --exclude-standard 2>$null
         ) | Where-Object { $_ } | ForEach-Object { & $readGitPath $_ }
     }
 
     $getWorktreePaths = {
         @(
-            git @gitRepoArgs worktree list --porcelain 2>$null |
+            & $gitPath @gitRepoArgs worktree list --porcelain 2>$null |
                 Where-Object { $_ -like 'worktree *' } |
                 ForEach-Object { $_.Substring(9) }
         ) | Where-Object { $_ }
@@ -340,7 +342,7 @@ function Complete-GitNative {
         }
 
         $aliases = @{}
-        foreach ($configLine in @(git config --get-regexp '^alias\.' 2>$null)) {
+        foreach ($configLine in @(& $gitPath config --get-regexp '^alias\.' 2>$null)) {
             if ($configLine -match '^alias\.(?<name>\S+)\s+(?<body>.*)$') {
                 $aliases[$matches['name']] = $matches['body']
             }
@@ -363,7 +365,7 @@ function Complete-GitNative {
 
         $listCommands = {
             param([string]$kind)
-            @(git "--list-cmds=$kind" 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
+            @(& $gitPath "--list-cmds=$kind" 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
         }
 
         $execPathCommands = & $listCommands 'main'
@@ -410,7 +412,7 @@ function Complete-GitNative {
 
         $flags = [System.Collections.Generic.List[string]]::new()
         $inUsage = $false
-        foreach ($helpLine in @($null | git --help 2>$null | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' })) {
+        foreach ($helpLine in @($null | & $gitPath --help 2>$null | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' })) {
             if ($helpLine -match '^usage:\s+git\b') {
                 $inUsage = $true
             }
@@ -443,8 +445,7 @@ function Complete-GitNative {
         }
         $metadataCache['<completion-script>'] = $data
 
-        $gitCommand = Get-Command git -ErrorAction Ignore | Select-Object -First 1
-        if (-not $gitCommand -or [string]::IsNullOrWhiteSpace($gitCommand.Source)) {
+        if ([string]::IsNullOrWhiteSpace($gitPath)) {
             return $data
         }
 
@@ -453,8 +454,8 @@ function Complete-GitNative {
         # from 'git --exec-path' (<root>\mingw64\libexec\git-core), probing the completion script
         # at each level; the first hit wins.
         $startDirectories = [System.Collections.Generic.List[string]]::new()
-        $startDirectories.Add((Split-Path -Path $gitCommand.Source -Parent))
-        $execPath = [string](@($null | git --exec-path 2>$null) | Select-Object -First 1)
+        $startDirectories.Add((Split-Path -Path $gitPath -Parent))
+        $execPath = [string](@($null | & $gitPath --exec-path 2>$null) | Select-Object -First 1)
         if (-not [string]::IsNullOrWhiteSpace($execPath)) {
             $startDirectories.Add($execPath.Replace('/', '\'))
         }
@@ -643,7 +644,7 @@ function Complete-GitNative {
         }
 
         $subcommands = @(
-            git --list-cmds=main,others,alias,nohelpers 2>$null
+            & $gitPath --list-cmds=main,others,alias,nohelpers 2>$null
         )
 
         if (-not $subcommands -or $subcommands.Count -eq 0) {
@@ -726,7 +727,7 @@ function Complete-GitNative {
         }
 
         $helpLines = @(
-            & git @commandPath -h 2>&1 |
+            & $gitPath @commandPath -h 2>&1 |
                 ForEach-Object { $_.ToString() -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' }
         )
 
@@ -1120,7 +1121,7 @@ function Complete-GitNative {
 
         if (-not $metadataCache.ContainsKey('<config-keys>')) {
             $configKeys = @(
-                $null | git help --config-for-completion 2>$null |
+                $null | & $gitPath help --config-for-completion 2>$null |
                     ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' } |
                     Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
             )
@@ -1137,7 +1138,7 @@ function Complete-GitNative {
     }
 
     $getCurrentBranch = {
-        git @gitRepoArgs symbolic-ref --short HEAD 2>$null
+        & $gitPath @gitRepoArgs symbolic-ref --short HEAD 2>$null
     }
 
     $getHookNames = {
@@ -1169,7 +1170,7 @@ function Complete-GitNative {
 
         $repoHookNames = @()
         # An absolute path, because a relative one is relative to the '-C' directory, not ours.
-        $hooksPath = git @gitRepoArgs rev-parse --path-format=absolute --git-path hooks 2>$null
+        $hooksPath = & $gitPath @gitRepoArgs rev-parse --path-format=absolute --git-path hooks 2>$null
         if (-not [string]::IsNullOrWhiteSpace($hooksPath)) {
             $repoHookNames = @(
                 Get-ChildItem -LiteralPath $hooksPath -File -ErrorAction Ignore |
@@ -1206,7 +1207,7 @@ function Complete-GitNative {
     }
 
     $getInitBranchSuggestions = {
-        $configuredBranch = git config --get init.defaultBranch 2>$null
+        $configuredBranch = & $gitPath config --get init.defaultBranch 2>$null
         @(
             $configuredBranch
             'main'
@@ -1244,7 +1245,7 @@ function Complete-GitNative {
     }
 
     $getHelpGuides = {
-        @(git --list-cmds=list-guide 2>$null) | Where-Object { $_ }
+        @(& $gitPath --list-cmds=list-guide 2>$null) | Where-Object { $_ }
     }
 
     $completeOptionSpecValue = {
