@@ -12,7 +12,7 @@ function Get-NprocCompletionOptions {
     $fallbackOptions = @('-a', '--all', '--ignore', '--help', '--version')
     $commandCandidates = @('nproc.exe', 'nproc')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction SilentlyContinue
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -192,8 +192,9 @@ function Get-NprocOptionValueCompletions {
     }
 
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+    # <number> is menu text only; accepting it inserts an editable count.
     $table['--ignore'] = @(
-        @{ Text = '<number>'; Tip = 'Number of processing units to exclude.' }
+        @{ Text = '1'; List = '<number>'; Tip = 'Number of processing units to exclude.' }
     )
     if (-not $table.ContainsKey($option)) {
         return @()
@@ -204,7 +205,7 @@ function Get-NprocOptionValueCompletions {
     @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-NprocCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                New-NprocCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.List -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
@@ -234,9 +235,11 @@ function Complete-Nproc {
         Get-NprocCurrentToken -Line $commandAst.ToString() -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
     }
 
+    # nproc takes no operands. An operand slot returns $null, PowerShell's handled "no
+    # completions", so its own file completion never runs on the word (a typed UNC path included).
     $state = Get-NprocCommandState -CommandAst $commandAst -CursorPosition $cursorPosition
     if ($state.EndOfOptions) {
-        return @()
+        return $null
     }
 
     $optionValues = @(Get-NprocOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord)
@@ -245,7 +248,7 @@ function Complete-Nproc {
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
-        return @()
+        return $null
     }
 
     if ($currentWord.StartsWith('-')) {
@@ -258,7 +261,7 @@ function Complete-Nproc {
         )
     }
 
-    @()
+    $null
 }
 
 Register-ArgumentCompleter -Native -CommandName 'nproc', 'nproc.exe' -ScriptBlock {
