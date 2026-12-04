@@ -42,7 +42,7 @@ Load it into the current session with:
 
 On first use, the script creates `$script:TarCompletionCatalog` and:
 
-- verifies `tar.exe` is available and remembers its resolved path
+- verifies `tar.exe` is available and remembers its resolved path; only an `.exe` or extensionless file is used, so a `tar.cmd`/`tar.bat` batch file is never started
 - runs `tar --version` once to decide between the `bsdtar` and `GNU tar` flavors; this probe and the `GNU tar` `--help` read below have the same bounds as the member listing (stdin closed, one 5-second deadline, a 1 MB buffer, tar stopped on any limit), and a help text cut short is not parsed, so the static catalog stays
 - for `bsdtar`, seeds a static catalog aligned with the local `bsdtar --help` output and relevant `bsdtar` documentation
 - for `GNU tar`, parses `tar --help` into the same spec shape (including the lines such as `--exclude-caches-under`, `--exclude-tag-all=FILE` and `--ignore-command-error` that leave a single space before their description): value kinds are inferred from the placeholders (`FILE`, `DIR`, `DATE-OR-FILE`, `NUMBER`, `FORMAT`, `PATTERN`, `PROG`, ...), `[=VALUE]` options are marked optional so they never swallow the next token, and enum placeholders (`ORDER`, `METHOD`, `STYLE`, `CONTROL`, `TYPE`) get their documented value sets
@@ -83,6 +83,8 @@ The completer routes to specific value completion for:
 - `--mtime`, `--newer`, `--older`, `--newer-mtime`, `--older-mtime` → date hints in the forms `bsdtar` parses (`yyyy-MM-dd`, `"yyyy-MM-dd HH:mm:ss"`, `@<unix-epoch>`), computed at completion time
 - `--strip-components` → `1`, `2`, `3`; `-I` → common compression program names
 - `--exclude` / `--include` → pattern hints plus path suggestions
+- `--uid` / `--gid` → `0`, `1000`; `--uname` / `--gname`, `--options` and GNU free-text values → a `<name>`-style entry that is menu text only: accepting it on an empty slot inserts an empty `''` argument to fill in
+- `--passphrase` → nothing: a typed or empty passphrase gets a null result, so it is never echoed into the menu and the filename fallback cannot replace it
 
 A pending option value owns the next word whatever it looks like: `tar -c --format f<TAB>` completes formats, never a bundle or a file. When a format, date, count or other non-path value slot has no match, the typed word is kept, and an empty slot without matches gets nothing (a null result, which PowerShell 7.7 and later read as "no completions"), so the filename fallback never fills a value slot.
 
@@ -93,7 +95,7 @@ It also understands compact forms such as `-cf`, `-xf`, and attached-value prefi
 
 ### Operand completion
 
-In create/append/update modes, non-option operands complete as filesystem paths. A settled `-C <dir>` (`-C src`, `-Csrc`, `--directory=src`; a later relative `-C` is joined to the earlier one) is applied when looking them up, as tar applies it before reading the files: `tar -c -C src 1<TAB>` lists names inside `src` and inserts them as typed. The shell location is not changed. A `-C` directory that is not on a local filesystem drive (a UNC path in either spelling, a mapped network drive, a non-FileSystem provider) is never enumerated. Whenever a lookup under a `-C` directory finds nothing (that directory is not local, does not exist, or holds no match), the whole typed word is kept and an empty position gets a null result, so PowerShell's filename fallback cannot list the shell location instead.
+In create/append/update modes, non-option operands complete as filesystem paths. A settled `-C <dir>` (`-C src`, `-Csrc`, `--directory=src`; a later relative `-C` is joined to the earlier one) is applied when looking them up, as tar applies it before reading the files: `tar -c -C src 1<TAB>` lists names inside `src` and inserts them as typed. The shell location is not changed. A typed path whose directory is not on a local filesystem drive (a UNC path in either spelling, `\\server\share` or `//server/share`, a mapped network drive, a non-FileSystem provider) is never enumerated and is kept as typed (the whole word, text after the cursor included, with the `@` of `@//server/share/a.tar`), so PowerShell's own file completion does not retry it either; an archive named by `-f` in such a location is never listed. A `-C` directory that is not on a local filesystem drive (a UNC path in either spelling, a mapped network drive, a non-FileSystem provider) is never enumerated. Whenever a lookup under a `-C` directory finds nothing (that directory is not local, does not exist, or holds no match), the whole typed word is kept and an empty position gets a null result, so PowerShell's filename fallback cannot list the shell location instead.
 
 If the current operand starts with `@`, the completer treats it as the documented `@<archive>` form and completes the archive path after the `@`.
 

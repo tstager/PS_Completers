@@ -36,7 +36,11 @@ function Resolve-TarCommandName {
         return $script:TarCompletionCatalog.CommandName
     }
 
-    $command = Get-Command -Name tar.exe, tar -ErrorAction Ignore | Select-Object -First 1
+    # A native executable only: a tar function, alias, tar.ps1, tar.cmd or tar.bat (the last
+    # two are Applications to PowerShell too) is never started on Tab.
+    $command = Get-Command -Name tar.exe, tar -CommandType Application -ErrorAction Ignore |
+        Where-Object { $_.Extension -eq '.exe' -or -not $_.Extension } |
+        Select-Object -First 1
     if ($command) {
         $script:TarCompletionCatalog.CommandName = $command.Name
         $script:TarCompletionCatalog.CommandPath = if ($command.Source) { $command.Source } else { $command.Name }
@@ -1436,14 +1440,28 @@ function Get-TarSimpleValueResults {
     $quoteChar = Get-TarTypedQuote -Value $CurrentValue
     $cleanCurrent = ConvertFrom-TarTypedWord -Value $CurrentValue
     foreach ($value in ($Values | Sort-Object -Unique)) {
+        # A placeholder such as <name> is menu text only: on an empty slot accepting it inserts
+        # an empty quoted argument to fill in, so the metasyntax never reaches the command line.
+        $isPlaceholder = $value -match '^<.+>$'
+        if ($isPlaceholder -and -not [string]::IsNullOrEmpty($cleanCurrent)) {
+            continue
+        }
+
         if (Test-TarStartsWith -Value $value -Prefix $cleanCurrent) {
-            $completionText = ConvertTo-TarQuotedValue -Value $value -QuoteChar $quoteChar
+            $completionText = if ($isPlaceholder) {
+                $emptyQuote = if ($quoteChar) { $quoteChar } elseif ($script:TarAvoidSingleQuote) { '"' } else { "'" }
+                $emptyQuote + $emptyQuote
+            } else {
+                ConvertTo-TarQuotedValue -Value $value -QuoteChar $quoteChar
+            }
+
             if ($Prefix) {
                 $completionText = $Prefix + $completionText
             }
 
             $toolTip = if ([string]::IsNullOrWhiteSpace($ToolTipPrefix)) { $value } else { $ToolTipPrefix + ': ' + $value }
-            New-TarCompletionResult -CompletionText $completionText -ResultType 'ParameterValue' -ToolTip $toolTip
+            $listText = if ($isPlaceholder) { $value } else { $completionText }
+            New-TarCompletionResult -CompletionText $completionText -ListItemText $listText -ResultType 'ParameterValue' -ToolTip $toolTip
         }
     }
 }
@@ -1489,14 +1507,17 @@ function Get-TarPathCompletionResults {
     # -BaseDirectory: the directory a settled -C selected; a relative typed path is looked up
     # there (the shell location is not changed) and still inserted as typed. A base that is not
     # a local filesystem directory is never enumerated. An empty result under a base is settled
-    # by Complete-Tar, which keeps the typed word.
+    # by Complete-Tar, which keeps the typed word. EchoText is the whole word PowerShell
+    # replaces (Prefix and CurrentValue are cut at the cursor), so an echo keeps what follows
+    # the cursor.
     param(
         [string]$CurrentValue,
         [string]$Prefix,
         [string]$ValuePrefix = '',
         [switch]$DirectoryOnly,
         [string]$ToolTipPrefix = 'Path',
-        [string]$BaseDirectory
+        [string]$BaseDirectory,
+        [string]$EchoText
     )
 
     # $Prefix stays outside the quotes (--file='a b'); $ValuePrefix goes inside them ('@a b'),
@@ -1522,6 +1543,17 @@ function Get-TarPathCompletionResults {
         }
 
         $searchBase = [System.IO.Path]::Combine($BaseDirectory, $parentText)
+    }
+
+    # Only a local file system directory is listed. A typed path that is not local (a UNC path
+    # in either spelling included) keeps the typed word, so PowerShell's own file completion
+    # does not retry the same location.
+    if ($pathText -match '^[\\/]{2}' -or -not (Test-TarLocalDirectory -Path $searchBase)) {
+        if ($CurrentValue) {
+            New-TarCompletionResult -CompletionText $EchoText -ListItemText $EchoText -ResultType 'ParameterValue' -ToolTip $EchoText
+        }
+
+        return
     }
 
     $items = @(Get-ChildItem -LiteralPath $searchBase -ErrorAction Ignore |
@@ -1606,16 +1638,17 @@ function Invoke-TarValueCompletion {
         [string]$ValueKind,
         [string]$CurrentValue,
         [string]$Prefix,
-        [string]$BaseDirectory
+        [string]$BaseDirectory,
+        [string]$EchoText
     )
 
     switch ($ValueKind) {
         'ArchivePath' {
-            Get-TarPathCompletionResults -CurrentValue $CurrentValue -Prefix $Prefix -ToolTipPrefix 'Archive path'
+            Get-TarPathCompletionResults -CurrentValue $CurrentValue -Prefix $Prefix -ToolTipPrefix 'Archive path' -EchoText $EchoText
             break
         }
         'DirectoryPath' {
-            Get-TarPathCompletionResults -CurrentValue $CurrentValue -Prefix $Prefix -DirectoryOnly -ToolTipPrefix 'Directory path' -BaseDirectory $BaseDirectory
+            Get-TarPathCompletionResults -CurrentValue $CurrentValue -Prefix $Prefix -DirectoryOnly -ToolTipPrefix 'Directory path' -BaseDirectory $BaseDirectory -EchoText $EchoText
             break
         }
         'Format' {
@@ -1639,7 +1672,7 @@ function Invoke-TarValueCompletion {
             break
         }
         'Id' {
-            Get-TarSimpleValueResults -Values @('0', '1000', '<id>') -CurrentValue $CurrentValue -ToolTipPrefix 'Numeric ID' -Prefix $Prefix
+            Get-TarSimpleValueResults -Values @('0', '1000') -CurrentValue $CurrentValue -ToolTipPrefix 'Numeric ID' -Prefix $Prefix
             break
         }
         'Name' {
@@ -1648,10 +1681,6 @@ function Invoke-TarValueCompletion {
         }
         'Options' {
             Get-TarSimpleValueResults -Values @('<module:key=value>') -CurrentValue $CurrentValue -ToolTipPrefix 'Module option' -Prefix $Prefix
-            break
-        }
-        'Passphrase' {
-            Get-TarSimpleValueResults -Values @('<passphrase>') -CurrentValue $CurrentValue -ToolTipPrefix 'Passphrase' -Prefix $Prefix
             break
         }
         'Pattern' {
@@ -1692,7 +1721,14 @@ function Get-TarArchiveMemberList {
         return @()
     }
 
-    $archive = Get-Item -LiteralPath ([System.IO.Path]::GetFullPath($path, $location.ProviderPath)) -Force -ErrorAction Ignore
+    # An archive that is not on a local drive (a UNC path in either spelling, a mapped network
+    # drive) is never opened or listed.
+    $archivePath = [System.IO.Path]::GetFullPath($path, $location.ProviderPath)
+    if ($path -match '^[\\/]{2}' -or -not (Test-TarLocalDirectory -Path ([System.IO.Path]::GetDirectoryName($archivePath)))) {
+        return @()
+    }
+
+    $archive = Get-Item -LiteralPath $archivePath -Force -ErrorAction Ignore
     if (-not $archive -or $archive.PSIsContainer) {
         return @()
     }
@@ -1764,7 +1800,8 @@ function Invoke-TarPositionalCompletion {
         [bool]$IncludeOptions,
         [string]$ArchiveFile,
         [bool]$OptionsEnded,
-        [string]$BaseDirectory
+        [string]$BaseDirectory,
+        [string]$EchoText
     )
 
     $results = [System.Collections.Generic.List[object]]::new()
@@ -1789,14 +1826,14 @@ function Invoke-TarPositionalCompletion {
 
     if ($Mode -in @('c', 'r', 'u', 'A')) {
         if ((ConvertFrom-TarTypedWord -Value $CurrentValue).StartsWith('@')) {
-            foreach ($item in (Get-TarPathCompletionResults -CurrentValue $CurrentValue -ValuePrefix '@' -ToolTipPrefix 'Source archive' -BaseDirectory $BaseDirectory)) {
+            foreach ($item in (Get-TarPathCompletionResults -CurrentValue $CurrentValue -ValuePrefix '@' -ToolTipPrefix 'Source archive' -BaseDirectory $BaseDirectory -EchoText $EchoText)) {
                 if ($seen.Add($item.CompletionText)) {
                     $results.Add($item)
                 }
             }
         }
         else {
-            foreach ($item in (Get-TarPathCompletionResults -CurrentValue $CurrentValue -ToolTipPrefix 'Archive input' -BaseDirectory $BaseDirectory)) {
+            foreach ($item in (Get-TarPathCompletionResults -CurrentValue $CurrentValue -ToolTipPrefix 'Archive input' -BaseDirectory $BaseDirectory -EchoText $EchoText)) {
                 if ($seen.Add($item.CompletionText)) {
                     $results.Add($item)
                 }
@@ -1854,6 +1891,18 @@ function Complete-Tar {
         ''
     }
 
+    # PowerShell replaces the whole word, so an echo of it keeps the text after the cursor.
+    $wholeWord = if ($currentElement) { $currentElement.Extent.Text } else { '' }
+
+    # The parser splits '@//host/share' into '@' and '//host/share', while PowerShell replaces
+    # both: the '@' (a source archive) belongs to the word under the cursor.
+    if ($currentElement -and $elements.Count -gt 0 -and $wholeWord -match '^[\\/]' -and
+        $elements[-1].Extent.Text -eq '@' -and $elements[-1].Extent.EndOffset -eq $currentElement.Extent.StartOffset) {
+        $currentToken = '@' + $currentToken
+        $wholeWord = '@' + $wholeWord
+        $elements = @($elements | Select-Object -SkipLast 1)
+    }
+
     # Settled arguments are read by their value ('-t' is the -t switch), never evaluated.
     [object[]]$completedTokens = @($elements | ForEach-Object {
             if ($_ -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $_.Value } else { $_.Extent.Text }
@@ -1874,7 +1923,7 @@ function Complete-Tar {
     # filename fallback would list the shell location instead: a miss keeps the typed text,
     # and an empty slot gets a null result (no completions on PowerShell 7.7+).
     $ownedMiss = if ($currentElement) {
-        [System.Management.Automation.CompletionResult]::new($currentElement.Extent.Text, $currentElement.Extent.Text, 'ParameterValue', $currentElement.Extent.Text)
+        [System.Management.Automation.CompletionResult]::new($wholeWord, $wholeWord, 'ParameterValue', $wholeWord)
     }
     elseif ($PSVersionTable.PSVersion -ge [version]'7.7') {
         $null
@@ -1884,7 +1933,13 @@ function Complete-Tar {
     }
 
     if ($valueContext) {
-        $results = @(Invoke-TarValueCompletion -ValueKind $valueContext.ValueKind -CurrentValue $valueContext.CurrentValue -Prefix $valueContext.Prefix -BaseDirectory $state.Directory)
+        # A passphrase, typed or not, is never put into a completion; the null result is a
+        # handled no-result, so PowerShell's filename fallback cannot run in its place.
+        if ($valueContext.ValueKind -eq 'Passphrase') {
+            return $null
+        }
+
+        $results = @(Invoke-TarValueCompletion -ValueKind $valueContext.ValueKind -CurrentValue $valueContext.CurrentValue -Prefix $valueContext.Prefix -BaseDirectory $state.Directory -EchoText $wholeWord)
         if ($results.Count -gt 0 -or $valueContext.ValueKind -eq 'ArchivePath' -or ($valueContext.ValueKind -eq 'DirectoryPath' -and -not $state.Directory)) {
             return $results
         }
@@ -1893,6 +1948,12 @@ function Complete-Tar {
     }
 
     if (-not $state.Mode) {
+        # A UNC path in either spelling is no mode or option: it is kept as typed, so
+        # PowerShell's own file completion never looks it up.
+        if ((ConvertFrom-TarTypedWord -Value $currentToken) -match '^@?[\\/]{2}') {
+            return $ownedMiss
+        }
+
         Get-TarModeCompletionResults -CurrentValue $currentToken
         if ($currentToken.StartsWith('-')) {
             foreach ($entry in $script:TarCompletionCatalog.StandaloneEntries) {
@@ -1909,7 +1970,7 @@ function Complete-Tar {
         return
     }
 
-    $results = @(Invoke-TarPositionalCompletion -Mode $state.Mode -CurrentValue $currentToken -IncludeOptions:((-not $state.OptionTerminated) -and [string]::IsNullOrEmpty($currentToken)) -ArchiveFile $state.ArchiveFile -OptionsEnded $state.OptionTerminated -BaseDirectory $state.Directory)
+    $results = @(Invoke-TarPositionalCompletion -Mode $state.Mode -CurrentValue $currentToken -IncludeOptions:((-not $state.OptionTerminated) -and [string]::IsNullOrEmpty($currentToken)) -ArchiveFile $state.ArchiveFile -OptionsEnded $state.OptionTerminated -BaseDirectory $state.Directory -EchoText $wholeWord)
     if ($results.Count -gt 0 -or -not $state.Directory) {
         return $results
     }
