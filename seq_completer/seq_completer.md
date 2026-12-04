@@ -60,6 +60,7 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - Tokens are taken from the raw command text up to the cursor rather than from `CommandElements`, because the PowerShell parser drops a bare `,` (`seq -s , `) from the AST. A trailing bare `,` with the cursor directly after it is never handed to a native completer at all.
 - Whitespace typed inside a still-open quote is part of the word (`seq -s ' ` completes the space separator, not an operand). Quoted values (`-s ";"`, `-s ' '`) are matched on their bare text and re-quoted the same way; the comma, semicolon, space, tab and newline separators are emitted in the PowerShell spelling that passes them as one literal argument (`','`, `';'`, `' '`, `` "`t" ``, `` "`n" ``), since a bare `;` would end the command and a bare `,` would build an array.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
+- Help is read only from a resolved `seq` application, never from a function, alias or script of the same name.
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Option values
