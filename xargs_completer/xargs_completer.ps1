@@ -160,7 +160,37 @@ function Test-XargsLocalPathEntry {
 
 function Get-XargsLocalPathDirectories {
     # The PATH directories that are local and exist; a network entry is never tested.
-    @($env:PATH -split ';' | Where-Object { (Test-XargsLocalPathEntry -Directory $_) -and [System.IO.Directory]::Exists($_) })
+    @($env:PATH -split [System.IO.Path]::PathSeparator | Where-Object { (Test-XargsLocalPathEntry -Directory $_) -and [System.IO.Directory]::Exists($_) })
+}
+
+function Test-XargsApplicationFile {
+    # True for a file PowerShell would run as an Application: a PATHEXT extension on Windows,
+    # the executable bit elsewhere.
+    param([string]$File, [System.Collections.Generic.HashSet[string]]$Extensions)
+
+    if ($IsWindows) {
+        return $Extensions.Contains([System.IO.Path]::GetExtension($File))
+    }
+
+    $execute = [System.IO.UnixFileMode]::UserExecute -bor [System.IO.UnixFileMode]::GroupExecute -bor [System.IO.UnixFileMode]::OtherExecute
+    ([System.IO.File]::GetUnixFileMode($File) -band $execute) -ne 0
+}
+
+function Get-XargsApplicationName {
+    # The name PowerShell runs a PATH application by: without its extension on Windows, the
+    # whole file name elsewhere.
+    param([string]$File)
+
+    if ($IsWindows) { [System.IO.Path]::GetFileNameWithoutExtension($File) } else { [System.IO.Path]::GetFileName($File) }
+}
+
+function Test-XargsNetworkWord {
+    # True when the typed word names a UNC path in either spelling. Nothing local is offered
+    # for it, and the engine's file completion must not retry it.
+    param([string]$Text)
+
+    $value = ConvertFrom-XargsTypedWord -Value $Text
+    -not [string]::IsNullOrEmpty($value) -and [System.IO.Path]::GetPathRoot($value) -match '^[\\/]{2}'
 }
 
 function Test-XargsLocalDirectory {
@@ -200,14 +230,15 @@ function Get-XargsOptionSpecs {
         }
     }
 
-    # A PATH scan in PATHEXT order for exactly xargs plus an extension (never xargs.preview.exe);
-    # Get-Command spends seconds searching modules when xargs is absent.
+    # A PATH scan in PATHEXT order for exactly xargs plus an extension (never xargs.preview.exe),
+    # or for an executable file named xargs off Windows; Get-Command spends seconds searching
+    # modules when xargs is absent.
     $source = $null
-    $extensions = @($env:PATHEXT -split ';' | Where-Object { $_ })
+    $extensions = if ($IsWindows) { @($env:PATHEXT -split ';' | Where-Object { $_ }) } else { @('') }
     foreach ($directory in Get-XargsLocalPathDirectories) {
         foreach ($extension in $extensions) {
             $candidate = [System.IO.Path]::Combine($directory, 'xargs' + $extension)
-            if ([System.IO.File]::Exists($candidate)) {
+            if ([System.IO.File]::Exists($candidate) -and ($IsWindows -or (Test-XargsApplicationFile -File $candidate))) {
                 $source = $candidate
                 break
             }
@@ -224,7 +255,7 @@ function Get-XargsOptionSpecs {
         $writeTime = [System.IO.File]::GetLastWriteTimeUtc($source)
         # Only a native executable is started for help; a script or other file type that
         # resolves first keeps the static catalog.
-        if ([System.IO.Path]::GetExtension($source) -in @('.exe', '.com')) {
+        if (-not $IsWindows -or [System.IO.Path]::GetExtension($source) -in @('.exe', '.com')) {
             $specs = @(ConvertFrom-XargsHelpText -HelpText (Get-XargsHelpText -CommandPath $source))
         }
     }
@@ -466,15 +497,15 @@ function Get-XargsCommandNames {
         return $cache.Value.Names
     }
 
-    # The applications PowerShell would find on PATH (files with a PATHEXT extension), read
-    # from local PATH directories only.
+    # The applications PowerShell would find on PATH (files with a PATHEXT extension on
+    # Windows, executable files elsewhere), read from local PATH directories only.
     $extensions = [System.Collections.Generic.HashSet[string]]::new([string[]]@($env:PATHEXT -split ';' | Where-Object { $_ }), [System.StringComparer]::OrdinalIgnoreCase)
     $names = @(
         foreach ($directory in Get-XargsLocalPathDirectories) {
             try {
                 foreach ($file in [System.IO.Directory]::EnumerateFiles($directory)) {
-                    if ($extensions.Contains([System.IO.Path]::GetExtension($file))) {
-                        [System.IO.Path]::GetFileNameWithoutExtension($file)
+                    if (Test-XargsApplicationFile -File $file -Extensions $extensions) {
+                        Get-XargsApplicationName -File $file
                     }
                 }
             } catch {
@@ -610,7 +641,17 @@ Register-ArgumentCompleter -Native -CommandName 'xargs', 'xargs.exe' -ScriptBloc
     # rest of the line is its own, and after -- the next word is the child command even when
     # it starts with a dash.
     $currentWord = Get-XargsCurrentWord -CommandAst $commandAst -CursorPosition $cursorPosition
-    switch (Get-XargsOperandState -TokensBeforeCurrent $tokensBeforeCurrent) {
+    $context = Get-XargsCompletionContext -CurrentToken $currentWord.Text -TokensBeforeCurrent $tokensBeforeCurrent
+    $operandState = Get-XargsOperandState -TokensBeforeCurrent $tokensBeforeCurrent
+
+    # A typed UNC word outside a file option (which echoes it) gets a handled no-result, so
+    # the engine's file completion does not retry the host.
+    $echoesPath = $operandState -eq 'Options' -and $context -and $context.OptionSpec.ValueKind -eq 'FilePath'
+    if (-not $echoesPath -and (Test-XargsNetworkWord -Text $currentWord.Text)) {
+        return $null
+    }
+
+    switch ($operandState) {
         'ChildArguments' {
             return @()
         }
@@ -619,7 +660,6 @@ Register-ArgumentCompleter -Native -CommandName 'xargs', 'xargs.exe' -ScriptBloc
         }
     }
 
-    $context = Get-XargsCompletionContext -CurrentToken $currentWord.Text -TokensBeforeCurrent $tokensBeforeCurrent
     if ($context) {
         return Get-XargsValueSuggestions -OptionSpec $context.OptionSpec -CurrentValue $context.ValueText -Prefix $context.Prefix -WholeElement $currentWord.Whole
     }
