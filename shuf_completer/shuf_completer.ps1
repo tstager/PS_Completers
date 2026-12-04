@@ -12,7 +12,7 @@ function Get-ShufCompletionOptions {
     $fallbackOptions = @('-e', '--echo', '-i', '--input-range', '-n', '--head-count', '-o', '--output', '-r', '--repeat', '-z', '--zero-terminated', '--random-source', '--help', '--version')
     $commandCandidates = @('shuf.exe', 'shuf')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -92,17 +92,23 @@ function New-ShufCompletionResult {
 }
 
 function ConvertFrom-ShufTypedWord {
-    # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
-    # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes.
+    # The value of a typed word. A word opened with a quote (ASCII or typographic), or a bare
+    # word with backtick escapes (a` b, `/`/host), is read by the PowerShell tokenizer, which
+    # drops the quotes and undoes the escapes without evaluating anything. A word that does not
+    # read as one string is kept as typed.
     param([string]$Value)
 
-    if ($Value -notmatch '^[''"\u2018-\u201E]') {
+    if ($Value -notmatch '^[''"\u2018-\u201E]' -and -not ($Value.Contains('`') -and $Value -notmatch '^[-\u2013-\u2015]')) {
         return $Value
     }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens[0] -isnot [System.Management.Automation.Language.StringToken]) {
+        return $Value
+    }
+
     $tokens[0].Value
 }
 
@@ -151,14 +157,61 @@ function Get-ShufCurrentToken {
     ''
 }
 
+function Test-ShufLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-ShufPathCompletions {
+    # InputPath is the word (or attached value) cut at the cursor; WholeWord is all of it, which
+    # the engine replaces.
     param(
         [string]$InputPath,
+        [string]$WholeWord,
         [switch]$Attached
     )
 
     $cleanInput = ConvertFrom-ShufTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
+
+    # A UNC path in any spelling (\\host, //host, /\host\share), a bare host included, gets the
+    # whole typed word back before the word is split, so neither this completer nor
+    # PowerShell's own file completion reaches the share.
+    if ($cleanInput -match '^[\\/]{2}') {
+        return New-ShufCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
+    }
 
     # The typed directory part (including its separator, e.g. .\ or ./) is kept exactly as typed.
     $typedDir = ''
@@ -169,6 +222,16 @@ function Get-ShufPathCompletions {
     }
 
     $parent = if ($typedDir) { $typedDir } else { '.' }
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-ShufLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($WholeWord)) {
+            return @()
+        }
+
+        return New-ShufCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
+    }
+
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
     }
@@ -231,6 +294,7 @@ function Get-ShufCommandState {
 function Get-ShufOptionValueCompletions {
     param(
         [string]$CurrentWord,
+        [string]$WholeWord,
         [string]$WordToComplete,
         [pscustomobject]$State
     )
@@ -269,8 +333,8 @@ function Get-ShufOptionValueCompletions {
     $spec = $table[$option]
     if ($spec -is [string] -and $spec -eq 'path') {
         return @(
-            foreach ($result in Get-ShufPathCompletions -InputPath $prefix -Attached:([bool]$attached)) {
-                New-ShufCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType 'ProviderItem' -ToolTip $result.ToolTip
+            foreach ($result in Get-ShufPathCompletions -InputPath $prefix -WholeWord $WholeWord.Substring($attached.Length) -Attached:([bool]$attached)) {
+                New-ShufCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip
             }
         )
     }
@@ -324,9 +388,12 @@ function Complete-Shuf {
     )
 
     $currentWord = Get-ShufCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    # The element under the cursor; an empty word has none.
+    $wholeElement = @($commandAst.CommandElements | Select-Object -Skip 1 | Where-Object { $_.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $_.Extent.EndOffset })[0]
+    $wholeWord = if ($null -ne $wholeElement) { $wholeElement.Extent.Text } else { '' }
     $state = Get-ShufCommandState -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-ShufOptionValueCompletions -CurrentWord $currentWord -WordToComplete $wordToComplete -State $state)
+    $optionValues = @(Get-ShufOptionValueCompletions -CurrentWord $currentWord -WholeWord $wholeWord -WordToComplete $wordToComplete -State $state)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
@@ -347,7 +414,7 @@ function Complete-Shuf {
         )
     }
 
-    Get-ShufPathCompletions -InputPath $currentWord
+    Get-ShufPathCompletions -InputPath $currentWord -WholeWord $wholeWord
 }
 
 Register-ArgumentCompleter -Native -CommandName 'shuf', 'shuf.exe' -ScriptBlock {
