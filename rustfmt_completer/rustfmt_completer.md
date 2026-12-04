@@ -157,8 +157,9 @@ The same parse supplies the values: a `[A|B|C]` type becomes those enum values
 and a `<boolean>` type becomes `true`/`false`, for every key rustfmt documents
 rather than a hand-maintained subset. Annotated enum members such as
 `2027 (unstable)` are skipped because they are not insertable as one token. A key
-with a free-form type gets a `<value>` placeholder, and only while its value is
-still empty, so a partly typed value is never overwritten.
+with a free-form type gets a `<value>` menu entry, and only while its value is
+still empty, so a partly typed value is never overwritten. `<value>` is menu text
+only: accepting it keeps the typed `key=` for you to fill in.
 
 `--config` takes a comma-delimited list. Only the segment after the last comma is
 completed, and every suggestion carries the segments already typed, so
@@ -172,6 +173,14 @@ The completer uses local-only filesystem enumeration for:
 - the path argument after `--print-config`
 - positional file operands, filtered to directories and `.rs` files, since those
   are the only inputs rustfmt formats
+
+A typed path in a UNC location (`\\server\share\` or `//server/share/`), on a
+mapped network drive or under another provider is echoed back as typed and never
+listed, so neither the completer nor PowerShell's own file completion touches it.
+A UNC word is echoed in every slot, not only the path slots, and the echo is the
+whole word, text after the cursor included, since PowerShell replaces the whole
+word. Help is read only from a native `rustfmt` (an `.exe` or extensionless
+file); a `rustfmt.cmd`/`rustfmt.bat` batch file is never started.
 
 Paths are split on the last separator rather than with `Split-Path`. `Split-Path`
 throws on an empty string, which aborted the whole completion scriptblock and
