@@ -74,7 +74,7 @@ reads all four parts of it:
 ## Runtime notes
 
 - The script is import-safe at top level: it contains only `Set-StrictMode`, function definitions, and one literal `Register-ArgumentCompleter -Native` call.
-- Executable discovery is lazy. It first tries `Get-Command` for `go` / `go.exe`, then falls back to `C:\Program Files\Go\bin\go.exe`.
+- Executable discovery is lazy. It resolves `go.exe`, then `go`, as an Application only, so a same-named function, alias or script never starts on Tab. When neither is on PATH the static catalog serves.
 - Command reconstruction uses `CommandAst.Extent.Text` with `$cursorPosition`
   rebased by `$commandAst.Extent.StartOffset`; it does not rely on
   `CommandAst.ToString()`.

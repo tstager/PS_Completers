@@ -108,25 +108,12 @@ function Resolve-GoExecutablePath {
 
     $cache.ExecutableResolved = $true
 
-    $command = Get-Command -Name go.exe -ErrorAction Ignore | Select-Object -First 1
+    $command = Get-Command -Name go.exe -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if (-not $command) {
-        $command = Get-Command -Name go -ErrorAction Ignore | Select-Object -First 1
+        $command = Get-Command -Name go -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     }
     if ($command) {
-        $cache.ExecutablePath = if ($command.Path) {
-            $command.Path
-        } elseif ($command.Source) {
-            $command.Source
-        } else {
-            $command.Name
-        }
-
-        return $cache.ExecutablePath
-    }
-
-    $fallbackPath = 'C:\Program Files\Go\bin\go.exe'
-    if (Test-Path -LiteralPath $fallbackPath) {
-        $cache.ExecutablePath = $fallbackPath
+        $cache.ExecutablePath = $command.Source
     }
 
     $cache.ExecutablePath
@@ -1173,7 +1160,7 @@ function Get-GoValueCompletions {
         [string]$InlinePrefix = ''
     )
 
-    $enumValues = if ($null -eq $FlagSpec) { @() } else { @($FlagSpec.Values) }
+    $enumValues = @(if ($null -ne $FlagSpec) { $FlagSpec.Values })
     if ($enumValues.Count -gt 0) {
         return ,@(
             foreach ($value in $enumValues) {
