@@ -74,6 +74,7 @@ Expected behavior:
 
 - `oh-my-posh` on `PATH` for live help; without it the static fallback covers the top-level commands, global flags and the `init` shell names only
 - `$env:POSH_THEMES_PATH` for theme-file suggestions; when it is unset, or names a network location (a `\\server\share` or `//server/share` path, a mapped network drive, or a non-filesystem drive), the theme root is never tested or listed and only ordinary paths are offered
+- Path suggestions for `--config` and `--data` list only a local folder. A typed folder on a share (`\\server\share\` or `//server/share/`), a mapped network drive or a non-filesystem drive is never listed; with no theme match the result is a handled no-result, so PowerShell's own file completion does not list it either. The locality check uses the path root, so it also holds on Linux and macOS.
 
 ## Limitations / notes
 

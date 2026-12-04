@@ -220,11 +220,17 @@ function Test-OhMyPoshLocalPath {
         return $false
     }
 
-    if ($provider.Name -ne 'FileSystem' -or $resolved -notmatch '^[A-Za-z]:') {
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
         return $false
     }
 
-    [System.IO.DriveInfo]::new($resolved.Substring(0, 1)).DriveType -ne [System.IO.DriveType]::Network
+    # The path root, not a drive letter, names the volume, so a Linux or macOS path qualifies too.
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
 }
 
 function Get-OhMyPoshPathCompletions {
@@ -254,6 +260,17 @@ function Get-OhMyPoshPathCompletions {
     $leaf = $Prefix.Substring($directory.Length)
     $parent = if ($directory) { $directory } else { '.' }
     $separator = if ($directory.EndsWith('/')) { '/' } else { '\' }
+
+    # A typed share (\\host\share\, //host/share/) or other nonlocal folder is never listed. With
+    # nothing else to offer the result is $null, a handled no-result, so PowerShell's own file
+    # completion does not list it either.
+    if (-not (Test-OhMyPoshLocalPath -Path $parent)) {
+        if ($results.Count -eq 0) {
+            return $null
+        }
+
+        return $results
+    }
 
     foreach ($item in (Get-ChildItem -LiteralPath $parent -ErrorAction Ignore | Where-Object { $_.Name -like ([System.Management.Automation.WildcardPattern]::Escape($leaf) + '*') } | Sort-Object -Property Name)) {
         $text = $directory + $item.Name
