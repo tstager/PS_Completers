@@ -67,7 +67,8 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - mktemp takes at most one TEMPLATE. Once it is given, no further template shapes are offered and a typed word is kept unchanged. At an empty position the completer returns a null result, which PowerShell 7.7 and later read as "no completions", so no files are listed; before 7.7 an empty position cannot be stopped without inserting text, and PowerShell's own filename fallback still lists files there.
 - A settled `--` that is not `-p`'s or `--suffix`'s value ends option parsing: after it no option names or option values are offered, and a dash-leading word is the TEMPLATE (`mktemp -- --he` gives `'--heXXXXXX'`, quoted so PowerShell does not read it as a parameter).
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
-- The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
+- Only a local file system directory is enumerated: a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server`, `//server/share` or `/\server\share`), a mapped network drive or another provider is echoed back as typed, so neither the completer nor PowerShell's own file completion touches it. The echo is the whole word, text right of the cursor included, because PowerShell replaces all of it.
+- Help is read only from an installed `mktemp` application, so a `mktemp.ps1` script, function or alias of that name is never run on Tab. The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Option values
 

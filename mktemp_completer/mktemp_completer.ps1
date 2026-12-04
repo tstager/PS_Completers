@@ -12,7 +12,7 @@ function Get-MktempCompletionOptions {
     $fallbackOptions = @('-d', '--directory', '-u', '--dry-run', '-q', '--quiet', '--suffix', '-p', '--tmpdir', '-t', '-h', '--help', '-V', '--version')
     $commandCandidates = @('mktemp.exe', 'mktemp')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -145,10 +145,66 @@ function Get-MktempCurrentToken {
     ''
 }
 
+function Get-MktempWordTail {
+    # The text of the word under the cursor that lies right of the cursor. PowerShell replaces
+    # the whole word with the accepted result, so an echo of the typed word carries it too.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -lt $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-MktempLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-MktempPathCompletions {
     param(
         [string]$InputPath,
-        [switch]$DirectoriesOnly
+        [switch]$DirectoriesOnly,
+        [string]$Tail = ''
     )
 
     $cleanInput = ConvertFrom-MktempTypedWord -Value $InputPath
@@ -159,6 +215,18 @@ function Get-MktempPathCompletions {
     $typedDirectory = $cleanInput.Substring(0, $separatorIndex + 1)
     $leaf = $cleanInput.Substring($separatorIndex + 1)
     $parent = if ($typedDirectory) { $typedDirectory } else { '.' }
+
+    # Only a local file system directory is looked up. Anything else echoes the whole typed word
+    # (Tail is the text right of the cursor, which PowerShell replaces too), so PowerShell's own
+    # file completion does not retry the same location.
+    if (-not (Test-MktempLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        $typedWord = $InputPath + $Tail
+        return New-MktempCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -188,7 +256,10 @@ function Get-MktempPathCompletions {
 }
 
 function Complete-MktempTemplate {
-    param([string]$Prefix)
+    param(
+        [string]$Prefix,
+        [string]$Tail = ''
+    )
 
     # TEMPLATE names a file that does not exist yet and must end in at least three X's, so the
     # operand slot offers template shapes (and extends a typed prefix) rather than existing files.
@@ -221,7 +292,7 @@ function Complete-MktempTemplate {
 
     # A template may carry a directory part ('--tmpdir' allows slashes), so complete that part.
     if ($Prefix -match '[\\/]') {
-        foreach ($result in Get-MktempPathCompletions -InputPath $Prefix -DirectoriesOnly) {
+        foreach ($result in Get-MktempPathCompletions -InputPath $Prefix -DirectoriesOnly -Tail $Tail) {
             $results.Add($result)
         }
     }
@@ -285,7 +356,8 @@ function Get-MktempNoCompletion {
 function Get-MktempOptionValueCompletions {
     param(
         [string]$PendingOption,
-        [string]$CurrentWord
+        [string]$CurrentWord,
+        [string]$Tail = ''
     )
 
     $option = $null
@@ -321,7 +393,7 @@ function Get-MktempOptionValueCompletions {
         # -p DIR / --tmpdir[=DIR] take a directory, so files are filtered out and the container
         # result type is kept.
         return @(
-            foreach ($result in Get-MktempPathCompletions -InputPath $prefix -DirectoriesOnly) {
+            foreach ($result in Get-MktempPathCompletions -InputPath $prefix -DirectoriesOnly -Tail $Tail) {
                 New-MktempCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip
             }
         )
@@ -360,6 +432,9 @@ function Complete-Mktemp {
     )
 
     $currentWord = Get-MktempCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $tail = Get-MktempWordTail -CommandAst $commandAst -CursorPosition $cursorPosition
+    # The whole word PowerShell replaces, text right of the cursor included.
+    $typedWord = $currentWord + $tail
     $state = Get-MktempSettledState -CommandAst $commandAst -CursorPosition $cursorPosition
 
     # A value slot ('-p DIR', '--suffix SUFF', '--tmpdir=DIR', '-pDIR') owns its word even when
@@ -371,9 +446,9 @@ function Complete-Mktemp {
         ((-not $currentWord.StartsWith('-')) -and $state.PendingOption))
     $optionValues = @()
     if ($ownsValue) {
-        $optionValues = @(Get-MktempOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord)
+        $optionValues = @(Get-MktempOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord -Tail $tail)
         if ($optionValues.Count -eq 0 -and -not [string]::IsNullOrEmpty($currentWord)) {
-            $optionValues = @(New-MktempCompletionResult -CompletionText $currentWord -ListItemText $currentWord -ResultType 'ParameterValue' -ToolTip 'Nothing listed matches; the typed value is kept.')
+            $optionValues = @(New-MktempCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip 'Nothing listed matches; the typed value is kept.')
         }
     }
 
@@ -381,8 +456,8 @@ function Complete-Mktemp {
         # PowerShell splits '-pC:\Temp' at the colon and only replaces the text after '-pC:', so
         # when its word is a suffix of the token this completer derived, the part it will not
         # replace is trimmed from every result.
-        if (-not [string]::IsNullOrEmpty($wordToComplete) -and $currentWord.Length -gt $wordToComplete.Length -and $currentWord.EndsWith($wordToComplete, [System.StringComparison]::Ordinal)) {
-            $head = $currentWord.Substring(0, $currentWord.Length - $wordToComplete.Length)
+        if (-not [string]::IsNullOrEmpty($wordToComplete) -and $typedWord.Length -gt $wordToComplete.Length -and $typedWord.EndsWith($wordToComplete, [System.StringComparison]::Ordinal)) {
+            $head = $typedWord.Substring(0, $typedWord.Length - $wordToComplete.Length)
             $optionValues = @(
                 foreach ($result in $optionValues) {
                     if ($result.CompletionText.StartsWith($head, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -415,10 +490,10 @@ function Complete-Mktemp {
             return Get-MktempNoCompletion
         }
 
-        return @(New-MktempCompletionResult -CompletionText $currentWord -ListItemText $currentWord -ResultType 'ParameterValue' -ToolTip 'mktemp takes at most one TEMPLATE.')
+        return @(New-MktempCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip 'mktemp takes at most one TEMPLATE.')
     }
 
-    Complete-MktempTemplate -Prefix $currentWord
+    Complete-MktempTemplate -Prefix $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'mktemp', 'mktemp.exe' -ScriptBlock {
