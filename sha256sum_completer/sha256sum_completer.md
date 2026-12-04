@@ -71,6 +71,8 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - The typed directory text is kept as typed, so a `.\` or `../` prefix and the typed separator survive. A name that starts with a dash (`-` or U+2013-U+2015) would be read by PowerShell as a parameter, so with no directory typed it gets the current-directory prefix: `sha256sum ` completes `-dash.txt` as `.\-dash.txt`.
 - Missing or protected folders are probed with `-ErrorAction Ignore`, so path completion adds nothing to `$Error`.
 - The current word is cut from the command element under the cursor, so completion works when the command is not the first statement on the line and an unterminated quoted word containing spaces stays one word.
+- Only a local file system directory is enumerated. A word whose value starts with two slashes in any mix is a UNC path, a bare host included (`\\server`, `//server`, `\\server\share`, `/\server\share`, or the backtick-escaped `` `/`/server ``), and is recognised before the word is split; it, a mapped network drive and another provider are never tested or enumerated. The whole word under the cursor (also with the cursor inside it) is offered back unchanged, so neither the completer nor PowerShell's own file completion reaches the share. A bare word's backtick escapes are undone the same way before the path is matched, so ``.`\al`` completes the same names as `.\al`.
+- Help is read only from a resolved `sha256sum` application, never from a function, alias or script of the same name.
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Representative validation scenarios
