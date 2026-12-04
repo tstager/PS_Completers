@@ -12,7 +12,7 @@ function Get-PasteCompletionOptions {
     $fallbackOptions = @('-d', '--delimiters', '-s', '--serial', '-z', '--zero-terminated', '--help', '--version')
     $commandCandidates = @('paste.exe', 'paste')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -143,8 +143,66 @@ function Get-PasteCurrentToken {
     $word
 }
 
+function Get-PasteWordTail {
+    # The text of the word under the cursor that lies right of the cursor. PowerShell replaces
+    # the whole word with the accepted result, so an echo of the typed word carries it too.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -lt $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-PasteLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-PastePathCompletions {
-    param([string]$InputPath)
+    param(
+        [string]$InputPath,
+        [string]$Tail = ''
+    )
 
     $cleanInput = ConvertFrom-PasteTypedWord -Value $InputPath
     $typedQuote = Get-PasteTypedQuote -Value $InputPath
@@ -159,6 +217,18 @@ function Get-PastePathCompletions {
     }
 
     $parent = if ($typedDirectory) { $typedDirectory } else { '.' }
+    # Only a local file system directory is looked up. Anything else echoes the whole typed word
+    # (Tail is the text right of the cursor, which PowerShell replaces too), so PowerShell's own
+    # file completion does not retry the same location.
+    if (-not (Test-PasteLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        $typedWord = $InputPath + $Tail
+        return New-PasteCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord
+    }
+
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
     }
@@ -298,7 +368,12 @@ function Get-PasteOptionValueCompletions {
     , @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                $argument = if ($entry.Text -eq '<list>') { $entry.Text } else { ConvertTo-PasteValueArgument -Value $entry.Text -Quote $quote }
+                # The <list> placeholder goes in as one quoted literal, never as redirection.
+                $argument = ConvertTo-PasteValueArgument -Value $entry.Text -Quote $quote
+                if (-not $quote -and $attached -match '^-[^-]' -and $argument.EndsWith(':')) {
+                    # A bare '-d=:' is a PowerShell parameter waiting for an argument.
+                    $argument = ConvertTo-PasteValueArgument -Value $entry.Text -Quote "'"
+                }
                 New-PasteCompletionResult -CompletionText ($attached + $argument) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
@@ -328,6 +403,7 @@ function Complete-Paste {
     } else {
         Get-PasteCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
     }
+    $tail = Get-PasteWordTail -CommandAst $commandAst -CursorPosition $cursorPosition
 
     $state = Get-PasteSettledState -CommandAst $commandAst -CursorPosition $cursorPosition
     if (-not $state.Terminated) {
@@ -351,7 +427,7 @@ function Complete-Paste {
         )
     }
 
-    Get-PastePathCompletions -InputPath $currentWord
+    Get-PastePathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'paste', 'paste.exe' -ScriptBlock {
