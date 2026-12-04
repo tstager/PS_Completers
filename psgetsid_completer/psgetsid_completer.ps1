@@ -9,7 +9,6 @@ if (-not (Get-Variable -Name PsGetsidCompletionCatalog -Scope Script -ErrorActio
         SwitchInfo             = @{}
         FirstSlotIdentityHints = @('<account>', '<domain\user>', '<SID>')
         UsernameHints          = @('<username>', '<domain\user>')
-        PasswordHints          = @('<password>')
     }
 }
 
@@ -153,7 +152,7 @@ function Test-PsGetsidRemoteTargetToken {
     }
 
     $unquoted = ConvertFrom-PsGetsidTypedWord -Value $Token
-    $unquoted.StartsWith('\\') -or $unquoted.StartsWith('@')
+    $unquoted -match '^(?:[\\/]{2}|@)'
 }
 
 function Get-PsGetsidRemoteTargetCandidates {
@@ -163,25 +162,30 @@ function Get-PsGetsidRemoteTargetCandidates {
         '\\' + $env:COMPUTERNAME
     }
 
+    # Metasyntax stays the menu label: '\\<computer>' inserts the '\\' to type the name after.
     $candidates = New-Object System.Collections.Generic.List[object]
     $candidates.Add([pscustomobject]@{
-            CompletionText = '\\<computer>'
+            CompletionText = '\\'
+            ListItemText   = '\\<computer>'
             ToolTip        = 'Remote computer name in PsGetsid remote-target form.'
         })
     $candidates.Add([pscustomobject]@{
             CompletionText = '\\localhost'
+            ListItemText   = '\\localhost'
             ToolTip        = 'Loop back to the local machine using PsGetsid remote-target syntax.'
         })
 
     if ($currentComputer) {
         $candidates.Add([pscustomobject]@{
                 CompletionText = $currentComputer
+                ListItemText   = $currentComputer
                 ToolTip        = 'Current computer name in PsGetsid remote-target syntax.'
             })
     }
 
     $candidates.Add([pscustomobject]@{
             CompletionText = '\\*'
+            ListItemText   = '\\*'
             ToolTip        = 'Wildcard remote target for all computers in the current domain.'
         })
 
@@ -205,7 +209,10 @@ function Get-PsGetsidPlaceholderValueCompletions {
             continue
         }
 
-        $results.Add((New-PsGetsidCompletionResult -CompletionText $candidate -ResultType 'ParameterValue' -ToolTip $GenericToolTip))
+        # A '<name>' hint is menu text only: '<' is a redirection, so an empty quoted value is
+        # inserted for the user to fill in.
+        $hintText = if ($candidate.StartsWith('<')) { "''" } else { $candidate }
+        $results.Add((New-PsGetsidCompletionResult -CompletionText $hintText -ListItemText $candidate -ResultType 'ParameterValue' -ToolTip $GenericToolTip))
     }
 
     if ($results.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($SpanText)) {
@@ -262,6 +269,12 @@ function Get-PsGetsidAtFileCompletions {
         $trimmedCurrentWord.Substring(1)
     } else {
         $trimmedCurrentWord
+    }
+
+    # A UNC list file (\\ or //) is never enumerated; the test reads the whole span, so a cursor
+    # between its two separators counts too.
+    if ($pathPortion -match '^[\\/]{2}' -or (ConvertFrom-PsGetsidTypedWord -Value $SpanText) -match '^@?[\\/]{2}') {
+        return @(New-PsGetsidCompletionResult -CompletionText $SpanText -ResultType 'ParameterValue' -ToolTip 'File containing remote computer names for @file syntax; UNC paths are not enumerated during completion.')
     }
 
     if ([string]::IsNullOrWhiteSpace($pathPortion)) {
@@ -321,7 +334,7 @@ function Get-PsGetsidAtFileCompletions {
     }
 
     @(
-        New-PsGetsidCompletionResult -CompletionText '@<file>' -ResultType 'ParameterValue' -ToolTip 'File containing remote computer names, one per line.'
+        New-PsGetsidCompletionResult -CompletionText "'@.\'" -ListItemText '@<file>' -ResultType 'ParameterValue' -ToolTip 'File containing remote computer names, one per line.'
     )
 }
 
@@ -339,10 +352,10 @@ function Get-PsGetsidRemoteTargetCompletions {
 
     if ([string]::IsNullOrWhiteSpace($trimmedCurrentWord)) {
         foreach ($candidate in $candidates) {
-            $results.Add((New-PsGetsidCompletionResult -CompletionText $candidate.CompletionText -ResultType 'ParameterValue' -ToolTip $candidate.ToolTip))
+            $results.Add((New-PsGetsidCompletionResult -CompletionText $candidate.CompletionText -ListItemText $candidate.ListItemText -ResultType 'ParameterValue' -ToolTip $candidate.ToolTip))
         }
 
-        $results.Add((New-PsGetsidCompletionResult -CompletionText '@<file>' -ResultType 'ParameterValue' -ToolTip 'File containing remote computer names, one per line.'))
+        $results.Add((New-PsGetsidCompletionResult -CompletionText "'@.\'" -ListItemText '@<file>' -ResultType 'ParameterValue' -ToolTip 'File containing remote computer names, one per line.'))
         return @($results.ToArray())
     }
 
@@ -361,7 +374,7 @@ function Get-PsGetsidRemoteTargetCompletions {
         }
 
         $completionText = $listPrefix + $candidate.CompletionText
-        $results.Add((New-PsGetsidCompletionResult -CompletionText $completionText -ResultType 'ParameterValue' -ToolTip $candidate.ToolTip))
+        $results.Add((New-PsGetsidCompletionResult -CompletionText $completionText -ListItemText $candidate.ListItemText -ResultType 'ParameterValue' -ToolTip $candidate.ToolTip))
     }
 
     if ($results.Count -eq 0) {
@@ -449,18 +462,6 @@ function Get-PsGetsidSwitchCompletions {
     @($results.ToArray())
 }
 
-function Get-PsGetsidTerminalCompletions {
-    param([string]$CurrentWord)
-
-    $completionText = if ([string]::IsNullOrEmpty($CurrentWord)) { ' ' } else { $CurrentWord }
-    @(
-        New-PsGetsidCompletionResult `
-            -CompletionText $completionText `
-            -ResultType 'ParameterValue' `
-            -ToolTip 'No further arguments are valid after -? or /?.'
-    )
-}
-
 function Get-PsGetsidCommandState {
     param([string[]]$TokensBeforeCurrent)
 
@@ -522,7 +523,8 @@ function Get-PsGetsidCommandState {
 function Get-PsGetsidCurrentToken {
     param(
         [System.Management.Automation.Language.CommandAst]$CommandAst,
-        [int]$CursorPosition
+        [int]$CursorPosition,
+        [string]$WordToComplete
     )
 
     # The parser keeps an unterminated quoted word as one element running to the cursor; in a
@@ -530,7 +532,9 @@ function Get-PsGetsidCurrentToken {
     # that element cut at the cursor and Span the whole element the engine replaces, so an
     # echo of Span changes nothing. A bare '@' is an unrecognized token, so '@.\hosts.txt'
     # parses as '@' and '.\hosts.txt': StrandedAt marks a path right after such an '@', which
-    # stays in the line, and AtOnly a cursor right after that '@'.
+    # stays in the line, and AtOnly a cursor right after that '@'. The engine's word says what
+    # it replaces: when it keeps the '@' ('@\\host\x', '@//host/x') the span is the whole
+    # '@path' word, so Word and Span keep the '@' too and nothing is stranded.
     $commandText = $CommandAst.Extent.Text
     $cursorIndex = $CursorPosition - $CommandAst.Extent.StartOffset
     $touchesNextWord = $cursorIndex -lt $commandText.Length -and $commandText[$cursorIndex] -notmatch '\s'
@@ -540,10 +544,18 @@ function Get-PsGetsidCurrentToken {
         foreach ($part in $parts) {
             $extent = $part.Extent
             if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+                $word = $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
+                $span = $extent.Text
+                $strandedAt = $null -ne $previous -and $previous.Text -eq '@' -and $previous.EndOffset -eq $extent.StartOffset
+                if ($strandedAt -and $WordToComplete.StartsWith('@')) {
+                    $word = '@' + $word
+                    $span = '@' + $span
+                    $strandedAt = $false
+                }
                 return [pscustomobject]@{
-                    Word       = $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
-                    Span       = $extent.Text
-                    StrandedAt = ($null -ne $previous -and $previous.Text -eq '@' -and $previous.EndOffset -eq $extent.StartOffset)
+                    Word       = $word
+                    Span       = $span
+                    StrandedAt = $strandedAt
                     AtOnly     = ($extent.Text -eq '@' -and $CursorPosition -eq $extent.EndOffset -and $touchesNextWord)
                 }
             }
@@ -613,7 +625,7 @@ function Complete-PsGetsid {
     # element (a redirection target) keeps the engine's word.
     # SpanText is the whole word the engine replaces, so echoing it leaves the line unchanged
     # when the cursor is mid-word.
-    $currentToken = if ([string]::IsNullOrEmpty($wordToComplete)) { $null } else { Get-PsGetsidCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition }
+    $currentToken = if ([string]::IsNullOrEmpty($wordToComplete)) { $null } else { Get-PsGetsidCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -WordToComplete $wordToComplete }
     $currentWord = if ($currentToken) { $currentToken.Word } elseif ([string]::IsNullOrEmpty($wordToComplete)) { $rawCurrentWord } else { '' }
     if (-not $currentWord) {
         $currentWord = $wordToComplete
@@ -630,8 +642,9 @@ function Complete-PsGetsid {
     $state = Get-PsGetsidCommandState -TokensBeforeCurrent $tokensBeforeCurrent
     $usedSwitchLookup = $state.UsedSwitchLookup
 
+    # Nothing follows -? or /?: a handled no-result, so filename fallback does not run either.
     if ($usedSwitchLookup.ContainsKey('-?') -or $usedSwitchLookup.ContainsKey('/?')) {
-        return @(Get-PsGetsidTerminalCompletions -CurrentWord $spanText)
+        return $null
     }
 
     switch ($state.ValueContext) {
@@ -643,11 +656,9 @@ function Complete-PsGetsid {
                     -GenericToolTip 'Remote user name for PsGetsid, typically <username> or <domain\user>.')
         }
         '-p' {
-            return @(Get-PsGetsidPlaceholderValueCompletions `
-                    -CurrentWord $currentWord `
-                    -SpanText $spanText `
-                    -Candidates $script:PsGetsidCompletionCatalog.PasswordHints `
-                    -GenericToolTip 'Remote password for PsGetsid. If omitted at runtime, PsGetsid prompts interactively.')
+            # A password slot, typed or empty, is a handled no-result: nothing echoes the
+            # secret and filename fallback cannot run.
+            return $null
         }
     }
 
@@ -664,7 +675,9 @@ function Complete-PsGetsid {
 
     $quoteChar = if ($currentWord -match '^[''"\u2018-\u201E]') { $currentWord.Substring(0, 1) } else { '' }
 
-    if ($typedValue.StartsWith('-') -or $typedValue.StartsWith('/')) {
+    # Two leading separators in either spelling name a computer or a UNC path, never a switch.
+    $isNetworkWord = $typedValue -match '^[\\/]{2}'
+    if (-not $isNetworkWord -and ($typedValue.StartsWith('-') -or $typedValue.StartsWith('/'))) {
         return @(ConvertTo-PsGetsidQuotedResult -QuoteChar $quoteChar -Result @(Get-PsGetsidSwitchCompletions -CurrentWord $typedValue -SwitchOrder $switchOrder))
     }
 
@@ -673,7 +686,7 @@ function Complete-PsGetsid {
             return @(Get-PsGetsidRemoteTargetCompletions -CurrentWord $currentWord -SpanText $spanText)
         }
 
-        if ($typedValue.StartsWith('\')) {
+        if ($typedValue.StartsWith('\') -or $isNetworkWord) {
             return @(ConvertTo-PsGetsidQuotedResult -QuoteChar $quoteChar -Result @(Get-PsGetsidRemoteTargetCompletions -CurrentWord $typedValue -SpanText (ConvertFrom-PsGetsidTypedWord -Value $spanText)))
         }
 
@@ -716,6 +729,11 @@ function Complete-PsGetsid {
 
     if ([string]::IsNullOrWhiteSpace($currentWord)) {
         return @(Get-PsGetsidSwitchCompletions -CurrentWord $currentWord -SwitchOrder $switchOrder)
+    }
+
+    # A UNC word past the last slot gets a handled no-result, so filename fallback does not retry it.
+    if ($isNetworkWord) {
+        return $null
     }
 
     @()
