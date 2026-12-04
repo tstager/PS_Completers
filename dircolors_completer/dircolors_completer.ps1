@@ -12,7 +12,7 @@ function Get-DircolorsCompletionOptions {
     $fallbackOptions = @('-b', '--sh', '--bourne-shell', '-c', '--csh', '--c-shell', '-p', '--print-database', '--help', '--version')
     $commandCandidates = @('dircolors.exe', 'dircolors')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -178,6 +178,44 @@ function Get-DircolorsCurrentToken {
     $currentToken.Text
 }
 
+function Test-DircolorsLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    # Two leading separators make a UNC path on Windows only; elsewhere //usr is the path /usr.
+    if ($IsWindows -and $Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or ($IsWindows -and $resolved -match '^[\\/]{2}')) {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-DircolorsPathCompletions {
     param([string]$InputPath)
 
@@ -202,6 +240,16 @@ function Get-DircolorsPathCompletions {
         $prefix = ''
         $parent = '.'
         $leaf = $cleanInput
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-DircolorsLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return New-DircolorsCompletionResult -CompletionText $InputPath -ListItemText $InputPath -ResultType 'ParameterValue' -ToolTip $InputPath
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
