@@ -18,7 +18,7 @@ function Resolve-DuCommandName {
         return $script:DuCompletionCatalog.CommandName
     }
 
-    $command = Get-Command -Name du.exe, du -ErrorAction Ignore | Select-Object -First 1
+    $command = Get-Command -Name du.exe, du -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($command) {
         $script:DuCompletionCatalog.CommandName = if ($command.Source) { $command.Source } else { $command.Name }
     }
