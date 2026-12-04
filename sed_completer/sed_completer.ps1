@@ -125,17 +125,24 @@ function Get-SedQuoteCharacter {
 }
 
 function ConvertFrom-SedTypedWord {
-    # The value of a typed word. A word opened with a quote is read by the PowerShell tokenizer,
-    # which drops the quotes and undoes that quote style's escapes.
+    # The value of a typed word. A word opened with a quote, or a bare word with backtick escapes
+    # (a` b, `/`/host), is read by the PowerShell tokenizer, which drops the quotes and undoes the
+    # escapes without evaluating anything. A bare word that does not read as one string is kept
+    # as typed.
     param([string]$InputText)
 
-    if ($null -eq (Get-SedQuoteCharacter -InputText $InputText)) {
+    $quoted = $null -ne (Get-SedQuoteCharacter -InputText $InputText)
+    if (-not $quoted -and -not ($InputText.Contains('`') -and $InputText -notmatch '^[-\u2013-\u2015]')) {
         return $InputText
     }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($InputText, [ref]$tokens, [ref]$parseErrors)
+    if (-not $quoted -and $tokens[0] -isnot [System.Management.Automation.Language.StringToken]) {
+        return $InputText
+    }
+
     [string]$tokens[0].Value
 }
 
@@ -186,7 +193,7 @@ function Get-SedExecutablePath {
     $candidates += @('sed.exe', 'sed')
 
     foreach ($candidate in ($candidates | Select-Object -Unique)) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($command) {
             $script:SedCompletionCatalog.ExecutablePath = $command.Source
             break
@@ -787,9 +794,63 @@ function Update-SedParseState {
     $state
 }
 
+function Test-SedLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
+function Get-SedNetworkPathEcho {
+    # A UNC path in any spelling (\\host, //host, /\host\share, `/`/host), a bare host included,
+    # typed into any value or operand slot gets the whole typed word back, so PowerShell's own
+    # file completion never reaches the share when the slot has nothing to offer. WholeWord is
+    # the whole word under the cursor, attached option prefix included, which the engine
+    # replaces. Returns nothing for any other word.
+    param(
+        [string]$InputText,
+        [string]$WholeWord
+    )
+
+    if ((ConvertFrom-SedTypedWord -InputText $InputText) -match '^[\\/]{2}') {
+        New-SedCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Network paths are not looked up.'
+    }
+}
+
 function Get-SedPathCompletions {
     param(
         [string]$InputText,
+        [string]$WholeWord = '',
         [string]$AttachedPrefix = '',
         [string[]]$PreferredExtensions = @()
     )
@@ -801,6 +862,12 @@ function Get-SedPathCompletions {
     # Candidates keep the typed directory text (including a .\ or ./ prefix and its separator style).
     $separatorIndex = $trimmedInput.LastIndexOfAny([char[]]@('\', '/'))
     $separator = if (($separatorIndex -ge 0) -and ($trimmedInput[$separatorIndex] -eq '/')) { '/' } else { [string][System.IO.Path]::DirectorySeparatorChar }
+
+    # Only a local file system location is looked up. Anything else gets the whole typed word
+    # back, so PowerShell's own file completion does not retry the same location.
+    if (-not [string]::IsNullOrWhiteSpace($trimmedInput) -and -not (Test-SedLocalDirectory -Path $trimmedInput)) {
+        return New-SedCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
+    }
 
     if ([string]::IsNullOrWhiteSpace($trimmedInput)) {
         $directoryText = ''
@@ -923,6 +990,7 @@ function Get-SedValueCompletions {
     param(
         [hashtable]$Definition,
         [string]$CurrentWord,
+        [string]$WholeWord = '',
         [string]$AttachedPrefix = ''
     )
 
@@ -930,12 +998,19 @@ function Get-SedValueCompletions {
         return @()
     }
 
+    if ($Definition.ValueKind -ne 'None') {
+        $networkEcho = @(Get-SedNetworkPathEcho -InputText $CurrentWord -WholeWord $WholeWord)
+        if ($networkEcho.Count -gt 0) {
+            return $networkEcho
+        }
+    }
+
     switch ($Definition.ValueKind) {
         'ScriptText' {
             return @(Get-SedScriptHintCompletions -CurrentWord $CurrentWord -AttachedPrefix $AttachedPrefix)
         }
         'SourceFile' {
-            return @(Get-SedPathCompletions -InputText $CurrentWord -AttachedPrefix $AttachedPrefix -PreferredExtensions @('.sed'))
+            return @(Get-SedPathCompletions -InputText $CurrentWord -WholeWord $WholeWord -AttachedPrefix $AttachedPrefix -PreferredExtensions @('.sed'))
         }
         'Locale' {
             return @(Get-SedLocaleCompletions -CurrentWord $CurrentWord -AttachedPrefix $AttachedPrefix)
@@ -950,8 +1025,10 @@ function Get-SedValueCompletions {
             return @()
         }
         default {
-            $placeholder = if ($Definition.ContainsKey('Placeholder') -and $Definition.Placeholder) { '<' + $Definition.Placeholder + '>' } else { '<value>' }
-            return @(New-SedCompletionResult -CompletionText ($AttachedPrefix + $placeholder) -ResultType 'ParameterValue' -ToolTip $Definition.Description)
+            # A help placeholder is metasyntax, not a value, so nothing is inserted and typed
+            # text stays as it is. PowerShell 7.7 reads a null result as handled, not as a
+            # reason to fall back to file names.
+            return $null
         }
     }
 }
@@ -989,17 +1066,60 @@ function Get-SedOptionCompletions {
 function Get-SedPositionalCompletions {
     param(
         [hashtable]$State,
-        [string]$CurrentWord
+        [string]$CurrentWord,
+        [string]$WholeWord
     )
 
     if (-not $State.ExplicitScriptSource -and -not $State.ImplicitScriptConsumed) {
-        return @()
+        return @(Get-SedNetworkPathEcho -InputText $CurrentWord -WholeWord $WholeWord)
     }
 
-    @(Get-SedPathCompletions -InputText $CurrentWord)
+    @(Get-SedPathCompletions -InputText $CurrentWord -WholeWord $WholeWord)
 }
 
 function Complete-SedNative {
+    param(
+        [string]$WordToComplete,
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $results = @(Get-SedNativeCompletions -WordToComplete $WordToComplete -CommandAst $CommandAst -CursorPosition $CursorPosition)
+
+    # Candidates are built for the whole rebuilt word, but PowerShell replaces only the element
+    # under the cursor ('-i.b' parses as [-i][.b] and only '.b' is replaced), so the text of the
+    # word's earlier elements is dropped from each candidate.
+    $wordStart = -1
+    $previousEnd = -1
+    $replacedPrefix = ''
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.StartOffset -ne $previousEnd) {
+            $wordStart = $element.Extent.StartOffset
+        }
+
+        $previousEnd = $element.Extent.EndOffset
+        if ($element.Extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $element.Extent.EndOffset) {
+            $replacedPrefix = $CommandAst.Extent.Text.Substring($wordStart - $CommandAst.Extent.StartOffset, $element.Extent.StartOffset - $wordStart)
+            break
+        }
+    }
+
+    if (-not $replacedPrefix) {
+        return $results
+    }
+
+    @(
+        foreach ($result in $results) {
+            if ($null -ne $result -and $result.CompletionText.Length -gt $replacedPrefix.Length -and $result.CompletionText.StartsWith($replacedPrefix, [System.StringComparison]::Ordinal)) {
+                [System.Management.Automation.CompletionResult]::new($result.CompletionText.Substring($replacedPrefix.Length), $result.ListItemText, $result.ResultType, $result.ToolTip)
+            } else {
+                $result
+            }
+        }
+    )
+}
+
+function Get-SedNativeCompletions {
     param(
         [string]$WordToComplete,
         [System.Management.Automation.Language.CommandAst]$CommandAst,
@@ -1043,6 +1163,9 @@ function Complete-SedNative {
     }
     $currentWord = $effectiveCurrentToken
 
+    # The engine replaces the whole word under the cursor, so an echo is the whole word.
+    $wholeWord = if ($null -ne $currentWordEntry) { $currentWordEntry.Text } else { $currentWord }
+
     [object[]]$completedTokens = @(
         $words | Where-Object {
             if ($null -ne $currentWordEntry) { $_.End -le $currentWordEntry.Start } else { $_.End -le $CursorPosition }
@@ -1053,7 +1176,7 @@ function Complete-SedNative {
 
     if ($state.PendingSeparateOption) {
         $pendingDefinition = Get-SedOptionDefinition -Token $state.PendingSeparateOption
-        return @(Get-SedValueCompletions -Definition $pendingDefinition -CurrentWord $currentWord)
+        return @(Get-SedValueCompletions -Definition $pendingDefinition -CurrentWord $currentWord -WholeWord $wholeWord)
     }
 
     if (
@@ -1072,7 +1195,7 @@ function Complete-SedNative {
             $valueText = $effectiveCurrentToken.Substring($equalsIndex + 1)
             $definition = Get-SedOptionDefinition -Token $optionToken
             if ($definition -and $definition.ContainsKey('LongAllowsEquals') -and $definition.LongAllowsEquals) {
-                return @(Get-SedValueCompletions -Definition $definition -CurrentWord $valueText -AttachedPrefix ($optionToken + '='))
+                return @(Get-SedValueCompletions -Definition $definition -CurrentWord $valueText -WholeWord $wholeWord -AttachedPrefix ($optionToken + '='))
             }
         }
 
@@ -1083,7 +1206,7 @@ function Complete-SedNative {
         if ($effectiveCurrentToken.Length -gt 2) {
             $cluster = Resolve-SedShortCluster -Token $effectiveCurrentToken
             if ($cluster -and $cluster.Value -and $cluster.Definition.ContainsKey('ShortAllowsAttached') -and $cluster.Definition.ShortAllowsAttached) {
-                return @(Get-SedValueCompletions -Definition $cluster.Definition -CurrentWord $cluster.Value -AttachedPrefix $cluster.Prefix)
+                return @(Get-SedValueCompletions -Definition $cluster.Definition -CurrentWord $cluster.Value -WholeWord $wholeWord -AttachedPrefix $cluster.Prefix)
             }
         }
 
@@ -1094,7 +1217,7 @@ function Complete-SedNative {
         return @(Get-SedOptionCompletions -CurrentWord $effectiveCurrentToken)
     }
 
-    @(Get-SedPositionalCompletions -State $state -CurrentWord $currentWord)
+    @(Get-SedPositionalCompletions -State $state -CurrentWord $currentWord -WholeWord $wholeWord)
 }
 
 Register-ArgumentCompleter -Native -CommandName @('sed', 'sed.exe') -ScriptBlock {

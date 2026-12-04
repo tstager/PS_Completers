@@ -71,7 +71,7 @@ sed --help
 - `-z`
 - `--null-data`
 
-Help is additive: static definitions are kept only when the installed build documents at least one of their tokens, and every help group the static table lacks (for example `--follow-symlinks` on stock GNU builds) is added with a value kind inferred from its placeholder (`script`, `script-file`, `SUFFIX`, `N`, `locale-name`). A help group that shares a token with a static definition adds its other spellings to that definition, so a new long alias documented next to `-n` completes and dispatches like `-n`. If help probing fails, the script falls back to the embedded option metadata so completion still works.
+Help is additive: static definitions are kept only when the installed build documents at least one of their tokens, and every help group the static table lacks (for example `--follow-symlinks` on stock GNU builds) is added with a value kind inferred from its placeholder (`script`, `script-file`, `SUFFIX`, `N`, `locale-name`). A value slot whose placeholder matches none of those kinds gets no completion: the placeholder is never inserted, typed text stays as it is, and the null result keeps PowerShell 7.7 from listing file names there. A help group that shares a token with a static definition adds its other spellings to that definition, so a new long alias documented next to `-n` completes and dispatches like `-n`. If help probing fails, the script falls back to the embedded option metadata so completion still works. Help is read only from a resolved `sed` application, never from a function, alias or script of the same name.
 
 `--zero-terminated` is intentionally added even though the local help output omits it, because runtime verification showed that alias is accepted by the installed build.
 
@@ -119,6 +119,9 @@ The script respects sed's implicit-script behavior:
 - that implicit script slot does **not** get file completion
 - after an explicit script source exists, later positional arguments complete as input files
 - after the implicit script has been consumed, later positional arguments complete as input files
+- only a local file system location is looked up for a script file or an input file: a mapped network drive or another provider gets the whole word under the cursor (attached option prefix included, also with the cursor inside it) back unchanged
+- a word whose value starts with two slashes in any mix is a UNC path, a bare host included (`\\server`, `//server`, `\\server\share`, `/\server\share`, or the backtick-escaped `` `/`/server ``); in every value and operand slot (the implicit script, `-e`/`--expression`, `-f`/`--file`, `-l`/`--line-length`, `--locale`, `-i` suffixes and input files) it gets the whole word back the same way, so neither the completer nor PowerShell's own file completion reaches the share
+- a bare word's backtick escapes are undone before a path is matched, so ``.`\al`` completes the same names as `.\al`
 - `--` stops option completion, but the first post-`--` positional token is still treated as the implicit script when no explicit script source exists yet
 
 ## Key completion behaviors / supported values
@@ -164,7 +167,7 @@ The completer also handles conservative attached short forms for:
 - `-eSCRIPT` (an opening quote is preserved: `-e's/` completes to `-e's///'`)
 - `-fPATH`
 - `-l80`
-- `-i.bak` (PowerShell splits the token into `-i` and `.bak`; the completer re-joins adjacent command elements before routing)
+- `-i.bak` (PowerShell splits the token into `-i` and `.bak`; the completer re-joins adjacent command elements before routing, and because PowerShell replaces only the element under the cursor, each candidate drops the part of the word left of it, so `-i.b` completes to `-i.bak` and `-f./sc` to `-f./script.sed`)
 
 Bundled short flags are walked the way getopt does: flag letters continue, and the first letter that takes a value owns the rest of the word. So `-ne <TAB>` and `-nf <TAB>` complete the script and script-file slots, `-nes<TAB>` completes to `-nes///`, `-nl7<TAB>` to `-nl70`/`-nl72`, and `-si.b<TAB>` to `-si.bak`. Because `-i` takes an optional suffix, `-ni` leaves nothing pending, and `-in` means suffix `n`. A word that contains an unknown letter is left alone. An unrecognised `--option` is treated as an option, never as the implicit script, so the following slot keeps its meaning.
 
