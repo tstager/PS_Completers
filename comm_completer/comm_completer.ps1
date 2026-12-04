@@ -12,7 +12,7 @@ function Get-CommCompletionOptions {
     $fallbackOptions = @('-1', '-2', '-3', '-c', '-z', '--check-order', '--nocheck-order', '--output-delimiter', '--total', '--zero-terminated', '-h', '--help', '-V', '--version')
     $commandCandidates = @('comm.exe', 'comm')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -86,17 +86,22 @@ function New-CommCompletionResult {
 }
 
 function ConvertFrom-CommTypedWord {
-    # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
-    # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes.
+    # The value of a typed word. A word opened with a quote (ASCII or typographic) or holding a
+    # backtick is read by the PowerShell tokenizer, which drops the quotes and undoes the
+    # escapes, so `\\host\share reads as the UNC path PowerShell passes on.
     param([string]$Value)
 
-    if ($Value -notmatch '^[''"\u2018-\u201E]') {
+    if ($Value -notmatch '^[''"\u2018-\u201E]|`') {
         return $Value
     }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens[0] -isnot [System.Management.Automation.Language.StringToken]) {
+        return $Value
+    }
+
     $tokens[0].Value
 }
 
@@ -176,8 +181,68 @@ function Test-CommOptionsEnded {
     $false
 }
 
+function Get-CommCurrentTokenTail {
+    # The part of the word under the cursor that lies right of it. PowerShell replaces the whole
+    # word with a completion, so an echo that leaves the line unchanged ends with this text.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-CommLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    # Two leading separators make a UNC path on Windows only; elsewhere //usr is the path /usr.
+    if ($IsWindows -and $Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or ($IsWindows -and $resolved -match '^[\\/]{2}')) {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-CommPathCompletions {
-    param([string]$InputPath)
+    # $Tail is the part of the word right of the cursor, kept in the echo of a nonlocal word.
+    param(
+        [string]$InputPath,
+        [string]$Tail = ''
+    )
 
     $cleanInput = ConvertFrom-CommTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
@@ -191,6 +256,18 @@ function Get-CommPathCompletions {
         $leaf = $cleanInput
     }
     $parent = if ($typedDir) { $typedDir } else { '.' }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-CommLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        # PowerShell replaces the whole word, so the echo keeps the text right of the cursor.
+        $echo = $InputPath + $Tail
+        return New-CommCompletionResult -CompletionText $echo -ListItemText $echo -ResultType 'ParameterValue' -ToolTip $echo
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -243,9 +320,11 @@ function Get-CommOptionValueCompletions {
         }
     }
 
+    # A bare metavariable such as <string> reparses as a redirection, so it is only ever the menu
+    # label (Text) of an editable example (Insert).
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
     $table['--output-delimiter'] = @(
-        @{ Text = '<string>'; Tip = 'Column separator.' }
+        @{ Text = '<string>'; Insert = "','"; Tip = "Column separator; inserts the example ','." }
     )
     if ([string]::IsNullOrEmpty($option) -or -not $table.ContainsKey($option)) {
         return @()
@@ -264,7 +343,8 @@ function Get-CommOptionValueCompletions {
     $results = @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-CommCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                $insert = if ($entry.ContainsKey('Insert')) { $entry.Insert } else { $entry.Text }
+                New-CommCompletionResult -CompletionText ($attached + $insert) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
@@ -303,9 +383,10 @@ function Complete-Comm {
     )
 
     $currentWord = Get-CommCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $tail = Get-CommCurrentTokenTail -CommandAst $commandAst -CursorPosition $cursorPosition
 
     if (Test-CommOptionsEnded -CommandAst $commandAst -CursorPosition $cursorPosition) {
-        return Get-CommPathCompletions -InputPath $currentWord
+        return Get-CommPathCompletions -InputPath $currentWord -Tail $tail
     }
 
     $optionValues = @(Get-CommOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -CursorPosition $cursorPosition)
@@ -327,7 +408,7 @@ function Complete-Comm {
         )
     }
 
-    Get-CommPathCompletions -InputPath $currentWord
+    Get-CommPathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'comm', 'comm.exe' -ScriptBlock {
