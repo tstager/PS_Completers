@@ -48,6 +48,8 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 ## How completion works
 
 - Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
+- Help is read only from a resolved `dd` application, never from a function, alias or script of the same name.
+- Only a local file system directory is enumerated. On Windows a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server/share`, `/\server` or the backtick-escaped `` `\\server\share ``), a mapped network drive or another provider is echoed back whole, the text right of the cursor included, so neither the completer nor PowerShell's own file completion touches it and accepting the echo leaves the line unchanged. On Linux and macOS two leading slashes are not read as UNC, so `//usr` is treated as the path `/usr`.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
 - `dd` takes `key=value` operands rather than dashed options. The operand keywords complete in any bare slot, and the documented values complete only attached after `key=` (see the table below); a separate word after a bare keyword (`dd status pr`) is a new operand, so no value is offered there. The dashed options are only `--help` and `--version`, which is also the static fallback.
 - Path values keep their result type, so a directory after `if=` or `of=` is a `ProviderContainer`.
@@ -58,8 +60,8 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 ## Option values
 
 - `if`, `of`: filesystem paths
-- `bs`, `ibs`, `obs`, `cbs`: `<size>`, `1K`, `1M`, `1G`
-- `count`, `skip`, `seek`: `<blocks>`
+- `bs`, `ibs`, `obs`, `cbs`: `<size>` (inserts the example `512`), `1K`, `1M`, `1G`
+- `count`, `skip`, `seek`: `<blocks>` (inserts the example `1`)
 - `conv`: `ascii`, `ebcdic`, `ibm`, `block`, `unblock`, `lcase`, `ucase`, `sparse`, `swab`, `sync`, `excl`, `nocreat`, `notrunc`, `noerror`, `fdatasync`, `fsync`
 - `iflag`, `oflag`: `append`, `direct`, `directory`, `dsync`, `sync`, `nonblock`, `noatime`, `nocache`, `noctty`, `nofollow`, `binary`, `text`
 - `iflag` only: `fullblock`, `count_bytes`, `skip_bytes`
