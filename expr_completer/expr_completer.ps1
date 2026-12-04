@@ -12,7 +12,7 @@ function Get-ExprCompletionOptions {
     $fallbackOptions = @('--help', '--version')
     $commandCandidates = @('expr.exe', 'expr')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -311,8 +311,10 @@ function Complete-Expr {
     )
     $state = Get-ExprGrammarState -Words $priorWords
 
+    # Nothing follows --help or --version; $null is a handled no-result, so PowerShell's file
+    # completion is not offered either.
     if ($state.Terminal) {
-        return
+        return $null
     }
 
     if ($state.Mode -eq 'Operator') {
