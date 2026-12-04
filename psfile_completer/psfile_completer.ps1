@@ -34,7 +34,8 @@ function Get-PsFileSwitchKey {
     param([string]$Token)
 
     if ([string]::IsNullOrEmpty($Token)) { return '' }
-    if (-not ($Token.StartsWith('-') -or $Token.StartsWith('/'))) { return '' }
+    # Two leading separators in either spelling name a computer or a UNC path, never a switch.
+    if (-not ($Token.StartsWith('-') -or $Token.StartsWith('/')) -or $Token -match '^[\\/]{2}') { return '' }
     $Token.Substring(1).ToLowerInvariant()
 }
 
@@ -84,15 +85,17 @@ function Add-PsFileResult {
         [string]$CurrentWord,
         [string]$CompletionText,
         [string]$ResultType,
-        [string]$ToolTip
+        [string]$ToolTip,
+        [string]$ListItemText = $CompletionText
     )
 
+    # Candidates are matched and kept apart by their menu text, which carries any metasyntax.
     if (-not [string]::IsNullOrEmpty($CurrentWord) -and
-        -not $CompletionText.StartsWith($CurrentWord, [System.StringComparison]::OrdinalIgnoreCase)) {
+        -not $ListItemText.StartsWith($CurrentWord, [System.StringComparison]::OrdinalIgnoreCase)) {
         return
     }
-    if (-not $Seen.Add($CompletionText)) { return }
-    [void]$Results.Add((New-PsFileCompletionResult -CompletionText $CompletionText -ResultType $ResultType -ToolTip $ToolTip))
+    if (-not $Seen.Add($ListItemText)) { return }
+    [void]$Results.Add((New-PsFileCompletionResult -CompletionText $CompletionText -ListItemText $ListItemText -ResultType $ResultType -ToolTip $ToolTip))
 }
 
 function Complete-PsFile {
@@ -139,7 +142,7 @@ function Complete-PsFile {
             continue
         }
 
-        if (-not $remoteTarget -and $token.StartsWith('\\')) {
+        if (-not $remoteTarget -and $token -match '^[\\/]{2}') {
             $remoteTarget = $token
             continue
         }
@@ -155,14 +158,17 @@ function Complete-PsFile {
             if (-not [string]::IsNullOrWhiteSpace($spanText)) {
                 return @(New-PsFileCompletionResult -CompletionText $spanText -ResultType 'ParameterValue' -ToolTip 'Remote user name.')
             }
+            # A '<name>' placeholder is menu text only: '<' is a redirection, so an empty quoted
+            # value is inserted for the user to fill in.
             return @(
-                New-PsFileCompletionResult -CompletionText '<username>' -ResultType 'ParameterValue' -ToolTip 'Remote user name.'
-                New-PsFileCompletionResult -CompletionText '<domain\user>' -ResultType 'ParameterValue' -ToolTip 'Remote user name in Domain\User syntax.'
+                New-PsFileCompletionResult -CompletionText "''" -ListItemText '<username>' -ResultType 'ParameterValue' -ToolTip 'Remote user name.'
+                New-PsFileCompletionResult -CompletionText "''" -ListItemText '<domain\user>' -ResultType 'ParameterValue' -ToolTip 'Remote user name in Domain\User syntax.'
             )
         }
         'Password' {
-            $value = if ([string]::IsNullOrWhiteSpace($spanText)) { '<password>' } else { $spanText }
-            return @(New-PsFileCompletionResult -CompletionText $value -ResultType 'ParameterValue' -ToolTip 'Remote password value.')
+            # A password slot, typed or empty, is a handled no-result: nothing echoes the
+            # secret and filename fallback cannot run.
+            return $null
         }
     }
 
@@ -172,8 +178,10 @@ function Complete-PsFile {
     # Usage: psfile [\\RemoteComputer [-u Username [-p Password]]] [[Id | path] [-c]]
     # The remote target is only legal before the file identifier.
     if (-not $remoteTarget -and -not $identifier -and -not $closeMode) {
+        # '\\<RemoteComputer>' inserts the '\\' to type the name after.
         foreach ($target in @('\\<RemoteComputer>', '\\localhost', '\\*')) {
-            Add-PsFileResult -Results $results -Seen $seen -CurrentWord $currentWord -CompletionText $target -ResultType 'ParameterValue' -ToolTip 'Remote computer placeholder for PsFile.'
+            $targetText = if ($target -eq '\\<RemoteComputer>') { '\\' } else { $target }
+            Add-PsFileResult -Results $results -Seen $seen -CurrentWord $currentWord -CompletionText $targetText -ListItemText $target -ResultType 'ParameterValue' -ToolTip 'Remote computer placeholder for PsFile.'
         }
     }
 
@@ -189,8 +197,15 @@ function Complete-PsFile {
 
     if (-not $identifier -and -not $closeMode) {
         foreach ($value in @('<file-id>', '<path>', '"C:\path\fragment*"')) {
-            Add-PsFileResult -Results $results -Seen $seen -CurrentWord $currentWord -CompletionText $value -ResultType 'ParameterValue' -ToolTip 'PsFile file identifier or path pattern.'
+            $valueText = if ($value.StartsWith('<')) { "''" } else { $value }
+            Add-PsFileResult -Results $results -Seen $seen -CurrentWord $currentWord -CompletionText $valueText -ListItemText $value -ResultType 'ParameterValue' -ToolTip 'PsFile file identifier or path pattern.'
         }
+    }
+
+    # A typed UNC word nothing matched gets a handled no-result, so filename fallback does not
+    # retry the host.
+    if ($results.Count -eq 0 -and $currentWord -match '^[''"]?[\\/]{2}') {
+        return $null
     }
 
     @($results.ToArray())
