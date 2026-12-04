@@ -65,6 +65,7 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - tr reads standard input, so its operands are never files. An empty word outside a SET slot (`tr a-z A-Z `, `tr -d [:space:] `) returns nothing and PowerShell's own `.\name` listing answers, as before the vocabulary existed. A typed word that matches no vocabulary entry keeps the script's path completion, matched by its value (a quoted word or a backtick-escaped space such as ``a` b`` is decoded without evaluating it), with wildcard characters in the typed text escaped; the typed text is split at the last `\` or `/` by hand rather than with `Split-Path`, so bracket operands such as `[:` never raise a path error.
 - Only a folder on a local filesystem drive is tested or listed. A typed parent that is a UNC path in either spelling (`\\host\share\`, `//host/share/`), a mapped network drive or a non-FileSystem location is never passed to `Test-Path` or `Get-ChildItem`; the whole typed word (also with the cursor inside it) is returned unchanged so PowerShell's own file completion does not retry it.
 - The current word is the command element under the cursor, cut at the cursor, so completion works when the command is not the first statement on the line.
+- Help is read only from a resolved `tr` application, never from a function, alias or script of the same name.
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Representative validation scenarios
