@@ -12,7 +12,7 @@ function Get-FactorCompletionOptions {
     $fallbackOptions = @('--help', '--version')
     $commandCandidates = @('factor.exe', 'factor')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction SilentlyContinue
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
