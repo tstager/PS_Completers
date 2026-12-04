@@ -49,7 +49,7 @@ Workspace names and `node_modules` package names use short TTL-based caches, and
 
 ### 2. Executable discovery and help capture
 
-`Get-BunExecutablePath` probes `bun.exe` and `bun` with `Get-Command`.
+`Get-BunExecutablePath` probes `bun.exe` and `bun` with `Get-Command -CommandType Application`, so a `bun.ps1`, function or alias of that name is never run on Tab.
 
 When an executable is available, `Invoke-BunCapture` runs local help commands such as:
 
@@ -220,6 +220,8 @@ The script adds positional suggestions for several commands:
 - `bun publish <TAB>` suggests `.tgz` / `.tar.gz` tarball paths
 
 Each of these passes the word being typed into path discovery, so a partially typed path such as `bun run src\<TAB>` lists what is inside that directory instead of echoing the directory back.
+
+Only local directories are looked up. A UNC path in either slash spelling (`\\host\share`, `//host/share`) or a path on a network drive is echoed unchanged and never tested or enumerated. A UNC word in a slot with no path completion of its own (a script argument, a word after `--`), quoted, after `--opt=` or provider-qualified (`FileSystem::\\host\share`), is echoed too, so PowerShell's own file completion never looks the host up.
 
 For path-valued options, the completer returns filesystem suggestions and prefers relevant extensions for some arguments, for example:
 
