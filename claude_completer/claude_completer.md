@@ -128,8 +128,8 @@ All global flags from the CLI surface are offered at the root command only. Comm
 | `--setting-sources` | Offers `user`, `project`, `local`; comma-separated, free-form |
 | Path flags (`--debug-file` · `--mcp-config` · `--settings`) | `CompleteFilename` |
 | Dir flags (`--add-dir` · `--plugin-dir`) | `CompleteFilename` filtered to directories (`--plugin-dir` also accepts `.zip` files) |
-| Number flags (`--max-budget-usd` · `--callback-port` · `--timeout`) | `<n>` placeholder to suppress filesystem fallback |
-| String / array flags | `<value>` placeholder to suppress filesystem fallback |
+| Number flags (`--max-budget-usd` · `--callback-port` · `--timeout`) | `<n>` menu label that inserts `''` (or keeps an inline `--flag=`), which also suppresses filesystem fallback |
+| String / array flags | `<value>` menu label that inserts `''` (or keeps an inline `--flag=`), which also suppresses filesystem fallback |
 
 ### Positional completion
 

@@ -967,18 +967,22 @@ function Write-ClaudeFlagValue {
         return
     }
 
-    # Number placeholder. PowerShell replaces the whole word, so an inline '--flag=' stays in front.
+    # A '<n>' or '<value>' placeholder is menu text only: '<' is a redirection, so an empty slot
+    # inserts '' to fill in, and an inline '--flag=' (the whole word PowerShell replaces) is kept.
+    $emptyValueText = if ($InlinePrefix) { $InlinePrefix } else { "''" }
+
+    # Number placeholder.
     if ($script:ClaudeNumberFlags -contains $Flag -or
         $script:ClaudeContextNumberFlagSet.Contains($Flag)) {
         if ('' -like ([System.Management.Automation.WildcardPattern]::Escape($WordToComplete) + '*')) {
-            New-ClaudeCompletion "$InlinePrefix<n>" -ListItemText '<n>' -Tooltip "Numeric value for $Flag"
+            New-ClaudeCompletion $emptyValueText -ListItemText '<n>' -Tooltip "Numeric value for $Flag"
         }
         return
     }
 
-    # Generic placeholder — suppresses filesystem fallback for string/array flags.
+    # Generic placeholder; it also suppresses filesystem fallback for string/array flags.
     if ('' -like ([System.Management.Automation.WildcardPattern]::Escape($WordToComplete) + '*')) {
-        New-ClaudeCompletion "$InlinePrefix<value>" -ListItemText '<value>' -Tooltip "Value for $Flag"
+        New-ClaudeCompletion $emptyValueText -ListItemText '<value>' -Tooltip "Value for $Flag"
     }
 }
 
