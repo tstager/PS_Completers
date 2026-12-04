@@ -28,9 +28,9 @@ function New-OnemdCompletionResult {
 }
 
 function Get-OnemdCommandPath {
-    foreach ($candidate in @('onemd', 'onemd.cmd', 'onemd.ps1', 'onemd.exe')) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore |
-            Where-Object { $_.CommandType -in @('Application', 'ExternalScript', 'Script') } |
+    # Only an application is started: npm's onemd.ps1 shim, a function or an alias never runs on Tab.
+    foreach ($candidate in @('onemd', 'onemd.cmd', 'onemd.exe')) {
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore |
             Select-Object -First 1
 
         if ($null -ne $command) {
@@ -474,6 +474,44 @@ function ConvertTo-OnemdQuotedValue {
     $QuoteChar + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + $QuoteChar
 }
 
+function Test-OnemdLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+        if ($provider.Name -ne 'FileSystem') {
+            return $false
+        }
+
+        # A drive-less rooted path ('FileSystem::\dir') names the current location's root.
+        $fullPath = [System.IO.Path]::GetFullPath($resolved, $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath)
+        $root = [System.IO.Path]::GetPathRoot($fullPath)
+        if ($fullPath -match '^[\\/]{2}' -or [string]::IsNullOrEmpty($root)) {
+            return $false
+        }
+
+        [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+    } catch {
+        # An unknown drive, provider or root is an expected miss while completing, not a fault
+        # to leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        $false
+    }
+}
+
 function Get-OnemdPathCompletions {
     param([string]$InputPath, [bool]$DirectoryOnly, [string]$Extension = '', [string]$InlinePrefix = '')
 
@@ -487,7 +525,9 @@ function Get-OnemdPathCompletions {
     $parent = if ($directoryText) { $directoryText } else { '.' }
     $separator = if ($separatorIndex -ge 0) { $cleanInput[$separatorIndex] } else { [System.IO.Path]::DirectorySeparatorChar }
 
-    if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
+    # Only a local file system directory is looked up; the callers answer anything else with the
+    # typed word unchanged, so PowerShell's own file completion does not retry the location.
+    if (-not (Test-OnemdLocalDirectory -Path $parent) -or -not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
     }
 
@@ -615,9 +655,10 @@ function Get-OnemdValueCompletions {
         return (ConvertTo-OnemdArray -Value $results)
     }
 
+    # The metavariable is shown as typed but inserted as one quoted literal, never as syntax.
     $hint = if ($OptionSpec.PSObject.Properties['MetaVariable'] -and $OptionSpec.MetaVariable) { $OptionSpec.MetaVariable } else { '<value>' }
     return @(
-        New-OnemdCompletionResult -CompletionText ($InlinePrefix + $hint) -ListItemText $hint -ResultType 'ParameterValue' -ToolTip $OptionSpec.Description
+        New-OnemdCompletionResult -CompletionText ($InlinePrefix + (ConvertTo-OnemdQuotedValue -Value $hint)) -ListItemText $hint -ResultType 'ParameterValue' -ToolTip $OptionSpec.Description
     )
 }
 
@@ -781,7 +822,7 @@ function Complete-Onemd {
                 [void]$argumentResults.Add((New-OnemdUnchangedResult -ElementText $tokenState.CurrentElementText))
             }
         } elseif ($argumentResults.Count -eq 0 -and $currentWord -eq '') {
-            [void]$argumentResults.Add((New-OnemdCompletionResult -CompletionText $argumentSpec.Name -ListItemText $argumentSpec.Name -ResultType 'ParameterValue' -ToolTip $argumentSpec.Description))
+            [void]$argumentResults.Add((New-OnemdCompletionResult -CompletionText (ConvertTo-OnemdQuotedValue -Value $argumentSpec.Name) -ListItemText $argumentSpec.Name -ResultType 'ParameterValue' -ToolTip $argumentSpec.Description))
         }
 
         return @(ConvertTo-OnemdArray -Value $argumentResults) + @(ConvertTo-OnemdArray -Value $results)
