@@ -64,7 +64,7 @@ function Resolve-ScCommandName {
         return $script:ScCompletionCatalog.CommandName
     }
 
-    $command = Get-Command -Name 'sc.exe', 'sc' -ErrorAction Ignore | Select-Object -First 1
+    $command = Get-Command -Name 'sc.exe', 'sc' -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($command) {
         $script:ScCompletionCatalog.CommandName = if ($command.Source) { $command.Source } else { $command.Name }
     }
