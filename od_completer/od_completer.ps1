@@ -12,7 +12,7 @@ function Get-OdCompletionOptions {
     $fallbackOptions = @('-A', '--address-radix', '-j', '--skip-bytes', '-N', '--read-bytes', '-S', '--strings', '-t', '--format', '-v', '--output-duplicates', '-An', '-w', '--width', '-x', '--hex', '-b', '--byte', '-c', '--char', '-d', '--decimal', '-o', '--octal', '-f', '--float', '--help', '--version')
     $commandCandidates = @('od.exe', 'od')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -144,10 +144,66 @@ function Get-OdCurrentToken {
     ''
 }
 
+function Get-OdWordTail {
+    # The text of the word under the cursor that lies right of the cursor. PowerShell replaces
+    # the whole word with the accepted result, so an echo of the typed word carries it too.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -lt $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-OdLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-OdPathCompletions {
     param(
         [string]$InputPath,
-        [switch]$Attached
+        [switch]$Attached,
+        [string]$Tail = ''
     )
 
     $cleanInput = ConvertFrom-OdTypedWord -Value $InputPath
@@ -158,6 +214,18 @@ function Get-OdPathCompletions {
     $typedDirectory = $cleanInput.Substring(0, $separatorIndex + 1)
     $leaf = $cleanInput.Substring($separatorIndex + 1)
     $parent = if ($typedDirectory) { $typedDirectory } else { '.' }
+
+    # Only a local file system directory is looked up. Anything else echoes the whole typed word
+    # (Tail is the text right of the cursor, which PowerShell replaces too), so PowerShell's own
+    # file completion does not retry the same location.
+    if (-not (Test-OdLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        $typedWord = $InputPath + $Tail
+        return New-OdCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -364,10 +432,9 @@ function Get-OdOptionValueCompletions {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
                 $completionText = if ($wordQuote) {
                     ConvertTo-OdQuotedValue -Value ($attached + $entry.Text) -QuoteChar $wordQuote
-                } elseif ($valueQuote) {
-                    $attached + (ConvertTo-OdQuotedValue -Value $entry.Text -QuoteChar $valueQuote)
                 } else {
-                    $attached + $entry.Text
+                    # A placeholder such as <bytes> goes in as one quoted literal, never as redirection.
+                    $attached + (ConvertTo-OdQuotedValue -Value $entry.Text -QuoteChar $valueQuote)
                 }
 
                 New-OdCompletionResult -CompletionText $completionText -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
@@ -395,6 +462,7 @@ function Complete-Od {
     )
 
     $currentWord = Get-OdCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $tail = Get-OdWordTail -CommandAst $commandAst -CursorPosition $cursorPosition
 
     $pendingOption = Get-OdPendingOption -CommandAst $commandAst -CursorPosition $cursorPosition
     $optionValues = @(Get-OdOptionValueCompletions -PendingOption $pendingOption -CurrentWord $currentWord)
@@ -416,7 +484,7 @@ function Complete-Od {
         )
     }
 
-    Get-OdPathCompletions -InputPath $currentWord
+    Get-OdPathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'od', 'od.exe' -ScriptBlock {

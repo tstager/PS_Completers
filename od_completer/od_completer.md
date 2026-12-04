@@ -81,7 +81,9 @@ The top level stays compatible with `CompleterActions` `Import-CompleterScript` 
 - `-w`/`--width` and `--strings` take an optional value that GNU od only reads when attached, so their values are offered only as `-w16`, `--width=32` or `--strings=<bytes>`; the word after a bare `-w`, `--width` or `--strings` is treated as an operand (`od -w 4 file` would make od open a file named `4`). `-S` still takes a separate value.
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
-- The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
+- Only a local file system directory is enumerated: a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server`, `//server/share` or `/\server\share`), a mapped network drive or another provider is echoed back as typed, so neither the completer nor PowerShell's own file completion touches it. The echo is the whole word, text right of the cursor included, because PowerShell replaces all of it.
+- A `<placeholder>` value is inserted as a quoted literal to edit (`'<bytes>'`, or in the quote you typed), never as bare `<` redirection; the menu still shows it unquoted.
+- Help is read only from an installed `od` application, so a `od.ps1` script, function or alias of that name is never run on Tab. The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Option values
 
@@ -107,6 +109,6 @@ Expected behavior:
 
 - `-` and `--` prefixes show matching option suggestions with descriptions taken from the tool's help
 - `--address-radix` shows its documented values in both the separate and the attached form
-- `-tx` offers `-tx1`, `-tx2`, `-tx4`, `-tx8`; `-w3` offers `-w32`; `--width=` offers `--width=16`, `--width=32`, `--width=<bytes>`
+- `-tx` offers `-tx1`, `-tx2`, `-tx4`, `-tx8`; `-w3` offers `-w32`; `--width=` offers `--width=16`, `--width=32`, `--width='<bytes>'`
 - operand slots offer filesystem completion
 - the completer remains importable through `Import-CompleterScript`
