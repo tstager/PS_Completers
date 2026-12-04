@@ -53,13 +53,14 @@ While fewer than two positional arguments have been supplied:
 
 - non-switch completion returns filesystem path suggestions, filtered during enumeration on the typed leaf and capped at 500 entries so very large directories such as `%TEMP%` stay responsive
 - a blank token also includes option suggestions, because `xcopy` switches remain valid anywhere on the command line
-- only a local file system directory is enumerated, here and for `/EXCLUDE:` values: a UNC parent (`\\server\share\` or, after `/EXCLUDE:`, `//server/share/`), a mapped network drive or another provider's path gets the typed word back unchanged, so PowerShell's own file completion does not retry it on Tab
+- only a local file system directory is enumerated, here and for `/EXCLUDE:` values: a UNC parent (`\\server\share\` or `//server/share/`), a mapped network drive or another provider's path gets the typed word back unchanged, so PowerShell's own file completion does not retry it on Tab
+- a word starting with two separators in any spelling (`//`, `/\`) is a UNC path, not a switch, so it takes this path route
 
-After both positional arguments are present, a blank token returns option suggestions only.
+After both positional arguments are present, a blank token returns option suggestions only. A typed non-switch word there (usually the rest of an unquoted path with spaces) takes the same path route: a local parent is listed and a nonlocal one is echoed, so PowerShell's own file completion does not retry it.
 
 ### Switch and inline value handling
 
-If the current token starts with `/`, the completer first checks for inline-value forms and then falls back to switch-name completion.
+If the current token starts with `/` (but not `//` or `/\`), the completer first checks for inline-value forms and then falls back to switch-name completion.
 
 Supported inline-value completions:
 

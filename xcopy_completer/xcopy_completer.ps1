@@ -680,7 +680,9 @@ function Complete-Xcopy {
     # A nonlocal path gets the whole typed word back, text after the cursor included.
     $echoText = Get-XcopyCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -WholeWord
 
-    if (-not [string]::IsNullOrEmpty($currentValue) -and $currentValue.StartsWith('/')) {
+    # A word starting with two separators in any spelling ('//', '/\') is a UNC path, not a
+    # switch: it takes the path route, where a nonlocal parent is echoed instead of enumerated.
+    if ($currentValue -match '^/(?![\\/])') {
         $inlineValueCompletions = @(Get-XcopyInlineValueCompletions -Value $currentValue -QuoteChar $quoteChar -EchoText $echoText)
         if ($inlineValueCompletions.Count -gt 0) {
             return $inlineValueCompletions
@@ -692,26 +694,24 @@ function Complete-Xcopy {
     $arguments = @(Get-XcopyArgumentList -CommandAst $commandAst -WordStart ($cursorPosition - $currentWord.Length))
     $context = Get-XcopyCompletionContext -Arguments $arguments
 
-    if ($context.Positionals.Count -lt 2) {
-        $results = [System.Collections.Generic.List[System.Management.Automation.CompletionResult]]::new()
-        foreach ($result in @(Get-XcopyPathCompletions -InputPath $currentValue -Kind 'Any' -QuoteChar $quoteChar -EchoText $echoText)) {
-            $results.Add($result)
-        }
-
-        if ([string]::IsNullOrWhiteSpace($currentWord)) {
-            foreach ($result in @(Get-XcopyOptionCompletions -Value $currentValue)) {
-                $results.Add($result)
-            }
-        }
-
-        return @(Get-XcopyUniqueCompletions -Results $results.ToArray())
-    }
-
-    if ([string]::IsNullOrWhiteSpace($currentWord)) {
+    if ($context.Positionals.Count -ge 2 -and [string]::IsNullOrWhiteSpace($currentWord)) {
         return @(Get-XcopyOptionCompletions -Value $currentValue)
     }
 
-    @()
+    # A typed word takes the path route in every position (a third word is usually the rest of
+    # an unquoted path with spaces): a local parent is listed, a nonlocal one is echoed.
+    $results = [System.Collections.Generic.List[System.Management.Automation.CompletionResult]]::new()
+    foreach ($result in @(Get-XcopyPathCompletions -InputPath $currentValue -Kind 'Any' -QuoteChar $quoteChar -EchoText $echoText)) {
+        $results.Add($result)
+    }
+
+    if ([string]::IsNullOrWhiteSpace($currentWord)) {
+        foreach ($result in @(Get-XcopyOptionCompletions -Value $currentValue)) {
+            $results.Add($result)
+        }
+    }
+
+    @(Get-XcopyUniqueCompletions -Results $results.ToArray())
 }
 
 Register-ArgumentCompleter -Native -CommandName 'xcopy', 'xcopy.exe' -ScriptBlock {
