@@ -13,7 +13,15 @@ The script ends by calling:
 ```powershell
 Register-ArgumentCompleter -Native -CommandName 'psshutdown', 'psshutdown.exe' -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    Complete-PsShutdown -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition
+    $results = @(Complete-PsShutdown -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition)
+    # An empty answer hands the word to PowerShell's file completion, which enumerates a UNC word
+    # (\\host\share or //host/share, bare or FileSystem::-qualified) on the network; $null is a
+    # handled answer that stops it.
+    if ($results.Count -eq 0 -and [string]$wordToComplete -match '^[''"]?@?((Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+        return $null
+    }
+
+    $results
 }
 ```
 
@@ -74,12 +82,16 @@ Examples:
 - `-t` suggests countdown/time samples such as `20`, `30`, `60`, `300`, `1:00`, and `23:00`, plus a `<seconds-or-h:mm>` placeholder
 - `-v` suggests numeric display durations such as `0`, `5`, `10`, and `30`
 - `-e` suggests every reason code from the "Reasons defined on this computer" table that `psshutdown -nobanner -?` prints (for example `u:2:17`, `p:7:0`), with each title as the tooltip, plus a `[u|p]:xx:yy` placeholder; it falls back to five common samples (`u:0:0`, `p:0:0`, `u:2:18`, `p:2:17`, `p:4:2`) when the tool is absent or its EULA is not yet accepted
-- `-m` returns a message placeholder: `"<message>"`
-- `-u` returns username-oriented placeholders/examples such as `<username>` and `<domain\user>`
-- `-p` returns a `<password>` placeholder
+- `-m` returns a `<message>` placeholder
+- `-u` returns username-oriented placeholders/examples such as `<username>`, `<domain\user>` and `.\Administrator`
+- `-p` returns nothing (see below)
 - `-n` suggests common connection timeout values such as `5`, `10`, `30`, and `60`
 
-For freeform slots like `-m` and `-p`, if you already typed a custom value the completer echoes that current token back as the completion result so PowerShell does not fall back to local file completion.
+Placeholders such as `<seconds>`, `<username>` or `[u|p]:xx:yy` are only the menu label: inserted as text, `<` would be a PowerShell redirection and `|` a pipeline, so accepting one inserts an empty quoted value (`''`) to fill in. They are offered only for an empty word, so no typed text is replaced.
+
+For the freeform `-m` slot, if you already typed a custom value the completer echoes that current token back as the completion result so PowerShell does not fall back to local file completion.
+
+The `-p` password slot never offers, inserts or echoes anything, whether or not a password has been typed: it returns `$null`, which PowerShell reads as a handled answer with no completions, so the typed secret never appears in the menu and filesystem fallback does not run. A typed UNC word (`\\server\share` or `//server/share`, bare or `FileSystem::`-qualified) that no slot answers gets `$null` as well, so PowerShell's own file completion never enumerates the share.
 
 ### Remote target completion
 
@@ -133,7 +145,7 @@ Each candidate is inserted as one quoted argument (`'@sp ace.txt'`), because a b
 
 ### Freeform value suppression
 
-PsShutdown accepts freeform text for values like passwords and shutdown messages. Without a native completer, PowerShell tends to fall back to filesystem completion in these slots. This script suppresses that behavior by returning placeholder or echo completions for the active value context.
+PsShutdown accepts freeform text for values like passwords and shutdown messages. Without a native completer, PowerShell tends to fall back to filesystem completion in these slots. This script suppresses that behavior by returning placeholder or echo completions for the active value context, and `$null` for the password slot.
 
 ## Dependencies or external command expectations
 

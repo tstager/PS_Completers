@@ -165,9 +165,11 @@ function New-PsShutdownLiteralValueResults {
         [string]$ToolTip
     )
 
+    # The placeholder is menu text only ('<' is a redirection), so an empty quoted value is
+    # inserted to fill in.
     if ([string]::IsNullOrWhiteSpace($CurrentValue)) {
         return @(
-            New-PsShutdownCompletionResult -CompletionText $Placeholder -ListItemText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
+            New-PsShutdownCompletionResult -CompletionText "''" -ListItemText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
         )
     }
 
@@ -187,7 +189,15 @@ function Get-PsShutdownSampleValueResults {
     $typedValue = Remove-PsShutdownOuterQuotes -Value $CurrentValue
     $results = New-Object System.Collections.Generic.List[object]
 
+    # Metasyntax such as '<username>' or '[u|p]:xx:yy' is menu text only: it would insert a
+    # redirection or a pipeline, so an empty quoted value is inserted to fill in, and only for an
+    # empty word, so no typed text is replaced.
     foreach ($sample in $Samples) {
+        $isPlaceholder = $sample.CompletionText.StartsWith('<')
+        if ($isPlaceholder -and -not [string]::IsNullOrWhiteSpace($typedValue)) {
+            continue
+        }
+
         if (-not [string]::IsNullOrWhiteSpace($typedValue) -and
             -not $sample.CompletionText.StartsWith($typedValue, [System.StringComparison]::OrdinalIgnoreCase)) {
             continue
@@ -195,18 +205,17 @@ function Get-PsShutdownSampleValueResults {
 
         [void]$results.Add((
             New-PsShutdownCompletionResult `
-                -CompletionText $sample.CompletionText `
+                -CompletionText $(if ($isPlaceholder) { "''" } else { $sample.CompletionText }) `
                 -ListItemText $sample.ListItemText `
                 -ResultType 'ParameterValue' `
                 -ToolTip $sample.ToolTip
         ))
     }
 
-    if ([string]::IsNullOrWhiteSpace($typedValue) -or
-        $Placeholder.StartsWith($typedValue, [System.StringComparison]::OrdinalIgnoreCase)) {
+    if ([string]::IsNullOrWhiteSpace($typedValue)) {
         [void]$results.Add((
             New-PsShutdownCompletionResult `
-                -CompletionText $Placeholder `
+                -CompletionText "''" `
                 -ListItemText $Placeholder `
                 -ResultType 'ParameterValue' `
                 -ToolTip $PlaceholderToolTip
@@ -596,7 +605,7 @@ function Get-PsShutdownValueCompletions {
             return @(Get-PsShutdownSampleValueResults -CurrentValue $CurrentWord -Placeholder '[u|p]:xx:yy' -PlaceholderToolTip 'Shutdown reason code in planned/unplanned major:minor form.' -Samples @(Get-PsShutdownReasonCodeList))
         }
         '-m' {
-            return @(New-PsShutdownLiteralValueResults -CurrentValue $CurrentWord -Placeholder '"<message>"' -ToolTip 'Message text shown to logged on users.')
+            return @(New-PsShutdownLiteralValueResults -CurrentValue $CurrentWord -Placeholder '<message>' -ToolTip 'Message text shown to logged on users.')
         }
         '-u' {
             return @(Get-PsShutdownSampleValueResults -CurrentValue $CurrentWord -Placeholder '<username>' -PlaceholderToolTip 'Remote credentials user name.' -Samples @(
@@ -606,7 +615,9 @@ function Get-PsShutdownValueCompletions {
                 ))
         }
         '-p' {
-            return @(New-PsShutdownLiteralValueResults -CurrentValue $CurrentWord -Placeholder '<password>' -ToolTip 'Remote credentials password.')
+            # A password is never offered, inserted or echoed, typed or not; $null is a handled
+            # answer with no completions, so PowerShell's file fallback does not run either.
+            return $null
         }
         '-n' {
             return @(Get-PsShutdownSampleValueResults -CurrentValue $CurrentWord -Placeholder '<seconds>' -PlaceholderToolTip 'Connection timeout in seconds for remote computers.' -Samples @(
@@ -743,5 +754,13 @@ function Complete-PsShutdown {
 
 Register-ArgumentCompleter -Native -CommandName 'psshutdown', 'psshutdown.exe' -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    Complete-PsShutdown -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition
+    $results = @(Complete-PsShutdown -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition)
+    # An empty answer hands the word to PowerShell's file completion, which enumerates a UNC word
+    # (\\host\share or //host/share, bare or FileSystem::-qualified) on the network; $null is a
+    # handled answer that stops it.
+    if ($results.Count -eq 0 -and [string]$wordToComplete -match '^[''"]?@?((Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+        return $null
+    }
+
+    $results
 }
