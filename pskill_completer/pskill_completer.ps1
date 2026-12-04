@@ -474,12 +474,10 @@ function Complete-PsKill {
 
     $state = Get-PsKillCommandState -TokensBeforeCurrent $tokensBeforeCurrent
 
-    # Help ends the command line: PsKill prints usage and ignores the rest, so nothing more
-    # is offered and a typed word is kept as it is. An empty word gets a single space, so the
-    # engine does not fall back to file names.
+    # Help ends the command line: PsKill prints usage and ignores the rest. $null is a handled
+    # answer with no completions, so PowerShell's file fallback does not run either.
     if ($state.HelpRequested) {
-        $helpText = if ([string]::IsNullOrEmpty($currentWord)) { ' ' } else { $currentWord }
-        return @(New-PsKillCompletionResult -CompletionText $helpText -ResultType 'ParameterValue' -ToolTip 'PsKill help ignores further arguments.')
+        return $null
     }
 
     switch ($state.ValueContext) {
@@ -487,7 +485,9 @@ function Complete-PsKill {
             return @(Get-PsKillUserCompletions -CurrentWord $currentWord)
         }
         '-p' {
-            return @(New-PsKillLiteralValueResults -CurrentValue $currentWord -Placeholder '<password>' -ToolTip 'Remote password.')
+            # A password is never offered, inserted or echoed, typed or not; $null is a handled
+            # answer with no completions, so PowerShell's file fallback does not run either.
+            return $null
         }
     }
 
@@ -538,5 +538,13 @@ function Complete-PsKill {
 Register-ArgumentCompleter -Native -CommandName @('pskill', 'pskill.exe') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
-    Complete-PsKill -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition
+    $results = @(Complete-PsKill -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition)
+    # An empty answer hands the word to PowerShell's file completion, which enumerates a UNC word
+    # (\\host\share or //host/share, bare or FileSystem::-qualified) on the network; $null is a
+    # handled answer that stops it.
+    if ($results.Count -eq 0 -and [string]$wordToComplete -match '^[''"]?@?((Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+        return $null
+    }
+
+    $results
 }
