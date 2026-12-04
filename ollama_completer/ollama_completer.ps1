@@ -214,19 +214,13 @@ function Resolve-OllamaCommandPath {
         return $catalog.CommandPath
     }
 
-    $command = Get-Command -Name 'ollama.exe', 'ollama' -ErrorAction Ignore | Select-Object -First 1
+    # Only a native application qualifies: an ollama.ps1, function or alias of that name never runs on Tab.
+    $command = Get-Command -Name 'ollama.exe', 'ollama' -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if (-not $command) {
         return $null
     }
 
-    $catalog.CommandPath = if ($command.Source) {
-        $command.Source
-    } elseif ($command.Path) {
-        $command.Path
-    } else {
-        $command.Name
-    }
-
+    $catalog.CommandPath = $command.Source
     $catalog.CommandPath
 }
 
@@ -641,6 +635,12 @@ function Get-OllamaPathCompletions {
     # Candidates keep the typed directory text exactly (./, ..\, sub/); CompleteFilename rewrites its separators.
     $typedDirectory = $cleanInput.Substring(0, $cleanInput.LastIndexOfAny([char[]]@('\', '/')) + 1)
 
+    # A typed share (\\host\share\, //host/share/) or other nonlocal folder is never listed. $null is
+    # a handled no-result, so PowerShell's own file completion does not list it either.
+    if (-not (Test-OllamaLocalPath -Path $(if ($typedDirectory) { $typedDirectory } else { '.' }))) {
+        return $null
+    }
+
     $results = New-Object System.Collections.Generic.List[object]
     foreach ($item in [System.Management.Automation.CompletionCompleters]::CompleteFilename($cleanInput)) {
         # CompleteFilename quotes for PowerShell and wildcard-escapes the path, so unwrap it with the
@@ -686,16 +686,17 @@ function Get-OllamaPlaceholderCompletions {
         [string]$InlinePrefix = ''
     )
 
+    # A <placeholder> shows as written in the menu but is inserted as one quoted literal to edit,
+    # never as bare '<' redirection syntax.
     $results = New-Object System.Collections.Generic.List[object]
     foreach ($value in @($Values)) {
-        $completionText = if ([string]::IsNullOrEmpty($InlinePrefix)) { $value } else { $InlinePrefix + $value }
-        $matchPrefix = if ([string]::IsNullOrEmpty($InlinePrefix)) { $CurrentWord } else { $InlinePrefix + $CurrentWord }
-        if (-not [string]::IsNullOrEmpty($matchPrefix) -and
-            -not $completionText.StartsWith($matchPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (-not [string]::IsNullOrEmpty($CurrentWord) -and
+            -not $value.StartsWith($CurrentWord, [System.StringComparison]::OrdinalIgnoreCase)) {
             continue
         }
 
-        [void]$results.Add((New-OllamaCompletionResult -CompletionText $completionText -ResultType ([System.Management.Automation.CompletionResultType]::ParameterValue) -ToolTip $value))
+        $completionText = $InlinePrefix + (ConvertTo-OllamaQuotedValue -Value $value)
+        [void]$results.Add((New-OllamaCompletionResult -CompletionText $completionText -ListItemText $value -ResultType ([System.Management.Automation.CompletionResultType]::ParameterValue) -ToolTip $value))
     }
 
     if ($results.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($CurrentWord)) {
@@ -751,11 +752,17 @@ function Test-OllamaLocalPath {
         return $false
     }
 
-    if ($provider.Name -ne 'FileSystem' -or $resolved -notmatch '^[A-Za-z]:') {
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
         return $false
     }
 
-    [System.IO.DriveInfo]::new($resolved.Substring(0, 1)).DriveType -ne [System.IO.DriveType]::Network
+    # The path root, not a drive letter, names the volume, so a Linux or macOS path qualifies too.
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
 }
 
 function Get-OllamaLocalModelName {
