@@ -186,7 +186,8 @@ function Complete-PsPasswd {
 
     for ($i = 0; $i -lt $tokensBeforeCurrent.Count; $i++) {
         $token = $tokensBeforeCurrent[$i]
-        $lowerToken = $token.ToLowerInvariant()
+        # PsPasswd reads '/u' like '-u'; '//host' is a computer, not a switch.
+        $lowerToken = $token.ToLowerInvariant() -replace '^/(?=[up]$)', '-'
         if ($lowerToken -eq '-u') { $used['-u'] = $true; if ($i -eq ($tokensBeforeCurrent.Count - 1)) { $valueContext = 'User'; break }; $i++; continue }
         if ($lowerToken -eq '-p') { $used['-p'] = $true; if ($i -eq ($tokensBeforeCurrent.Count - 1)) { $valueContext = 'Password'; break }; $i++; continue }
         if ($lowerToken -eq '-nobanner') { $used['-nobanner'] = $true; continue }
@@ -194,7 +195,7 @@ function Complete-PsPasswd {
         if ($lowerToken -eq '-?') { $used['-?'] = $true; continue }
         if ($lowerToken -eq '/?') { $used['/?'] = $true; continue }
 
-        if (-not $remoteTarget -and ((Remove-PsPasswdOuterQuotes -Value $token).StartsWith('\\') -or (Remove-PsPasswdOuterQuotes -Value $token).StartsWith('@'))) {
+        if (-not $remoteTarget -and ((Remove-PsPasswdOuterQuotes -Value $token) -match '^(?:[\\/]{2}|@)')) {
             $remoteTarget = $token
             continue
         }
@@ -202,6 +203,8 @@ function Complete-PsPasswd {
         if (-not $newPassword) { $newPassword = $token }
     }
 
+    # A '<name>' placeholder is menu text only: '<' is a redirection, so an empty quoted value is
+    # inserted to fill in.
     switch ($valueContext) {
         'User' {
             $userResults = @(
@@ -210,7 +213,7 @@ function Complete-PsPasswd {
                         @{ Text = '<domain\user>'; ToolTip = 'Remote user name in Domain\User syntax.' }
                     )) {
                     if ([string]::IsNullOrWhiteSpace($currentWord) -or $userHint.Text.StartsWith((Remove-PsPasswdOuterQuotes -Value $currentWord), [System.StringComparison]::OrdinalIgnoreCase)) {
-                        New-PsPasswdCompletionResult -CompletionText $(if ($typedQuote) { ConvertTo-PsPasswdQuotedValue -Value $userHint.Text -Quote $typedQuote } else { $userHint.Text }) -ListItemText $userHint.Text -ResultType 'ParameterValue' -ToolTip $userHint.ToolTip
+                        New-PsPasswdCompletionResult -CompletionText "''" -ListItemText $userHint.Text -ResultType 'ParameterValue' -ToolTip $userHint.ToolTip
                     }
                 }
             )
@@ -219,14 +222,16 @@ function Complete-PsPasswd {
             return @(New-PsPasswdCompletionResult -CompletionText $spanText -ResultType 'ParameterValue' -ToolTip 'Remote user name.')
         }
         'Password' {
-            return @(New-PsPasswdCompletionResult -CompletionText $(if ([string]::IsNullOrWhiteSpace($currentWord)) { '<password>' } else { $spanText }) -ResultType 'ParameterValue' -ToolTip 'Remote password value.')
+            # A password is never offered, inserted or echoed, typed or not; $null is a handled
+            # answer with no completions, so PowerShell's file fallback does not run either.
+            return $null
         }
     }
 
-    # The NewPassword slot and the filled form are settled before any host-file branch, so a
-    # password that starts with '@' is echoed whole and never replaced by a filename.
+    # The NewPassword slot is settled before any host-file branch, so a password that starts
+    # with '@' is never replaced by a filename. Like -p it returns $null, typed or not.
     if ($account -and -not $newPassword) {
-        return @(New-PsPasswdCompletionResult -CompletionText $(if ([string]::IsNullOrWhiteSpace($currentWord)) { '<new-password>' } else { $spanText }) -ResultType 'ParameterValue' -ToolTip 'New password. Completion intentionally does not enumerate or transform secrets.')
+        return $null
     }
 
     # pspasswd [\\computer|@file] [-u Username [-p Password]] <Account> [NewPassword]: nothing follows NewPassword.
@@ -246,7 +251,11 @@ function Complete-PsPasswd {
     if (-not $remoteTarget) {
         foreach ($target in @('\\<computer>', '\\localhost', '\\*', '@file')) {
             if ([string]::IsNullOrWhiteSpace($currentWord) -or $target.StartsWith((Remove-PsPasswdOuterQuotes -Value $currentWord), [System.StringComparison]::OrdinalIgnoreCase)) {
-                [void]$results.Add((New-PsPasswdCompletionResult -CompletionText $(if ($typedQuote) { ConvertTo-PsPasswdQuotedValue -Value $target -Quote $typedQuote } else { $target }) -ListItemText $target -ResultType 'ParameterValue' -ToolTip 'Remote target placeholder for local-account password changes.'))
+                # Metasyntax stays the menu label: '\\<computer>' inserts the '\\' to type the name
+                # after, and a bare '@file' would be a splat, so the quoted start of a local @file
+                # path is inserted, which a second Tab completes.
+                $targetText = switch ($target) { '\\<computer>' { '\\' } '@file' { "'@.\'" } default { $target } }
+                [void]$results.Add((New-PsPasswdCompletionResult -CompletionText $(if ($typedQuote -and $target -ne '@file') { ConvertTo-PsPasswdQuotedValue -Value $targetText -Quote $typedQuote } else { $targetText }) -ListItemText $target -ResultType 'ParameterValue' -ToolTip 'Remote target placeholder for local-account password changes.'))
             }
         }
     }
@@ -269,7 +278,8 @@ function Complete-PsPasswd {
     if (-not $account) {
         foreach ($hint in @('<account>', '<domain\account>', 'Administrator', 'CONTOSO\User')) {
             if ([string]::IsNullOrWhiteSpace($currentWord) -or $hint.StartsWith((Remove-PsPasswdOuterQuotes -Value $currentWord), [System.StringComparison]::OrdinalIgnoreCase)) {
-                [void]$results.Add((New-PsPasswdCompletionResult -CompletionText $(if ($typedQuote) { ConvertTo-PsPasswdQuotedValue -Value $hint -Quote $typedQuote } else { $hint }) -ListItemText $hint -ResultType 'ParameterValue' -ToolTip 'Local account or domain account placeholder.'))
+                $hintText = if ($hint.StartsWith('<')) { "''" } elseif ($typedQuote) { ConvertTo-PsPasswdQuotedValue -Value $hint -Quote $typedQuote } else { $hint }
+                [void]$results.Add((New-PsPasswdCompletionResult -CompletionText $hintText -ListItemText $hint -ResultType 'ParameterValue' -ToolTip 'Local account or domain account placeholder.'))
             }
         }
     }
@@ -280,5 +290,13 @@ function Complete-PsPasswd {
 
 Register-ArgumentCompleter -Native -CommandName @('pspasswd', 'pspasswd.exe') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    Complete-PsPasswd -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition
+    $results = @(Complete-PsPasswd -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition)
+    # An empty answer hands the word to PowerShell's file completion, which enumerates a UNC word
+    # (\\host\share or //host/share, bare or FileSystem::-qualified) on the network; $null is a
+    # handled answer that stops it.
+    if ($results.Count -eq 0 -and [string]$wordToComplete -match '^[''"]?@?((Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+        return $null
+    }
+
+    $results
 }
