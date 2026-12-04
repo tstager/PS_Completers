@@ -12,7 +12,7 @@ function Get-FalseCompletionOptions {
     $fallbackOptions = @('--help', '--version')
     $commandCandidates = @('false.exe', 'false')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction SilentlyContinue
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
