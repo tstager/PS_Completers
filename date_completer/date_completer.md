@@ -66,6 +66,8 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 ## How completion works
 
 - Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
+- Help is read only from a resolved `date` application, never from a function, alias or script of the same name.
+- Only a local file system directory is enumerated. On Windows a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server/share`, `/\server` or the backtick-escaped `` `\\server\share ``), a mapped network drive or another provider is echoed back whole, the text right of the cursor included, so neither the completer nor PowerShell's own file completion touches it and accepting the echo leaves the line unchanged. On Linux and macOS two leading slashes are not read as UNC, so `//usr` is treated as the path `/usr`.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
 - Only the option column at the head of a help line is harvested, and candidates matching `^-\d` are rejected, so the timezone offsets that `date --help` prints inside its examples (`-04`, `-0400`, `-0600`) are never mistaken for options.
 - Value-bearing options complete their documented values in the separate form (`--opt value`), the attached form (`--opt=value`) and for a partially typed value. Path-valued options use the script's own path completion, and each result keeps its own `ProviderContainer`/`ProviderItem` type. See the table below.
@@ -84,7 +86,7 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - `-f`, `--file`, `-r`, `--reference`: filesystem paths
 - `-I`, `--iso-8601`: `date`, `hours`, `minutes`, `seconds`, `ns` (attached form only: `-Idate`, `--iso-8601=date`)
 - `--rfc-3339`: `date`, `seconds`, `ns`
-- `-s`, `--set`: `<string>`
+- `-s`, `--set`: `<string>` as the menu label; accepting it inserts the quoted example `'12:00'`, never the placeholder
 - `+FORMAT`: the 46 interpreted sequences from `%%` through `%Z`, including `%:z`, `%::z` and `%:::z`
 
 ## Representative validation scenarios
