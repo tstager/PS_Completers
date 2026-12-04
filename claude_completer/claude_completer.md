@@ -149,6 +149,9 @@ All global flags from the CLI surface are offered at the root command only. Comm
 | `plugin marketplace add <source>` | `<source>` placeholder |
 | `plugin marketplace remove/update <name>` | `<name>` placeholder |
 
+A positional placeholder is menu text only: accepting it in an empty slot
+inserts `''` to fill in, because `<` would parse as a redirection.
+
 Each positional slot is offered once. Only the variadic `[args...]` of
 `mcp add` repeats its placeholder, so `claude install stable ` and
 `claude attach abc ` offer options only.

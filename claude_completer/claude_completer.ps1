@@ -371,6 +371,7 @@ function Initialize-ClaudeCompleterData {
     }
 
     # Placeholder values for free-form positional slots.
+    # Menu text only: '<' is a redirection, so an empty positional slot inserts '' to fill in.
     $script:ClaudePositionalPlaceholders = @{
         'attach'                        = @('<id>')
         'install'                       = @('<target>')
@@ -1264,8 +1265,8 @@ function Complete-ClaudeNative {
         }
 
         $placeholder = Get-ClaudePositionalPlaceholder -ContextKey $l3k -PositionIndex $positionalCount
-        if ($placeholder -and $placeholder -like ([System.Management.Automation.WildcardPattern]::Escape($WordToComplete) + '*')) {
-            New-ClaudeCompletion $placeholder -Tooltip "Positional value for $l3k"
+        if ($placeholder -and [string]::IsNullOrEmpty($WordToComplete)) {
+            New-ClaudeCompletion "''" -ListItemText $placeholder -Tooltip "Positional value for $l3k"
             $emitted = $true
         }
 
@@ -1292,8 +1293,8 @@ function Complete-ClaudeNative {
             }
         }
         $placeholder = Get-ClaudePositionalPlaceholder -ContextKey $posKey -PositionIndex $positionalCount
-        if ($placeholder -and $placeholder -like ([System.Management.Automation.WildcardPattern]::Escape($WordToComplete) + '*')) {
-            New-ClaudeCompletion $placeholder -Tooltip "Positional value for $posKey"
+        if ($placeholder -and [string]::IsNullOrEmpty($WordToComplete)) {
+            New-ClaudeCompletion "''" -ListItemText $placeholder -Tooltip "Positional value for $posKey"
             $emitted = $true
         }
         if ([string]::IsNullOrEmpty($WordToComplete)) {
@@ -1333,8 +1334,8 @@ function Complete-ClaudeNative {
             $emitted = $true
         }
         $placeholder = Get-ClaudePositionalPlaceholder -ContextKey $sub -PositionIndex $positionalCount
-        if ($placeholder -and $placeholder -like ([System.Management.Automation.WildcardPattern]::Escape($WordToComplete) + '*')) {
-            New-ClaudeCompletion $placeholder -Tooltip "Positional value for $sub"
+        if ($placeholder -and [string]::IsNullOrEmpty($WordToComplete)) {
+            New-ClaudeCompletion "''" -ListItemText $placeholder -Tooltip "Positional value for $sub"
             $emitted = $true
         }
 
