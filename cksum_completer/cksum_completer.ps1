@@ -103,7 +103,7 @@ function Get-CksumCompletionCatalog {
     $source = if ($null -ne $cached -and $cached.SearchPath -ceq $searchPath) {
         $cached.Source
     } else {
-        $command = Get-Command -Name 'cksum.exe', 'cksum' -ErrorAction Ignore | Select-Object -First 1
+        $command = Get-Command -Name 'cksum.exe', 'cksum' -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -ne $command) { [string]$command.Source } else { '' }
     }
     $writeTime = if ($source -and [System.IO.File]::Exists($source)) { [System.IO.File]::GetLastWriteTimeUtc($source) } else { [datetime]::MinValue }
