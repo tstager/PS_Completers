@@ -139,7 +139,7 @@
         @{
             Path    = 'claude_completer/claude_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:F6DCAE99C1A60A57D6A85271DFEA4C0D7DB5536773FE4ACFD95499FB5B5FE492'
+            Hash    = 'SHA256:4783F39256BBB0A7D8AA89271020A1E7AD934AFF18C68ED78CEF5899E7CA10AA'
             Targets = @(
                 @{ CommandName = 'claude'; Native = $true }
                 @{ CommandName = 'claude.exe'; Native = $true }
@@ -1541,7 +1541,7 @@
         @{
             Path    = 'wslconfig_completer/wslconfig_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:02B73271379CC08A1DC843D7DB5D1F213BEF40BF14023467B88BC77E240DB1D1'
+            Hash    = 'SHA256:F5EDDB4BBAC16AEA88DAA4DCBEC5DFCDE126B89B5F9D02609B73CC4ACBDB8C13'
             Targets = @(
                 @{ CommandName = 'wslconfig'; Native = $true }
                 @{ CommandName = 'wslconfig.exe'; Native = $true }
