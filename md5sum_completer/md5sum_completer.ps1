@@ -12,7 +12,7 @@ function Get-Md5sumCompletionOptions {
     $fallbackOptions = @('-b', '--binary', '-c', '--check', '--tag', '-t', '--text', '-z', '--zero', '--status', '--quiet', '--strict', '--ignore-missing', '--warn', '-h', '--help', '-V', '--version')
     $commandCandidates = @('md5sum.exe', 'md5sum')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -144,8 +144,66 @@ function Get-Md5sumCurrentToken {
     ''
 }
 
+function Get-Md5sumWordTail {
+    # The text of the word under the cursor that lies right of the cursor. PowerShell replaces
+    # the whole word with the accepted result, so an echo of the typed word carries it too.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -lt $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-Md5sumLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-Md5sumPathCompletions {
-    param([string]$InputPath)
+    param(
+        [string]$InputPath,
+        [string]$Tail = ''
+    )
 
     $cleanInput = ConvertFrom-Md5sumTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
@@ -155,6 +213,18 @@ function Get-Md5sumPathCompletions {
     $directoryText = $cleanInput.Substring(0, $separatorIndex + 1)
     $leaf = $cleanInput.Substring($separatorIndex + 1)
     $parent = if ($directoryText) { $directoryText } else { '.' }
+
+    # Only a local file system directory is looked up. Anything else echoes the whole typed word
+    # (Tail is the text right of the cursor, which PowerShell replaces too), so PowerShell's own
+    # file completion does not retry the same location.
+    if (-not (Test-Md5sumLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        $typedWord = $InputPath + $Tail
+        return New-Md5sumCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -236,6 +306,7 @@ function Complete-Md5sum {
     )
 
     $currentWord = Get-Md5sumCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $tail = Get-Md5sumWordTail -CommandAst $commandAst -CursorPosition $cursorPosition
 
     # A settled '--' ends option parsing (md5sum has no option that takes a value): every
     # later word is a FILE, so a dash-leading word completes as a path.
@@ -275,7 +346,7 @@ function Complete-Md5sum {
         )
     }
 
-    Get-Md5sumPathCompletions -InputPath $currentWord
+    Get-Md5sumPathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'md5sum', 'md5sum.exe' -ScriptBlock {

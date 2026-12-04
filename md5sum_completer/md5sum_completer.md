@@ -50,7 +50,8 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - In an unquoted comma list such as `md5sum comma,n` PowerShell replaces only the segment under the cursor (text right of the cursor included) and passes the whole list to md5sum as one argument. The completer matches the list as typed up to the cursor and inserts only the rest of a matching name for that segment (`name.txt`, giving `comma,name.txt`) when that rest stays one bare segment; otherwise it keeps the segment unchanged. This holds wherever the cursor sits in the list (`comma,n^ame.txt`, `com^ma,x`). Quote the name (`'comma,n`) to complete it as a whole.
 - A settled `--` ends option parsing: later words complete only as files, and a dash-leading file is offered as `.\-name`.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
-- The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
+- Only a local file system directory is enumerated: a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server`, `//server/share` or `/\server\share`), a mapped network drive or another provider is echoed back as typed, so neither the completer nor PowerShell's own file completion touches it. The echo is the whole word, text right of the cursor included, because PowerShell replaces all of it.
+- Help is read only from an installed `md5sum` application, so a `md5sum.ps1` script, function or alias of that name is never run on Tab. The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Representative validation scenarios
 
