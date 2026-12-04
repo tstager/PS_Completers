@@ -42,7 +42,7 @@ function Resolve-RuCommandName {
         return $script:RuCompletionCatalog.CommandName
     }
 
-    $command = Get-Command -Name ru.exe, ru -ErrorAction SilentlyContinue | Select-Object -First 1
+    $command = Get-Command -Name ru.exe, ru -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($command) {
         $script:RuCompletionCatalog.CommandName = if ($command.Source) { $command.Source } else { $command.Name }
     }
