@@ -40,6 +40,11 @@ function New-PiCompletionResult {
         $ToolTip = $ListItemText
     }
 
+    # A '<name>' placeholder is menu text only: '<' is a redirection, so it inserts an empty
+    # quoted value to fill in, or just the option prefix typed before it.
+    if ($CompletionText -match '^(?<lead>[^<>]*)<[^<>]+>$') {
+        $CompletionText = if ($Matches.lead) { $Matches.lead } else { "''" }
+    }
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
         $ListItemText,
@@ -2248,8 +2253,9 @@ function Complete-Pi {
                 [void]$results.Add($option)
             }
 
-            # A bare '@' does not parse, so the hint is a placeholder to type over.
-            [void]$results.Add((New-PiCompletionResult -CompletionText '@<file>' -ToolTip 'Prefix a file path with @ to include it in the message'))
+            # A bare '@' does not parse, so '@<file>' stays the menu label and the quoted start of a
+            # local @file path is inserted.
+            [void]$results.Add((New-PiCompletionResult -CompletionText "'@./'" -ListItemText '@<file>' -ToolTip 'Prefix a file path with @ to include it in the message'))
         }
 
         $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
