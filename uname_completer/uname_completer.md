@@ -73,6 +73,7 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - Only option declaration rows of the help (an indented line starting with the option spellings) are read, so a note or diagnostic that mentions another option does not add it.
 - A single-dash word made only of known short flags (`-sn`) is treated as a getopt cluster and completed by appending each remaining short flag.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
+- Help is read only from a resolved `uname` application, never from a function, alias or script of the same name.
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Representative validation scenarios
