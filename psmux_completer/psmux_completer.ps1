@@ -275,7 +275,9 @@ function Get-PsmuxStyleCompletion {
     foreach ($candidate in $candidates) {
         if ($candidate -like ([System.Management.Automation.WildcardPattern]::Escape($segment) + '*')) {
             $text = $prefix + $candidate
-            if ($quoted) { $text = '"' + $text + '"' }
+            # A '#' that starts the word or follows a comma (#RRGGBB, bold,#RRGGBB) starts a PowerShell
+            # comment, so such a value is inserted quoted.
+            if ($quoted) { $text = '"' + $text + '"' } elseif ($text -match '(^|,)#') { $text = "'" + $text + "'" }
             New-PsmuxCompletionResult -CompletionText $text -ListItemText $candidate -ToolTip 'Style: fg=colour,bg=colour,bold,dim,underscore,italics,reverse.'
         }
     }
@@ -291,7 +293,8 @@ function Get-PsmuxTargetSuggestions {
 }
 
 function Get-PsmuxSessionSuggestions {
-    $command = Get-Command -Name psmux.exe, psmux -ErrorAction Ignore | Select-Object -First 1
+    # Only a native application qualifies: a psmux.ps1, function or alias of that name never runs on Tab.
+    $command = Get-Command -Name psmux.exe, psmux -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if (-not $command) {
         return @()
     }
@@ -521,6 +524,20 @@ function Test-PsmuxLocalPath {
     [System.IO.DriveInfo]::new($resolved.Substring(0, 1)).DriveType -ne [System.IO.DriveType]::Network
 }
 
+function Test-PsmuxNonlocalWord {
+    # True when a typed word names a path outside the local filesystem: UNC in either spelling,
+    # or a folder on a mapped network drive or another provider. Nothing is touched.
+    param([string]$Word)
+
+    $value = ConvertFrom-PsmuxTypedWord -Value $Word
+    if ($value -match '^[\\/]{2}') {
+        return $true
+    }
+
+    $separatorIndex = $value.LastIndexOfAny([char[]]@('\', '/'))
+    $separatorIndex -ge 0 -and -not (Test-PsmuxLocalPath -Path $value.Substring(0, $separatorIndex + 1))
+}
+
 function Get-PsmuxPathCompletions {
     param(
         [string]$InputPath,
@@ -562,7 +579,9 @@ function Get-PsmuxPathCompletions {
     }
 
     if ($results.Count -eq 0) {
-        [void]$results.Add((New-PsmuxCompletionResult -CompletionText '<path>' -ToolTip 'Filesystem path.'))
+        foreach ($item in @(Get-PsmuxLiteralCompletions -Values @('<path>') -CurrentWord $InputPath -ToolTip 'Filesystem path.')) {
+            [void]$results.Add($item)
+        }
     }
 
     @($results.ToArray())
@@ -677,18 +696,20 @@ function Get-PsmuxOptionValueCompletions {
     switch ($ValueKind) {
         'Path'          { return @(Get-PsmuxPathCompletions -InputPath $CurrentWord -SpanText $SpanText) }
         'SessionName' {
+            # <session-name> and the @1 window ids are inserted quoted: a bare '<' is redirection
+            # and a bare '@1' splats $1.
             $names = @(Get-PsmuxSessionSuggestions) + @('<session-name>')
-            return @($names | Sort-Object -Unique | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Session name.' })
+            return @(Get-PsmuxLiteralCompletions -Values ($names | Sort-Object -Unique) -CurrentWord $CurrentWord -ToolTip 'Session name.')
         }
         'SessionTarget' {
             $names = @(Get-PsmuxSessionSuggestions) + @('<session-name>')
-            return @($names | Sort-Object -Unique | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Target session.' })
+            return @(Get-PsmuxLiteralCompletions -Values ($names | Sort-Object -Unique) -CurrentWord $CurrentWord -ToolTip 'Target session.')
         }
-        'ClientTarget'  { return @('<client>') | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Client tty path or %id.' } }
+        'ClientTarget'  { return @(Get-PsmuxLiteralCompletions -Values @('<client>') -CurrentWord $CurrentWord -ToolTip 'Client tty path or %id.') }
         'KeyTable'      { return @('prefix', 'root', 'copy-mode', 'copy-mode-vi') | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Key table.' } }
-        'WindowName'    { return @('<window-name>') | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Window name.' } }
+        'WindowName'    { return @(Get-PsmuxLiteralCompletions -Values @('<window-name>') -CurrentWord $CurrentWord -ToolTip 'Window name.') }
         'PaneTarget'    { return @('%1', '%2', ':1.0', ':2.1') | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Target pane.' } }
-        'Target'        { return (Get-PsmuxTargetSuggestions | Sort-Object -Unique | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Session/window/pane target.' }) }
+        'Target'        { return @(Get-PsmuxLiteralCompletions -Values (Get-PsmuxTargetSuggestions | Sort-Object -Unique) -CurrentWord $CurrentWord -ToolTip 'Session/window/pane target.') }
         'Index'         { return @('0','1','2','3','4','5','6','7','8','9') | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Window index.' } }
         'Percent'       { return @('25','33','50','66','75') | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Percentage.' } }
         'Count'         { return @('1','2','5','10') | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Resize count.' } }
@@ -757,7 +778,9 @@ function Get-PsmuxCommandTailCompletion {
     }
 
     if ($suggestions.Count -eq 0) {
-        [void]$suggestions.Add((New-PsmuxCompletionResult -CompletionText '<command>' -ToolTip 'Shell command or executable.'))
+        foreach ($item in @(Get-PsmuxLiteralCompletions -Values @('<command>') -CurrentWord $CurrentWord -ToolTip 'Shell command or executable.')) {
+            [void]$suggestions.Add($item)
+        }
     }
 
     @($suggestions.ToArray())
@@ -784,15 +807,15 @@ function Get-PsmuxPositionalCompletions {
     $kind = $spec.Positionals[$positionIndex]
     switch ($kind) {
         'SessionName'   { return Get-PsmuxOptionValueCompletions -ValueKind 'SessionName' -CurrentWord $CurrentWord -Positionals $Positionals }
-        'WindowName'    { return @('<window-name>') | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Window name.' } }
+        'WindowName'    { return @(Get-PsmuxLiteralCompletions -Values @('<window-name>') -CurrentWord $CurrentWord -ToolTip 'Window name.') }
         'Path'          { return @(Get-PsmuxPathCompletions -InputPath $CurrentWord -SpanText $SpanText) }
         'Layout'       { return Get-PsmuxLayoutSuggestions | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Layout preset.' } }
         'EnvName'       { return Get-PsmuxEnvVarSuggestions | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Environment variable.' } }
-        'EnvValue'      { return @('<value>') | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Environment variable value.' } }
+        'EnvValue'      { return @(Get-PsmuxLiteralCompletions -Values @('<value>') -CurrentWord $CurrentWord -ToolTip 'Environment variable value.') }
         'Keys'          { return Get-PsmuxKeySuggestions | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Key name.' } }
         'HookName'      { return Get-PsmuxHookSuggestions | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Hook event.' } }
         'ChannelName'   { return @('build', 'deploy', 'sync') | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Wait/signal channel.' } }
-        'Query'         { return @('<query>') | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Search string.' } }
+        'Query'         { return @(Get-PsmuxLiteralCompletions -Values @('<query>') -CurrentWord $CurrentWord -ToolTip 'Search string.') }
         'HelpTopic'     { return Get-PsmuxRootSubcommands | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'psmux command topic.' } }
         'FormatOrMessage' { return @(Get-PsmuxLiteralCompletions -Values @(Get-PsmuxFormatSuggestionList) -CurrentWord $CurrentWord -ToolTip 'Message or format expression.') }
         'CommandTail'   { return @(Get-PsmuxCommandTailCompletion -CurrentWord $CurrentWord) }
@@ -824,9 +847,7 @@ function Get-PsmuxPositionalCompletions {
                 'status-justify' { return @('left','centre','right') | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Status alignment.' } }
                 'prefix'         { return @('C-b','C-a') | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object { New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Prefix key.' } }
                 default {
-                    return @('<value>') | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*') } | ForEach-Object {
-                        New-PsmuxCompletionResult -CompletionText $_ -ToolTip 'Option value.'
-                    }
+                    return @(Get-PsmuxLiteralCompletions -Values @('<value>') -CurrentWord $CurrentWord -ToolTip 'Option value.')
                 }
             }
         }
@@ -852,39 +873,14 @@ function Get-PsmuxOptionCompletions {
     }
 }
 
-function Complete-Psmux {
+function Get-PsmuxSlotCompletions {
     param(
-        [string]$WordToComplete,
-        [System.Management.Automation.Language.CommandAst]$CommandAst,
-        [int]$CursorPosition
+        [object]$Context,
+        [string]$CurrentWord,
+        [string]$SpanText
     )
 
-    # The active word is the typed text of the innermost element under the cursor (the span the
-    # engine replaces, so 'fg=red,b' is 'b'), cut at the cursor: text right of the caret does not
-    # filter, and a quoted word keeps the user's own quote. SpanText is that whole element, or the
-    # element that starts at the cursor (where PowerShell inserts instead of replacing).
-    $currentWord = ''
-    $spanText = ''
-    $wordNodes = @($CommandAst.FindAll({
-        param($node)
-        $node -isnot [System.Management.Automation.Language.CommandAst] -and
-            $node -isnot [System.Management.Automation.Language.ArrayLiteralAst] -and
-            $node -isnot [System.Management.Automation.Language.ErrorExpressionAst] -and
-            $node.Extent.StartOffset -le $CursorPosition -and $CursorPosition -le $node.Extent.EndOffset -and
-            $node.Extent.EndOffset -gt $node.Extent.StartOffset
-    }, $true))
-    $activeNodes = @($wordNodes | Where-Object { $_.Extent.StartOffset -lt $CursorPosition })
-    if ($activeNodes.Count -gt 0) {
-        $extent = $activeNodes[-1].Extent
-        $currentWord = $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
-        $spanText = $extent.Text
-    } elseif ($wordNodes.Count -gt 0) {
-        $spanText = $wordNodes[-1].Extent.Text
-    }
-
-    $tokensBeforeCurrent = @(Get-PsmuxArgumentTokens -CommandAst $CommandAst -CursorPosition $CursorPosition)
-    $context = Get-PsmuxActiveContext -TokensBeforeCurrent $tokensBeforeCurrent
-
+    # Candidates for the slot the cursor is in.
     if ($context.AfterDoubleDash) {
         return @(Get-PsmuxCommandTailCompletion -CurrentWord $currentWord)
     }
@@ -932,6 +928,51 @@ function Complete-Psmux {
     }
 
     @($results.ToArray())
+}
+
+function Complete-Psmux {
+    param(
+        [string]$WordToComplete,
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    # The active word is the typed text of the innermost element under the cursor (the span the
+    # engine replaces, so 'fg=red,b' is 'b'), cut at the cursor: text right of the caret does not
+    # filter, and a quoted word keeps the user's own quote. SpanText is that whole element, or the
+    # element that starts at the cursor (where PowerShell inserts instead of replacing).
+    $currentWord = ''
+    $spanText = ''
+    $wordNodes = @($CommandAst.FindAll({
+        param($node)
+        $node -isnot [System.Management.Automation.Language.CommandAst] -and
+            $node -isnot [System.Management.Automation.Language.ArrayLiteralAst] -and
+            $node -isnot [System.Management.Automation.Language.ErrorExpressionAst] -and
+            $node.Extent.StartOffset -le $CursorPosition -and $CursorPosition -le $node.Extent.EndOffset -and
+            $node.Extent.EndOffset -gt $node.Extent.StartOffset
+    }, $true))
+    $activeNodes = @($wordNodes | Where-Object { $_.Extent.StartOffset -lt $CursorPosition })
+    if ($activeNodes.Count -gt 0) {
+        $extent = $activeNodes[-1].Extent
+        $currentWord = $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
+        $spanText = $extent.Text
+    } elseif ($wordNodes.Count -gt 0) {
+        $spanText = $wordNodes[-1].Extent.Text
+    }
+
+    $tokensBeforeCurrent = @(Get-PsmuxArgumentTokens -CommandAst $CommandAst -CursorPosition $CursorPosition)
+    $context = Get-PsmuxActiveContext -TokensBeforeCurrent $tokensBeforeCurrent
+
+    $results = @(Get-PsmuxSlotCompletions -Context $context -CurrentWord $currentWord -SpanText $spanText)
+
+    # A typed word that names a share, a mapped network drive or another provider matches no
+    # candidate in a free-text slot. $null is a handled no-result, so PowerShell's own file
+    # completion does not retry the word and enumerate that location.
+    if (@($results | Where-Object { $null -ne $_ }).Count -eq 0 -and ((Test-PsmuxNonlocalWord -Word $currentWord) -or (Test-PsmuxNonlocalWord -Word $spanText))) {
+        return $null
+    }
+
+    $results
 }
 
 Register-ArgumentCompleter -Native -CommandName @('psmux', 'psmux.exe') -ScriptBlock {
