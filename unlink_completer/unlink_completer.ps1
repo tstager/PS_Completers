@@ -12,7 +12,7 @@ function Get-UnlinkCompletionOptions {
     $fallbackOptions = @('--help', '--version')
     $commandCandidates = @('unlink.exe', 'unlink')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -30,7 +30,15 @@ function Get-UnlinkCompletionOptions {
         $options = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $descriptions = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
         foreach ($line in ([regex]::Split($helpOutput, '\r?\n'))) {
-            foreach ($match in [regex]::Matches($line, '(?<!\S)(--?[A-Za-z0-9][A-Za-z0-9-]*)(?=(\s|,|=|\[|$))')) {
+            # Only option rows (indented, starting with a dash) declare options, and only in
+            # their declaration column, before the two-space gap that opens the description.
+            # Prose such as "Note: --old is no longer accepted." is never harvested.
+            if ($line -notmatch '^\s+-') {
+                continue
+            }
+
+            $declaration = ($line.Trim() -split '\s{2,}', 2)[0]
+            foreach ($match in [regex]::Matches($declaration, '(?<!\S)(--?[A-Za-z0-9][A-Za-z0-9-]*)(?=(\s|,|=|\[|$))')) {
                 $rawOption = $match.Groups[1].Value
                 $normalized = $rawOption.Trim()
                 if ($normalized.StartsWith('--')) {
@@ -87,17 +95,35 @@ function New-UnlinkCompletionResult {
 function ConvertFrom-UnlinkTypedWord {
     # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
     # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes,
-    # even when the word is an unterminated quote running to the cursor.
+    # even when the word is an unterminated quote running to the cursor. A bare word is
+    # decoded the same way (backtick escapes such as 'a` b') when the tokenizer reads all of
+    # it as one string; otherwise it is kept as typed.
     param([string]$Value)
-
-    if ($Value -notmatch '^[''"\u2018-\u201E]') {
-        return $Value
-    }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
-    $tokens[0].Value
+    if ($Value -match '^[''"\u2018-\u201E]') {
+        return $tokens[0].Value
+    }
+
+    if ($tokens[0] -is [System.Management.Automation.Language.StringToken] -and $tokens[0].Extent.EndOffset -eq $Value.Length) {
+        return $tokens[0].Value
+    }
+
+    $Value
+}
+
+function Get-UnlinkElementValue {
+    # The argument a settled element passes to unlink: the decoded value of a quoted or
+    # escaped constant, otherwise the element text as typed.
+    param([System.Management.Automation.Language.Ast]$Element)
+
+    if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $Element.Value
+    }
+
+    $Element.Extent.Text
 }
 
 function ConvertTo-UnlinkQuotedValue {
@@ -149,11 +175,60 @@ function Get-UnlinkCurrentToken {
     $Fallback
 }
 
+function Test-UnlinkLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-UnlinkPathCompletions {
-    param([string]$InputPath)
+    # InputPath is the word cut at the cursor; WholeWord is the whole element, which the
+    # engine replaces.
+    param(
+        [string]$InputPath,
+        [string]$WholeWord
+    )
 
     $cleanInput = ConvertFrom-UnlinkTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
+
+    # A UNC path in any spelling (\\host, //host, /\host\share), a bare host included, gets the
+    # whole typed word back before Split-Path sees it (Split-Path turns //host into \), so
+    # neither this completer nor PowerShell's own file completion reaches the share.
+    if ($cleanInput -match '^[\\/]{2}') {
+        return New-UnlinkCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
+    }
 
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
         $parent = '.'
@@ -168,6 +243,16 @@ function Get-UnlinkPathCompletions {
         }
 
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-UnlinkLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($WholeWord)) {
+            return @()
+        }
+
+        return New-UnlinkCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
@@ -229,21 +314,68 @@ function Complete-Unlink {
         Get-UnlinkCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -Fallback $wordToComplete
     }
 
-    if ([string]::IsNullOrEmpty($currentWord)) {
-        return @()
+    # Settled words are the elements that end before the cursor, read by literal value. A
+    # settled '--' ends option parsing; every other non-option word is the FILE operand.
+    $terminated = $false
+    $operandCount = 0
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $cursorPosition) {
+            break
+        }
+
+        $value = Get-UnlinkElementValue -Element $element
+        if (-not $terminated -and $value -ceq '--') {
+            $terminated = $true
+        } elseif ($terminated -or -not $value.StartsWith('-') -or $value -eq '-') {
+            $operandCount++
+        }
     }
 
-    if ($currentWord.StartsWith('-')) {
-        return @(
+    # unlink reads options on either side of its FILE operand, so option names stay offered
+    # until a settled '--'.
+    if (-not $terminated -and $currentWord.StartsWith('-')) {
+        $optionResults = @(
             foreach ($option in Get-UnlinkCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
                     New-UnlinkCompletionResult -CompletionText $option -ListItemText $option -ResultType 'ParameterName' -ToolTip (Get-UnlinkOptionDescription -Option $option)
                 }
             }
         )
+
+        if ($optionResults.Count -gt 0 -or $operandCount -eq 0) {
+            return $optionResults
+        }
     }
 
-    Get-UnlinkPathCompletions -InputPath $currentWord
+    # The engine replaces the whole word under the cursor, so an echo is the whole word.
+    $typedWord = $currentWord
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $element.Extent.EndOffset) {
+            $typedWord = $element.Extent.Text
+        }
+    }
+
+    if ($operandCount -ge 1) {
+        # unlink takes exactly one FILE: keep a typed word as it is, offer nothing new.
+        if ([string]::IsNullOrEmpty($currentWord)) {
+            # PowerShell 7.7+ reads a null result as "no completions" and skips its filename
+            # fallback; older versions cannot be stopped at an empty position without
+            # inserting text there.
+            if ($PSVersionTable.PSVersion -ge [version]'7.7') {
+                return $null
+            }
+
+            return @()
+        }
+
+        return @(New-UnlinkCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip 'unlink takes exactly one FILE operand.')
+    }
+
+    if ([string]::IsNullOrEmpty($currentWord)) {
+        return @()
+    }
+
+    Get-UnlinkPathCompletions -InputPath $currentWord -WholeWord $typedWord
 }
 
 Register-ArgumentCompleter -Native -CommandName 'unlink', 'unlink.exe' -ScriptBlock {

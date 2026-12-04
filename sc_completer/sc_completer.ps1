@@ -64,7 +64,7 @@ function Resolve-ScCommandName {
         return $script:ScCompletionCatalog.CommandName
     }
 
-    $command = Get-Command -Name 'sc.exe', 'sc' -ErrorAction Ignore | Select-Object -First 1
+    $command = Get-Command -Name 'sc.exe', 'sc' -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($command) {
         $script:ScCompletionCatalog.CommandName = if ($command.Source) { $command.Source } else { $command.Name }
     }
@@ -538,8 +538,7 @@ function Get-ScStringValueCompletions {
         [string[]]$Values,
         [string]$CurrentWord,
         [string]$ToolTip,
-        [string]$Prefix = '',
-        [bool]$QuoteWhitespace = $false
+        [string]$Prefix = ''
     )
 
     # The parser closes an open string, so 'sc start "Win' arrives as "Win": strip both
@@ -552,24 +551,15 @@ function Get-ScStringValueCompletions {
             $matchPrefix = $matchPrefix.Substring(0, $matchPrefix.Length - 1)
         }
 
-        $matchPrefix = if ($quoteChar -eq [char]39) { $matchPrefix.Replace("''", "'") } else { $matchPrefix.Replace('`"', '"') }
+        $matchPrefix = if ($quoteChar -eq [char]39) { $matchPrefix.Replace("''", "'") } else { $matchPrefix -replace '`(.)', '$1' }
     }
 
+    # Every value is rendered as one literal argument, in the quote the user typed.
+    $typedQuote = if ($CurrentWord -match '^[''"\u2018-\u201E]') { $CurrentWord.Substring(0, 1) } else { '' }
     $results = @()
     foreach ($value in ($Values | Sort-Object -Unique)) {
         if (Test-ScStartsWith -Value $value -Prefix $matchPrefix) {
-            $completionText = $value
-            if ($QuoteWhitespace -and ($value -match '\s' -or $CurrentWord -match '^[''"\u2018-\u201E]')) {
-                $quoteCharacter = if ($CurrentWord -match '^["\u201C-\u201E]') { '"' } else { "'" }
-                $escapedValue = if ($quoteCharacter -eq "'") {
-                    $value -replace "'", "''"
-                } else {
-                    $value -replace '"', '`"'
-                }
-
-                $completionText = '{0}{1}{0}' -f $quoteCharacter, $escapedValue
-            }
-
+            $completionText = ConvertTo-ScQuotedValue -Value $value -QuoteChar $typedQuote
             $results += New-ScCompletionResult -CompletionText ($Prefix + $completionText) -ListItemText $value -ResultType 'ParameterValue' -ToolTip $ToolTip
         }
     }
@@ -581,14 +571,14 @@ function Get-ScServiceNameCompletions {
     param([string]$CurrentWord)
 
     Update-ScServiceCache
-    Get-ScStringValueCompletions -Values $script:ScServiceCache.ServiceNames -CurrentWord $CurrentWord -ToolTip 'Local service name.' -QuoteWhitespace $true
+    Get-ScStringValueCompletions -Values $script:ScServiceCache.ServiceNames -CurrentWord $CurrentWord -ToolTip 'Local service name.'
 }
 
 function Get-ScDisplayNameCompletions {
     param([string]$CurrentWord)
 
     Update-ScServiceCache
-    Get-ScStringValueCompletions -Values $script:ScServiceCache.DisplayNames -CurrentWord $CurrentWord -ToolTip 'Local service display name.' -QuoteWhitespace $true
+    Get-ScStringValueCompletions -Values $script:ScServiceCache.DisplayNames -CurrentWord $CurrentWord -ToolTip 'Local service display name.'
 }
 
 function Get-ScCombinedNameCompletions {

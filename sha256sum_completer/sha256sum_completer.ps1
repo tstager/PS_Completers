@@ -9,10 +9,10 @@ function Get-Sha256sumCompletionOptions {
         return $cache.Value
     }
 
-    $fallbackOptions = @('-c', '--check', '-w', '--warn', '--status', '--quiet', '--ignore-missing', '--strict', '-z', '--tag', '-t', '--text', '--zero', '-h', '--help', '-V', '--version')
+    $fallbackOptions = @('-b', '--binary', '-c', '--check', '-w', '--warn', '--status', '--quiet', '--ignore-missing', '--strict', '-z', '--tag', '-t', '--text', '--zero', '-h', '--help', '-V', '--version')
     $commandCandidates = @('sha256sum.exe', 'sha256sum')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -86,17 +86,23 @@ function New-Sha256sumCompletionResult {
 }
 
 function ConvertFrom-Sha256sumTypedWord {
-    # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
-    # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes.
+    # The value of a typed word. A word opened with a quote (ASCII or typographic), or a bare
+    # word with backtick escapes (a` b, `/`/host), is read by the PowerShell tokenizer, which
+    # drops the quotes and undoes the escapes without evaluating anything. A word that does not
+    # read as one string is kept as typed.
     param([string]$Value)
 
-    if ($Value -notmatch '^[''"\u2018-\u201E]') {
+    if ($Value -notmatch '^[''"\u2018-\u201E]' -and -not ($Value.Contains('`') -and $Value -notmatch '^[-\u2013-\u2015]')) {
         return $Value
     }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens[0] -isnot [System.Management.Automation.Language.StringToken]) {
+        return $Value
+    }
+
     $tokens[0].Value
 }
 
@@ -145,11 +151,60 @@ function Get-Sha256sumCurrentToken {
     ''
 }
 
+function Test-Sha256sumLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-Sha256sumPathCompletions {
-    param([string]$InputPath)
+    # InputPath is the word cut at the cursor; WholeWord is the whole element, which the
+    # engine replaces.
+    param(
+        [string]$InputPath,
+        [string]$WholeWord
+    )
 
     $cleanInput = [string](ConvertFrom-Sha256sumTypedWord -Value $InputPath)
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
+
+    # A UNC path in any spelling (\\host, //host, /\host\share), a bare host included, gets the
+    # whole typed word back before the word is split, so neither this completer nor
+    # PowerShell's own file completion reaches the share.
+    if ($cleanInput -match '^[\\/]{2}') {
+        return New-Sha256sumCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
+    }
 
     # The typed directory text (up to the last separator) is kept verbatim, so a typed .\ or ../
     # prefix and the typed separator style survive.
@@ -164,6 +219,16 @@ function Get-Sha256sumPathCompletions {
     $leaf = $cleanInput.Substring($typedDirectory.Length)
     $parent = if ($typedDirectory) { $typedDirectory } else { '.' }
     $separator = if ($separatorIndex -ge 0) { $cleanInput[$separatorIndex] } else { [System.IO.Path]::DirectorySeparatorChar }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-Sha256sumLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($WholeWord)) {
+            return @()
+        }
+
+        return New-Sha256sumCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -205,6 +270,55 @@ function Get-Sha256sumOptionDescription {
     'Option for sha256sum.'
 }
 
+function Test-Sha256sumCheckMode {
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    # True when another word on the line selects verify mode: -c, a short cluster containing c,
+    # or --check and its unambiguous abbreviations (--c, --ch, ...). Words after '--' are files.
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($CursorPosition -ge $element.Extent.StartOffset -and $CursorPosition -le $element.Extent.EndOffset) {
+            continue
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($text -ceq '--') {
+            break
+        }
+
+        if (($text -cmatch '^-[A-Za-z]+$' -and $text.Contains('c')) -or ($text.Length -ge 3 -and '--check'.StartsWith($text, [System.StringComparison]::Ordinal))) {
+            return $true
+        }
+    }
+
+    $false
+}
+
+function Test-Sha256sumTerminated {
+    # True when a committed '--' among the elements strictly left of the cursor word ended
+    # option parsing (sha256sum has no option that takes a value).
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        # Read by the value sha256sum receives: '--', "--" and `-- are the bare spelling.
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($text -ceq '--') {
+            return $true
+        }
+    }
+
+    $false
+}
+
 function Complete-Sha256sum {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'wordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; wordToComplete spans past the cursor and unescapes quotes.')]
     param(
@@ -219,17 +333,21 @@ function Complete-Sha256sum {
         return Get-Sha256sumPathCompletions -InputPath ''
     }
 
-    if ($currentWord.StartsWith('-')) {
+    # After a committed '--' every word is a FILE operand, never an option.
+    if ($currentWord.StartsWith('-') -and -not (Test-Sha256sumTerminated -CommandAst $commandAst -CursorPosition $cursorPosition)) {
+        # Verify mode rejects the hash-output options, so they are not offered there.
+        $excluded = if (Test-Sha256sumCheckMode -CommandAst $commandAst -CursorPosition $cursorPosition) { @('-c', '--check', '--tag', '-z', '--zero', '-b', '--binary', '-t', '--text') } else { @() }
         return @(
             foreach ($option in Get-Sha256sumCompletionOptions) {
-                if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
+                if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal) -and $option -cnotin $excluded) {
                     New-Sha256sumCompletionResult -CompletionText $option -ListItemText $option -ResultType 'ParameterName' -ToolTip (Get-Sha256sumOptionDescription -Option $option)
                 }
             }
         )
     }
 
-    Get-Sha256sumPathCompletions -InputPath $currentWord
+    $wholeWord = @($commandAst.CommandElements | Where-Object { $_.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $_.Extent.EndOffset })[0].Extent.Text
+    Get-Sha256sumPathCompletions -InputPath $currentWord -WholeWord $wholeWord
 }
 
 Register-ArgumentCompleter -Native -CommandName 'sha256sum', 'sha256sum.exe' -ScriptBlock {

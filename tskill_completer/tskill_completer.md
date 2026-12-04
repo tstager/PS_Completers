@@ -58,7 +58,7 @@ It extracts numeric session IDs from the command output and caches them for 20 s
 
 ### Current-token handling
 
-If PowerShell does not provide a usable `wordToComplete`, the script reconstructs the current token from the command line text and cursor position. This lets it distinguish between:
+The arguments are the command's own parsed elements after the command name, so `& tskill` or an earlier statement (`1; tskill`) is never read as a process target. The current token is the element under the cursor cut at the cursor, so `/I<TAB>junk` completes `/ID:`. This lets it distinguish between:
 
 - completing a partially typed token
 - completing after trailing whitespace
@@ -77,7 +77,9 @@ When no positional target has been completed yet, the completer returns:
 - unique process names
 - unique process IDs
 
-Both are returned as `ParameterValue` results.
+Both are returned as `ParameterValue` results. Each name is inserted as one literal argument: a name with whitespace or a PowerShell metacharacter is single-quoted (`'Fixture Worker'`, `'pay$day'`), or kept in the quote the user opened, while the list shows the raw name. A typed quoted or escaped prefix is matched by its value.
+
+Process names and IDs and session IDs belong to the computer they were read on. When `/SERVER:` names another computer (anywhere on the line), no local process, process ID or `/ID:` session value is offered and no local inventory is read: a typed word is kept as it is and an empty slot gets nothing (a null result, which PowerShell 7.7 and later read as "no completions"). The remote server is never queried. `/SERVER:` naming this computer, `localhost` or `.` keeps the local values.
 
 ### `/ID:` completion
 

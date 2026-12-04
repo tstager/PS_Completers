@@ -12,7 +12,7 @@ function Get-NprocCompletionOptions {
     $fallbackOptions = @('-a', '--all', '--ignore', '--help', '--version')
     $commandCandidates = @('nproc.exe', 'nproc')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction SilentlyContinue
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -137,51 +137,42 @@ function Get-NprocCurrentToken {
     $Fallback
 }
 
-function Get-NprocPreviousToken {
+function Get-NprocCommandState {
+    # Walks the arguments that end before the cursor, so text right of the cursor never changes
+    # the slot. A value option consumes the next argument, so `--ignore --` keeps options open.
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
     )
 
-    $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-    if ($elements.Count -le 1) {
-        return $null
+    $pending = $null
+    $endOfOptions = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $word = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($null -ne $pending) {
+            $pending = $null
+        } elseif ($endOfOptions) {
+            continue
+        } elseif ($word -ceq '--') {
+            $endOfOptions = $true
+        } elseif ($word -ceq '--ignore') {
+            $pending = $word
+        }
     }
 
-    if ([string]::IsNullOrEmpty($CurrentWord)) {
-        return $elements[-1]
+    [pscustomobject]@{
+        PendingOption = $pending
+        EndOfOptions  = $endOfOptions
     }
-
-    if ($elements[-1] -eq $CurrentWord) {
-        return $elements[-2]
-    }
-
-    return $elements[-1]
-}
-
-function Get-NprocValueCompletions {
-    param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
-    )
-
-    $previousToken = Get-NprocPreviousToken -commandAst $commandAst -CurrentWord $CurrentWord
-    if ($null -eq $previousToken) {
-        return @()
-    }
-
-    if ($previousToken -eq '--ignore') {
-        return @(
-            New-NprocCompletionResult -CompletionText '<number>' -ListItemText '<number>' -ResultType 'ParameterValue' -ToolTip 'Number of processors to ignore.'
-        )
-    }
-
-    return @()
 }
 
 function Get-NprocOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
+        [string]$PendingOption,
         [string]$CurrentWord
     )
 
@@ -193,14 +184,7 @@ function Get-NprocOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
+        $option = $PendingOption
     }
 
     if ([string]::IsNullOrEmpty($option)) {
@@ -208,8 +192,9 @@ function Get-NprocOptionValueCompletions {
     }
 
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+    # <number> is menu text only; accepting it inserts an editable count.
     $table['--ignore'] = @(
-        @{ Text = '<number>'; Tip = 'Number of processing units to exclude.' }
+        @{ Text = '1'; List = '<number>'; Tip = 'Number of processing units to exclude.' }
     )
     if (-not $table.ContainsKey($option)) {
         return @()
@@ -220,7 +205,7 @@ function Get-NprocOptionValueCompletions {
     @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-NprocCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                New-NprocCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.List -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
@@ -250,18 +235,20 @@ function Complete-Nproc {
         Get-NprocCurrentToken -Line $commandAst.ToString() -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
     }
 
-    $optionValues = @(Get-NprocOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    # nproc takes no operands. An operand slot returns $null, PowerShell's handled "no
+    # completions", so its own file completion never runs on the word (a typed UNC path included).
+    $state = Get-NprocCommandState -CommandAst $commandAst -CursorPosition $cursorPosition
+    if ($state.EndOfOptions) {
+        return $null
+    }
+
+    $optionValues = @(Get-NprocOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
-        $valueCompletions = @(Get-NprocValueCompletions -commandAst $commandAst -CurrentWord $wordToComplete)
-        if ($valueCompletions.Count -gt 0) {
-            return $valueCompletions
-        }
-
-        return @()
+        return $null
     }
 
     if ($currentWord.StartsWith('-')) {
@@ -274,7 +261,7 @@ function Complete-Nproc {
         )
     }
 
-    @()
+    $null
 }
 
 Register-ArgumentCompleter -Native -CommandName 'nproc', 'nproc.exe' -ScriptBlock {

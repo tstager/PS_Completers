@@ -9,7 +9,7 @@
     GUID              = '6b0d8c7e-3a41-4f6a-9d2e-5c1a7f0e9b34'
     Author            = 'Trent Stager'
     Description       = 'Argument completers for native commands, as a CompleterActions completer set.'
-    PowerShellVersion = '7.0'
+    PowerShellVersion = '7.7.0'
     RequiredModules   = @(@{ ModuleName = 'CompleterActions'; ModuleVersion = '3.0.0' })
     FunctionsToExport = @()
     CmdletsToExport   = @()

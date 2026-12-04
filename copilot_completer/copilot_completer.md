@@ -126,7 +126,7 @@ Notable value handling:
 - `--usage-output-file`
   - file completion
 - attached `--option=` on placeholder slots (`--agent=`, `--name=`, `--resume=`, `--allow-tool=` ...)
-  - offers `--option=<placeholder>` rather than echoing the flag; a short-flag cluster such as `-sp` falls back to the option list
+  - offers `--option='<placeholder>'` rather than echoing the flag; a short-flag cluster such as `-sp` falls back to the option list
 - `--attachment`
   - uses file completion
 - `--mode` (`interactive`, `plan`, `autopilot`), `--context` (`default`, `long_context`) and `--auto-tier` (`efficiency`, `balance`, `intelligence`)
@@ -138,12 +138,17 @@ Notable value handling:
 - `config <key> <value>`
   - keys and values from `copilot completion bash` (see above); after `--list` no key is offered, and after `--rm` a value is offered only for list settings
 - `--share[=path]`
-  - supports inline `=` completion and file / directory path suggestions
+  - supports inline `=` completion and file / directory path suggestions; the default-name entry is listed as `.\copilot-session-<id>.md` and inserts the editable `.\copilot-session.md`
 - `--additional-mcp-config` and `workflow run --args`
   - supports inline values
   - when the value starts with `@`, path completion is applied after the `@` prefix, and the `@` stays inside the quotes (`'@my file.json'`) so PowerShell does not read it as a splat; PowerShell completes a bare `@name` as a splatted variable itself, so type `'@name` to complete a file after a partial name
+  - on an empty value the `@file` entry inserts `'@.\'`, ready to complete a file after it
 - freeform slots such as `--agent`, `--prompt`, tool patterns, URL patterns, counts, and session IDs
   - use placeholders / echo completions rather than unrelated filesystem fallback
+
+A placeholder or pattern example (`<model>`, `shell(git:*)`) is menu text: accepting one inserts it single-quoted (`'<model>'`), one literal argument to replace, never redirection or splat syntax.
+
+Path completion enumerates local directories only. A UNC path in either slash spelling (`\\host\share`, `//host/share`, the bare host `\\host` included), provider-qualified (`FileSystem::\\host\share`) or on a network drive is echoed unchanged and never looked up. A UNC word in a slot with no path completion of its own (the prompt, `--model`, a word after `--`) is echoed too, so PowerShell's own file completion never looks the host up.
 
 ## Example scenarios
 

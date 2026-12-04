@@ -32,45 +32,43 @@ The script ends with:
 Register-ArgumentCompleter -Native -CommandName 'wc', 'wc.exe' -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
-    if ($wordToComplete -isnot [string]) {
-        $wordToComplete = [string]$wordToComplete
-    }
-
     Initialize-WcCompletionCatalog
     $catalog = Get-WcCompletionCatalog
 
-    # When the cursor sits past the parsed command extent the user is on a fresh
-    # token after trailing whitespace, which $commandAst.Extent.Text has trimmed
-    # away. Treat that as an empty current token so terminal/positional routing
-    # runs instead of falling through to the option-name branch.
-    $currentToken = if ($cursorPosition -gt $commandAst.Extent.EndOffset) {
-        ''
-    } else {
-        Get-WcCurrentToken -Line $commandAst.Extent.Text -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
-    }
+    # A cursor on a fresh token after trailing whitespace sits in no element, so the
+    # current token is empty and terminal/positional routing runs.
+    $currentToken = Get-WcCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $currentElementText = Get-WcCurrentElementText -CommandAst $commandAst -CursorPosition $cursorPosition
     $tokensBeforeCurrent = Get-WcArgumentTokens -CommandAst $commandAst -CursorPosition $cursorPosition
     $context = Get-WcCompletionContext -TokensBeforeCurrent $tokensBeforeCurrent
 
+    # A pending separate value comes first (`--files0-from --total=a` is a file name), and
+    # after a settled `--` every word is a FILE: no option names, no attached values.
+    if ($context.PendingOption) {
+        return @(Get-WcValueCompletions -OptionSpec $context.PendingOption -CurrentValue $currentToken -EchoValue $currentElementText)
+    }
+
+    if ($context.EndOfOptions) {
+        return @(Get-WcPositionalCompletions -CurrentWord $currentToken -EchoWord $currentElementText)
+    }
+
     if ($currentToken -match '^(--[^=]+)=(.*)$') {
+        $attachedPrefix = $matches[1] + '='
         $optionKey = Get-WcCanonicalOptionKey -Token $matches[1]
         $valuePrefix = $matches[2]
         if ($catalog.OptionByToken.ContainsKey($optionKey)) {
             $optionSpec = $catalog.OptionByToken[$optionKey]
             if ($optionSpec.ValueKind) {
-                return @(Get-WcValueCompletions -OptionSpec $optionSpec -CurrentValue $valuePrefix -Prefix ($matches[1] + '='))
+                return @(Get-WcValueCompletions -OptionSpec $optionSpec -CurrentValue $valuePrefix -EchoValue $currentElementText.Substring($attachedPrefix.Length) -Prefix $attachedPrefix)
             }
         }
     }
 
-    if ($context.PendingOption) {
-        return @(Get-WcValueCompletions -OptionSpec $context.PendingOption -CurrentValue $wordToComplete)
-    }
-
     if ($currentToken.StartsWith('-')) {
-        return @(Get-WcOptionCompletions -CurrentWord $wordToComplete)
+        return @(Get-WcOptionCompletions -CurrentWord $currentToken)
     }
 
-    @(Get-WcPositionalCompletions -CurrentWord $wordToComplete)
+    @(Get-WcPositionalCompletions -CurrentWord $currentToken -EchoWord $currentElementText)
 }
 ```
 
@@ -94,7 +92,9 @@ The completer keeps its top level import-safe for `Import-CompleterScript` by li
 - function definitions
 - one literal native `Register-ArgumentCompleter` call
 
-All help capture, parsing, and command resolution happen lazily from helper functions during completion instead of at import time. Discovery results are cached in `$script:` scope, so `wc --help` is only invoked once per session and re-importing the script is side-effect free.
+All help capture, parsing, and command resolution happen lazily from helper functions during completion instead of at import time. Discovery results are cached in `$script:` scope, so after one successful `wc --help` the tool is not asked again in the session, and re-importing the script is side-effect free.
+
+Help is read only from the resolved Application, with standard input closed, a 3-second deadline and a 256 KB output cap; a `wc` that hangs, floods or fails is killed with its process tree. The catalog counts as initialized only when help yielded at least one option row. A missing tool, a failed capture or help with no option rows (only a diagnostic line, say) leaves it uninitialized and is retried after one minute, not on every Tab and not never.
 
 ## How completion works
 
@@ -122,12 +122,14 @@ The exact set and descriptions come from the installed build's help text; the ta
 
 Only two options consume a value, and both always do (neither is optional-value), so a separate-token form (`--total auto`) and the attached form (`--total=auto`) are both handled:
 
-- `--total` -> enum value completion over the curated set `auto`, `always`, `only`, `never`. The enum set is curated in the script rather than scraped from the wrapped `WHEN can be: ...` continuation line in `--help`, which keeps the value hints stable and accurate regardless of help wording. A typed value that does not match the enum is echoed back as a literal so typos are not silently dropped.
+- `--total` -> enum value completion over the curated set `auto`, `always`, `only`, `never`. The enum set is curated in the script rather than scraped from the wrapped `WHEN can be: ...` continuation line in `--help`, which keeps the value hints stable and accurate regardless of help wording. A typed value that does not match the enum is echoed back exactly as typed, quotes included and as the whole word even with the cursor inside it, so typos are not silently dropped and a quoted `'two words'` stays one argument. Matching uses the decoded value, so `--total 'au` still offers `auto`.
 - `--files0-from` -> real filesystem path completion plus the stdin `-` sentinel, because `wc` reads NUL-terminated file names either from a named file or from standard input when the argument is `-`.
 
 ### Operand file completion
 
-`wc` operands are uniformly file paths (unlike `grep`, there is no pattern-first operand), so every positional slot offers real filesystem path completion plus the stdin `-` sentinel. This holds at the first operand and at every later operand, and after an explicit `--` end-of-options marker.
+`wc` operands are uniformly file paths (unlike `grep`, there is no pattern-first operand), so every positional slot offers real filesystem path completion plus the stdin `-` sentinel. This holds at the first operand and at every later operand, and after an explicit `--` end-of-options marker. After a settled `--` no option names or attached values are offered: `wc -- --h` completes dash-leading files (as `.\--h...`), and `wc -- --total=a` is a file-name prefix, not `--total`'s value. A pending separate value is honored first, so in `wc --files0-from --total=a` the last word is the file `--files0-from` reads.
+
+Option names and values are matched against the word cut at the cursor, so `wc --he|bad` offers `--help`. When nothing matches, the echo is the whole word under the cursor, since PowerShell replaces all of it: `wc --total 'two w|ords'` keeps `'two words'`, and a `--files0-from` or operand name that matches no file is kept whole the same way.
 
 An empty slot lists the current directory as relative names, the same as a typed relative prefix; a name that starts with `-`, `@` or `#` is emitted as `.\name` so neither `wc` nor PowerShell misreads it as an option, splat or comment. Absolute paths are emitted only when the typed path is rooted.
 

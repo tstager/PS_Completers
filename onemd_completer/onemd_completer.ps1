@@ -28,9 +28,9 @@ function New-OnemdCompletionResult {
 }
 
 function Get-OnemdCommandPath {
-    foreach ($candidate in @('onemd', 'onemd.cmd', 'onemd.ps1', 'onemd.exe')) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore |
-            Where-Object { $_.CommandType -in @('Application', 'ExternalScript', 'Script') } |
+    # Only an application is started: npm's onemd.ps1 shim, a function or an alias never runs on Tab.
+    foreach ($candidate in @('onemd', 'onemd.cmd', 'onemd.exe')) {
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore |
             Select-Object -First 1
 
         if ($null -ne $command) {
@@ -173,6 +173,9 @@ function ConvertFrom-OnemdHelp {
     # Ordinal: -v (verbose) and -V (version) are different options.
     $seenOptionNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
 
+    $usageLines = New-Object System.Collections.Generic.List[string]
+    $optionDescriptions = New-Object System.Collections.Generic.List[string]
+
     $inCommands = $false
     $inArguments = $false
     $inOptions = $false
@@ -180,6 +183,11 @@ function ConvertFrom-OnemdHelp {
     for ($index = 0; $index -lt $lines.Count; $index++) {
         $line = $lines[$index]
         $trimmed = $line.Trim()
+
+        if ($trimmed -match '^usage:') {
+            [void]$usageLines.Add($trimmed)
+            continue
+        }
 
         if ($trimmed -eq 'Commands:') {
             $inCommands = $true
@@ -257,6 +265,7 @@ function ConvertFrom-OnemdHelp {
             if ($trimmed -match '^(?<optionText>.+?)(\s{2,}|\s*$)(?<description>.+)$') {
                 $optionText = $matches.optionText.Trim()
                 $optionDescription = $matches.description
+                [void]$optionDescriptions.Add($optionDescription.Trim())
 
                 $optionNames = @([regex]::Matches($optionText, '--?[A-Za-z0-9][A-Za-z0-9-]*') | ForEach-Object { $_.Value })
                 if ($optionNames.Count -eq 0 -or $seenOptionNames.Contains($optionNames[0])) {
@@ -284,22 +293,31 @@ function ConvertFrom-OnemdHelp {
         }
     }
 
-    # Negated --no-* flags live in usage lines and descriptions, never in the left column.
-    foreach ($match in [regex]::Matches($HelpText, '(?m)^.*?(--no-[a-z0-9-]+).*$')) {
-        $name = $match.Groups[1].Value
-        if (-not $seenOptionNames.Add($name)) {
-            continue
+    # Negated --no-* flags are declared only in usage lines and in the description of an option row, never in the left
+    # column; a line can name several. A description declares one only when its positive form is a parsed option, so
+    # prose, notes and diagnostics in the help text never become candidates.
+    $negationSources = @($usageLines | ForEach-Object { [pscustomobject]@{ Text = $_; Usage = $true } }) +
+        @($optionDescriptions | ForEach-Object { [pscustomobject]@{ Text = $_; Usage = $false } })
+    foreach ($source in $negationSources) {
+        foreach ($match in [regex]::Matches($source.Text, '--no-[a-z0-9-]+')) {
+            $name = $match.Value
+            if (-not $source.Usage -and -not $seenOptionNames.Contains('--' + $name.Substring(5))) {
+                continue
+            }
+            if (-not $seenOptionNames.Add($name)) {
+                continue
+            }
+            [void]$options.Add([pscustomobject]@{
+                Names = @($name)
+                TakesValue = $false
+                MetaVariable = ''
+                Values = @()
+                Description = $source.Text
+                PathLike = $false
+                DirectoryOnly = $false
+                Extension = ''
+            })
         }
-        [void]$options.Add([pscustomobject]@{
-            Names = @($name)
-            TakesValue = $false
-            MetaVariable = ''
-            Values = @()
-            Description = $match.Value.Trim()
-            PathLike = $false
-            DirectoryOnly = $false
-            Extension = ''
-        })
     }
 
     [pscustomobject]@{
@@ -377,23 +395,24 @@ function Get-OnemdCommandTokens {
         [string]$WordToComplete
     )
 
-    # Elements that end before the cursor are completed tokens; the element under the cursor is the word being
-    # typed (cut at the cursor); anything to the right of the cursor is ignored.
+    # Elements that end before the cursor are completed tokens, read by their constant value so a quoted or escaped
+    # 'import' or '--verbose' routes like the bare word; the element under the cursor is the word being typed (cut at
+    # the cursor); anything to the right of the cursor is ignored.
     $tokens = New-Object System.Collections.Generic.List[string]
     $currentWord = ''
+    $currentElementText = ''
     if ($null -ne $CommandAst) {
         foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
             $extent = $element.Extent
             if ($extent.EndOffset -lt $CursorPosition) {
-                $text = $extent.Text.Trim()
-                if (-not [string]::IsNullOrWhiteSpace($text)) {
-                    [void]$tokens.Add($text)
-                }
+                $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $extent.Text }
+                [void]$tokens.Add($text)
                 continue
             }
 
             if ($extent.StartOffset -le $CursorPosition) {
                 $currentWord = $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
+                $currentElementText = $extent.Text
             }
             break
         }
@@ -401,10 +420,13 @@ function Get-OnemdCommandTokens {
 
     if ([string]::IsNullOrEmpty($currentWord) -and -not [string]::IsNullOrEmpty($WordToComplete)) {
         $currentWord = $WordToComplete
+        $currentElementText = $WordToComplete
     }
 
+    # CurrentElementText is the whole word under the cursor, which PowerShell replaces when a result is accepted.
     [pscustomobject]@{
         CurrentWord = $currentWord
+        CurrentElementText = $currentElementText
         Tokens = (ConvertTo-OnemdArray -Value $tokens)
     }
 }
@@ -452,6 +474,44 @@ function ConvertTo-OnemdQuotedValue {
     $QuoteChar + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + $QuoteChar
 }
 
+function Test-OnemdLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+        if ($provider.Name -ne 'FileSystem') {
+            return $false
+        }
+
+        # A drive-less rooted path ('FileSystem::\dir') names the current location's root.
+        $fullPath = [System.IO.Path]::GetFullPath($resolved, $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath)
+        $root = [System.IO.Path]::GetPathRoot($fullPath)
+        if ($fullPath -match '^[\\/]{2}' -or [string]::IsNullOrEmpty($root)) {
+            return $false
+        }
+
+        [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+    } catch {
+        # An unknown drive, provider or root is an expected miss while completing, not a fault
+        # to leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        $false
+    }
+}
+
 function Get-OnemdPathCompletions {
     param([string]$InputPath, [bool]$DirectoryOnly, [string]$Extension = '', [string]$InlinePrefix = '')
 
@@ -465,18 +525,14 @@ function Get-OnemdPathCompletions {
     $parent = if ($directoryText) { $directoryText } else { '.' }
     $separator = if ($separatorIndex -ge 0) { $cleanInput[$separatorIndex] } else { [System.IO.Path]::DirectorySeparatorChar }
 
-    if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
+    # Only a local file system directory is looked up; the callers answer anything else with the
+    # typed word unchanged, so PowerShell's own file completion does not retry the location.
+    if (-not (Test-OnemdLocalDirectory -Path $parent) -or -not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
     }
 
     $items = @(Get-ChildItem -LiteralPath $parent -ErrorAction Ignore)
     $items = @($items | Where-Object { $_.Name -like ([System.Management.Automation.WildcardPattern]::Escape($leaf) + '*') } | Sort-Object -Property Name)
-
-    # When no entry fits the slot's extension, list every file: an empty answer hands the word to PowerShell's own
-    # file name completion, which mis-quotes some names.
-    if ($Extension -and @($items | Where-Object { $_.PSIsContainer -or $_.Name.EndsWith($Extension, [System.StringComparison]::OrdinalIgnoreCase) }).Count -eq 0) {
-        $Extension = ''
-    }
 
     foreach ($item in $items) {
         if (-not $item.PSIsContainer) {
@@ -528,11 +584,51 @@ function Get-OnemdOptionSpec {
     return $null
 }
 
+function Get-OnemdTypedQuote {
+    # The quote a typed word opens with ('' when bare): ' or ", or a typographic quote U+2018..U+201E.
+    param([string]$Value)
+
+    if ($Value.Length -gt 0 -and ($Value[0] -eq "'" -or $Value[0] -eq '"' -or ([int]$Value[0] -ge 0x2018 -and [int]$Value[0] -le 0x201E))) {
+        return $Value.Substring(0, 1)
+    }
+
+    ''
+}
+
+function Get-OnemdMatchingValues {
+    # Values that start with the typed word's decoded value, rendered in the quote the user opened.
+    param(
+        [string[]]$Values,
+        [string]$CurrentWord,
+        [string]$InlinePrefix,
+        [string]$ToolTip
+    )
+
+    $quoteChar = Get-OnemdTypedQuote -Value $CurrentWord
+    $prefix = ConvertFrom-OnemdTypedWord -Value $CurrentWord
+    foreach ($value in @($Values)) {
+        if ($value.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $text = if ($quoteChar) { ConvertTo-OnemdQuotedValue -Value $value -QuoteChar $quoteChar } else { $value }
+            New-OnemdCompletionResult -CompletionText ($InlinePrefix + $text) -ListItemText $value -ResultType 'ParameterValue' -ToolTip $ToolTip
+        }
+    }
+}
+
+function New-OnemdUnchangedResult {
+    # A value or path slot with no matching entry answers with the typed word unchanged, so Tab is a no-op instead of
+    # PowerShell's own file name completion offering entries the slot does not take (a .ps1 for a <file.md> operand,
+    # a file for --fidelity).
+    param([string]$ElementText)
+
+    New-OnemdCompletionResult -CompletionText $ElementText -ListItemText $ElementText -ResultType 'ParameterValue' -ToolTip 'No matching entry for this slot.'
+}
+
 function Get-OnemdValueCompletions {
     param(
         [psobject]$OptionSpec,
         [string]$CurrentWord,
-        [string]$InlinePrefix = ''
+        [string]$InlinePrefix = '',
+        [string]$ElementText = ''
     )
 
     if ($null -eq $OptionSpec) {
@@ -540,10 +636,8 @@ function Get-OnemdValueCompletions {
     }
 
     $results = New-Object System.Collections.Generic.List[object]
-    foreach ($value in @($OptionSpec.Values)) {
-        if ($value -like ([System.Management.Automation.WildcardPattern]::Escape($CurrentWord) + '*')) {
-            [void]$results.Add((New-OnemdCompletionResult -CompletionText ($InlinePrefix + $value) -ListItemText $value -ResultType 'ParameterValue' -ToolTip $OptionSpec.Description))
-        }
+    foreach ($item in @(Get-OnemdMatchingValues -Values $OptionSpec.Values -CurrentWord $CurrentWord -InlinePrefix $InlinePrefix -ToolTip $OptionSpec.Description)) {
+        [void]$results.Add($item)
     }
 
     if ($OptionSpec.PathLike) {
@@ -552,18 +646,52 @@ function Get-OnemdValueCompletions {
         }
     }
 
+    # The option owns this slot whatever its type: a typed prefix that matches nothing is answered unchanged.
+    if ($results.Count -eq 0 -and -not [string]::IsNullOrEmpty($CurrentWord) -and $ElementText) {
+        [void]$results.Add((New-OnemdUnchangedResult -ElementText $ElementText))
+    }
+
     if ($results.Count -gt 0 -or $OptionSpec.PathLike) {
         return (ConvertTo-OnemdArray -Value $results)
     }
 
-    if (-not [string]::IsNullOrEmpty($CurrentWord)) {
-        return @()
-    }
-
+    # The metavariable is shown as typed but inserted as one quoted literal, never as syntax.
     $hint = if ($OptionSpec.PSObject.Properties['MetaVariable'] -and $OptionSpec.MetaVariable) { $OptionSpec.MetaVariable } else { '<value>' }
     return @(
-        New-OnemdCompletionResult -CompletionText ($InlinePrefix + $hint) -ListItemText $hint -ResultType 'ParameterValue' -ToolTip $OptionSpec.Description
+        New-OnemdCompletionResult -CompletionText ($InlinePrefix + (ConvertTo-OnemdQuotedValue -Value $hint)) -ListItemText $hint -ResultType 'ParameterValue' -ToolTip $OptionSpec.Description
     )
+}
+
+function Get-OnemdPositionalTokens {
+    # Operand words among the settled tokens: option values and the command path words are skipped.
+    param(
+        [string[]]$Tokens,
+        [psobject]$Catalog,
+        [string[]]$ActivePath
+    )
+
+    $pendingValue = $false
+    foreach ($token in @($Tokens)) {
+        if ($pendingValue) {
+            $pendingValue = $false
+            continue
+        }
+
+        # A lone '-' is the stdin/stdout operand, not an option.
+        if ($token.StartsWith('-') -and $token -ne '-') {
+            $spec = Get-OnemdOptionSpec -Catalog $Catalog -OptionName $token
+            if ($null -ne $spec -and $spec.TakesValue) {
+                $pendingValue = $true
+            }
+            continue
+        }
+
+        if (@($ActivePath) -contains $token) {
+            continue
+        }
+
+        $token
+    }
 }
 
 function Complete-Onemd {
@@ -580,9 +708,25 @@ function Complete-Onemd {
     $activePath = @()
     $activeCatalog = $catalog
 
-    foreach ($token in $tokensBeforeCurrent) {
+    # Options the active command recognizes (global ones included) are skipped with their values, so a global flag
+    # before a subcommand ('onemd --verbose import') does not stop the command walk. An unknown option still does.
+    $pendingValue = $false
+    $walked = 0
+    for (; $walked -lt $tokensBeforeCurrent.Count; $walked++) {
+        $token = $tokensBeforeCurrent[$walked]
+        if ($pendingValue) {
+            $pendingValue = $false
+            continue
+        }
+
         if ($token.StartsWith('-')) {
-            break
+            $optionSpec = Get-OnemdOptionSpec -Catalog $activeCatalog -OptionName ($token -split '=', 2)[0]
+            if ($null -eq $optionSpec) {
+                break
+            }
+
+            $pendingValue = $optionSpec.TakesValue -and -not $token.Contains('=')
+            continue
         }
 
         if ($activeCatalog.Commands -contains $token) {
@@ -595,10 +739,12 @@ function Complete-Onemd {
     }
 
     if ($activePath.Count -eq 1 -and $activePath[0] -eq 'help') {
-        # 'help' takes a command name: complete the root command list exactly once.
+        # 'help' takes one command name: complete the root command list until that target is typed.
+        $afterWalk = @($tokensBeforeCurrent | Select-Object -Skip $walked)
+        $helpTargetGiven = @(Get-OnemdPositionalTokens -Tokens $afterWalk -Catalog $activeCatalog -ActivePath @()).Count -gt 0
         $activeCatalog = [pscustomobject]@{
             Path = @('help')
-            Commands = @($catalog.Commands)
+            Commands = if ($helpTargetGiven) { @() } else { @($catalog.Commands) }
             Options = @($activeCatalog.Options)
             Arguments = @()
         }
@@ -608,7 +754,7 @@ function Complete-Onemd {
     if ($currentWord -match '^(?<name>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
         $optionSpec = Get-OnemdOptionSpec -Catalog $activeCatalog -OptionName $matches.name
         if ($null -ne $optionSpec -and $optionSpec.TakesValue) {
-            return @(Get-OnemdValueCompletions -OptionSpec $optionSpec -CurrentWord $matches.value -InlinePrefix ($matches.name + '='))
+            return @(Get-OnemdValueCompletions -OptionSpec $optionSpec -CurrentWord $matches.value -InlinePrefix ($matches.name + '=') -ElementText $tokenState.CurrentElementText)
         }
 
         return @()
@@ -621,7 +767,7 @@ function Complete-Onemd {
         if ($lastToken -and $lastToken.StartsWith('-')) {
             $optionSpec = Get-OnemdOptionSpec -Catalog $activeCatalog -OptionName $lastToken
             if ($null -ne $optionSpec -and $optionSpec.TakesValue) {
-                return @(Get-OnemdValueCompletions -OptionSpec $optionSpec -CurrentWord $currentWord)
+                return @(Get-OnemdValueCompletions -OptionSpec $optionSpec -CurrentWord $currentWord -ElementText $tokenState.CurrentElementText)
             }
         }
     }
@@ -657,53 +803,26 @@ function Complete-Onemd {
         }
     }
 
-    $positionalTokens = @()
-    $pendingValue = $false
-    foreach ($token in $tokensBeforeCurrent) {
-        if ($pendingValue) {
-            $pendingValue = $false
-            continue
-        }
-
-        if ($token.StartsWith('-')) {
-            $spec = Get-OnemdOptionSpec -Catalog $activeCatalog -OptionName $token
-            if ($null -ne $spec -and $spec.TakesValue) {
-                $pendingValue = $true
-            }
-            continue
-        }
-
-        $matchesSubcommand = $false
-        foreach ($pathToken in $activePath) {
-            if ($token -eq $pathToken) {
-                $matchesSubcommand = $true
-                break
-            }
-        }
-
-        if ($matchesSubcommand) {
-            continue
-        }
-
-        $positionalTokens += $token
-    }
+    $positionalTokens = @(Get-OnemdPositionalTokens -Tokens $tokensBeforeCurrent -Catalog $activeCatalog -ActivePath $activePath)
 
     if ($activeArguments.Count -gt 0 -and $positionalTokens.Count -lt $activeArguments.Count) {
         # Operand candidates come first, then the option names already collected, so flags stay discoverable.
         $argumentSpec = $activeArguments[$positionalTokens.Count]
         $argumentResults = New-Object System.Collections.Generic.List[object]
-        foreach ($value in @($argumentSpec.Values)) {
-            if ($value -like ([System.Management.Automation.WildcardPattern]::Escape($currentWord) + '*')) {
-                [void]$argumentResults.Add((New-OnemdCompletionResult -CompletionText $value -ListItemText $value -ResultType 'ParameterValue' -ToolTip $argumentSpec.Description))
-            }
+        foreach ($item in @(Get-OnemdMatchingValues -Values $argumentSpec.Values -CurrentWord $currentWord -InlinePrefix '' -ToolTip $argumentSpec.Description)) {
+            [void]$argumentResults.Add($item)
         }
 
         if ($argumentSpec.PathLike) {
             foreach ($item in @(Get-OnemdPathCompletions -InputPath $currentWord -DirectoryOnly:$argumentSpec.DirectoryOnly -Extension $argumentSpec.Extension)) {
                 [void]$argumentResults.Add($item)
             }
+
+            if ($argumentResults.Count -eq 0 -and $results.Count -eq 0 -and $currentWord -ne '') {
+                [void]$argumentResults.Add((New-OnemdUnchangedResult -ElementText $tokenState.CurrentElementText))
+            }
         } elseif ($argumentResults.Count -eq 0 -and $currentWord -eq '') {
-            [void]$argumentResults.Add((New-OnemdCompletionResult -CompletionText $argumentSpec.Name -ListItemText $argumentSpec.Name -ResultType 'ParameterValue' -ToolTip $argumentSpec.Description))
+            [void]$argumentResults.Add((New-OnemdCompletionResult -CompletionText (ConvertTo-OnemdQuotedValue -Value $argumentSpec.Name) -ListItemText $argumentSpec.Name -ResultType 'ParameterValue' -ToolTip $argumentSpec.Description))
         }
 
         return @(ConvertTo-OnemdArray -Value $argumentResults) + @(ConvertTo-OnemdArray -Value $results)

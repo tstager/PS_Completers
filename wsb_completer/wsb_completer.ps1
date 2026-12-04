@@ -149,59 +149,37 @@ function Get-WsbMetadata {
 }
 
 function Get-WsbTokenState {
+    # Completed words are the command elements that end before the cursor, read by their literal
+    # value (either quote style and backtick escapes decoded, nothing evaluated). The current word
+    # is the element under the cursor as typed, cut at the cursor, so a space inside an open quote
+    # stays part of it.
     param(
-        [string]$Line,
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
         [int]$CursorPosition
     )
 
-    if ($null -eq $Line) {
-        $Line = ''
-    }
-
-    $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
-    $prefix = $Line.Substring(0, $safeCursor)
     $tokens = New-Object System.Collections.Generic.List[string]
-    $builder = New-Object System.Text.StringBuilder
-    $quoteChar = [char]0
-
-    foreach ($character in $prefix.ToCharArray()) {
-        if (($character -eq [char]34) -or ($character -eq [char]39)) {
-            if ($quoteChar -eq [char]0) {
-                $quoteChar = $character
-            } elseif ($quoteChar -eq $character) {
-                $quoteChar = [char]0
-            }
-
-            [void]$builder.Append($character)
-            continue
-        }
-
-        if ([char]::IsWhiteSpace($character) -and $quoteChar -eq [char]0) {
-            if ($builder.Length -gt 0) {
-                $tokens.Add($builder.ToString())
-                [void]$builder.Clear()
+    $currentToken = ''
+    foreach ($element in @($CommandAst.CommandElements)) {
+        $extent = $element.Extent
+        if ($extent.EndOffset -lt $CursorPosition) {
+            if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                $tokens.Add($element.Value)
+            } else {
+                $tokens.Add($extent.Text)
             }
 
             continue
         }
 
-        [void]$builder.Append($character)
+        if ($extent.StartOffset -lt $CursorPosition) {
+            $currentToken = $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
+        }
+
+        break
     }
 
-    $hasTrailingSpace = $prefix -match '\s$'
-    if ($builder.Length -gt 0) {
-        $tokens.Add($builder.ToString())
-    }
-
-    if ($hasTrailingSpace) {
-        return [pscustomobject]@{ TokensBeforeCurrent = @($tokens); CurrentToken = '' }
-    }
-
-    if ($tokens.Count -gt 0) {
-        return [pscustomobject]@{ TokensBeforeCurrent = @($tokens | Select-Object -First ($tokens.Count - 1)); CurrentToken = $tokens[$tokens.Count - 1] }
-    }
-
-    [pscustomobject]@{ TokensBeforeCurrent = @(); CurrentToken = '' }
+    [pscustomobject]@{ TokensBeforeCurrent = @($tokens); CurrentToken = $currentToken }
 }
 
 function Get-WsbArgumentsFromTokenState {
@@ -602,7 +580,7 @@ function Complete-Wsb {
     )
 
     $metadata = Get-WsbMetadata
-    $tokenState = Get-WsbTokenState -Line $commandAst.ToString() -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset)
+    $tokenState = Get-WsbTokenState -CommandAst $commandAst -CursorPosition $cursorPosition
     $argumentState = Get-WsbArgumentsFromTokenState -TokenState $tokenState
     $hasTrailingSpace = [string]::IsNullOrEmpty($wordToComplete)
 

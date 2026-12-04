@@ -105,6 +105,8 @@ For non-switch tokens, the completer delegates to PowerShell filename completion
 
 all use the shell's native filesystem completion behavior.
 
+The current token is the parsed command element under the cursor, so a space inside an open quote (`"C:\Program Fi`) or escaped with a backtick (``C:\Program` Fi``) stays part of the one path argument. A bare word with backtick escapes is handed to filename completion as its literal value, and the candidate replaces the whole argument. When nothing matches, the typed word is echoed with its escapes intact.
+
 ## Representative validation scenarios
 
 ```powershell

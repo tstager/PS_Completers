@@ -30,13 +30,11 @@ function Get-CodexCompletionExecutablePath {
     $script:CodexCompletionExecutablePathProbed = $true
     $script:CodexCompletionExecutablePath = $null
 
-    foreach ($candidate in @(
-            @{ Name = 'codex.cmd'; CommandType = 'Application' }
-            @{ Name = 'codex'; CommandType = 'Application' }
-            @{ Name = 'codex.ps1'; CommandType = 'ExternalScript' }
-        )) {
+    # Only an Application launcher is ever started on Tab; a codex.ps1 launcher, function or alias
+    # is not, so without one the completer keeps to its static and file-backed values.
+    foreach ($candidate in @('codex.cmd', 'codex')) {
         # A launcher name that is not installed is an expected miss; SilentlyContinue would still record it in $Error.
-        $command = Get-Command -Name $candidate.Name -CommandType $candidate.CommandType -ErrorAction Ignore |
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore |
             Select-Object -First 1
 
         if ($null -eq $command) {
@@ -50,23 +48,85 @@ function Get-CodexCompletionExecutablePath {
     $script:CodexCompletionExecutablePath
 }
 
+function Invoke-CodexLauncherCapture {
+    <#
+    .SYNOPSIS
+    Runs the codex launcher with stdin closed under one deadline and an output
+    cap. Returns its standard output, or nothing when it fails to start, runs
+    past the deadline or writes more than the cap.
+    #>
+    param(
+        [string]$LauncherPath,
+        [string[]]$ArgumentList,
+        [int]$TimeoutMilliseconds = 5000,
+        [int]$MaximumBytes = 4MB
+    )
+
+    $output = $null
+    $started = $false
+    $errorCountBefore = $Error.Count
+    $process = [System.Diagnostics.Process]::new()
+    # A fixed-size stream: a write past the cap faults the copy instead of growing memory.
+    $bytes = [byte[]]::new($MaximumBytes)
+    $buffer = [System.IO.MemoryStream]::new($bytes, $true)
+    try {
+        $info = [System.Diagnostics.ProcessStartInfo]::new($LauncherPath)
+        foreach ($argument in $ArgumentList) {
+            [void]$info.ArgumentList.Add($argument)
+        }
+
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardInput = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.Environment['NO_COLOR'] = '1'
+        $process.StartInfo = $info
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $started = $process.Start()
+        $process.StandardInput.Close()
+        $copy = $process.StandardOutput.BaseStream.CopyToAsync($buffer)
+        [void]$process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        if ($copy.Wait($TimeoutMilliseconds) -and
+            $process.WaitForExit([int][math]::Max(0, $TimeoutMilliseconds - $clock.ElapsedMilliseconds))) {
+            $output = [System.Text.Encoding]::UTF8.GetString($bytes, 0, [int]$buffer.Position)
+        }
+    } catch {
+        $output = $null
+    } finally {
+        if ($started) {
+            try {
+                if (-not $process.HasExited) {
+                    $process.Kill($true)
+                }
+            } catch {
+                $output = $null
+            }
+        }
+
+        $process.Dispose()
+        $buffer.Dispose()
+        # A launcher that fails, hangs or floods is a cached miss, not a fault to leave in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+    }
+
+    $output
+}
+
 function Get-CodexGeneratedCompletionScript {
     $codexExecutablePath = Get-CodexCompletionExecutablePath
     if ([string]::IsNullOrWhiteSpace($codexExecutablePath)) {
         return
     }
 
-    try {
-        $completionScript = & $codexExecutablePath completion powershell 2>$null | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' } | Out-String
-    } catch {
-        return
-    }
-
+    $completionScript = Invoke-CodexLauncherCapture -LauncherPath $codexExecutablePath -ArgumentList 'completion', 'powershell'
     if ([string]::IsNullOrWhiteSpace($completionScript)) {
         return
     }
 
-    $completionScript
+    $completionScript -replace '\e\[[0-9;?]*[ -/]*[@-~]', ''
 }
 
 function ConvertTo-CodexCompletionInvokerSource {
@@ -101,6 +161,13 @@ function Get-CodexCompletionInvoker {
         return $cachedInvoker.Value
     }
 
+    # A failed load is retried only after a short pause, so a broken launcher costs one deadline, not one per Tab.
+    $lastAttempt = Get-Variable -Name CodexCompletionInvokerAttemptUtc -Scope Script -ErrorAction Ignore
+    if ($null -ne $lastAttempt -and ([datetime]::UtcNow - $lastAttempt.Value).TotalSeconds -lt 60) {
+        return
+    }
+
+    $script:CodexCompletionInvokerAttemptUtc = [datetime]::UtcNow
     $completionScript = Get-CodexGeneratedCompletionScript
     if ([string]::IsNullOrWhiteSpace($completionScript)) {
         return
@@ -303,41 +370,7 @@ function Get-CodexFeatureValue {
         return $cached.Value.Values
     }
 
-    $output = ''
-    if (-not $codexExecutablePath.EndsWith('.ps1', [System.StringComparison]::OrdinalIgnoreCase)) {
-        $errorCountBefore = $Error.Count
-        $process = [System.Diagnostics.Process]::new()
-        try {
-            $info = [System.Diagnostics.ProcessStartInfo]::new($codexExecutablePath)
-            $info.UseShellExecute = $false
-            $info.CreateNoWindow = $true
-            $info.RedirectStandardInput = $true
-            $info.RedirectStandardOutput = $true
-            $info.RedirectStandardError = $true
-            $info.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-            $info.Environment['NO_COLOR'] = '1'
-            [void]$info.ArgumentList.Add('features')
-            [void]$info.ArgumentList.Add('list')
-            $process.StartInfo = $info
-            [void]$process.Start()
-            $process.StandardInput.Close()
-            $stdout = $process.StandardOutput.ReadToEndAsync()
-            [void]$process.StandardError.ReadToEndAsync()
-            if ($process.WaitForExit(5000)) {
-                $output = $stdout.GetAwaiter().GetResult() -replace '\e\[[0-9;?]*[ -/]*[@-~]', ''
-            } else {
-                $process.Kill($true)
-            }
-        } catch {
-            $output = ''
-        } finally {
-            $process.Dispose()
-            # A launcher that fails to start is a negative-cache miss, not a fault to leave in $Error.
-            while ($Error.Count -gt $errorCountBefore) {
-                $Error.RemoveAt(0)
-            }
-        }
-    }
+    $output = [string](Invoke-CodexLauncherCapture -LauncherPath $codexExecutablePath -ArgumentList 'features', 'list') -replace '\e\[[0-9;?]*[ -/]*[@-~]', ''
 
     $values = @(foreach ($line in ($output -split '\r?\n')) {
         # '<key>  <stage>  <true|false>'; removed keys are accepted but do nothing, so skip them.
@@ -351,6 +384,44 @@ function Get-CodexFeatureValue {
 
     $script:CodexFeatureCache = @{ Path = $codexExecutablePath; Values = $values }
     $values
+}
+
+function Test-CodexLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+        if ($provider.Name -ne 'FileSystem') {
+            return $false
+        }
+
+        # A drive-less rooted path ('FileSystem::\dir') names the current location's root.
+        $fullPath = [System.IO.Path]::GetFullPath($resolved, $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath)
+        $root = [System.IO.Path]::GetPathRoot($fullPath)
+        if ($fullPath -match '^[\\/]{2}' -or [string]::IsNullOrEmpty($root)) {
+            return $false
+        }
+
+        [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+    } catch {
+        # An unknown drive, provider or root is an expected miss while completing, not a fault
+        # to leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        $false
+    }
 }
 
 function ConvertTo-CodexQuotedValue {
@@ -461,31 +532,65 @@ function Get-CodexValueCompletion {
     $statePositionals['codex;features;enable'] = 'feature'
     $statePositionals['codex;features;disable'] = 'feature'
 
+    # Every option that takes a separate value, at the root or on any subcommand (from `codex <cmd> --help`).
+    $valueOptions = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($name in @(@($enumValues.Keys) + @($directoryOptions) + @($stateOptions.Keys) + @(
+                '-c', '--config', '-i', '--image', '--remote', '--remote-auth-token-env', '--thread', '--message',
+                '--thread-source', '--cyber-access-program', '--output-schema', '-o', '--output-last-message',
+                '--base', '--commit', '--title', '--marketplace', '--scopes', '--oauth-client-registration',
+                '--oauth-client-id', '--oauth-client-secret', '--oauth-resource', '--env', '--url',
+                '--bearer-token-env-var', '--attempt', '--attempts', '--branch', '--cursor', '--limit',
+                '--ref', '--sparse', '--out', '--prettier', '--sock', '--download-url', '-P', '--permission-profile',
+                '--sandbox-state-json', '--sandbox-state-readable-root', '--max-mib-per-second', '--staging-dir',
+                '--listen', '--cloud-skills-snapshot', '--code-mode-host', '--startup-client-info',
+                '--ws-audience', '--ws-auth', '--ws-issuer', '--ws-max-clock-skew-seconds',
+                '--ws-shared-secret-file', '--ws-token-file', '--ws-token-sha256', '--aws-profile', '--aws-region',
+                '--aws-service', '--chatgpt-account-id', '--concurrent-requests', '--connect', '--environment-id',
+                '--linux-sandbox-pid-namespace', '--name', '--remote-transport', '--tcp-upstream-proxy'))) {
+        [void]$valueOptions.Add($name)
+    }
+
+    # A quoted or escaped element is classified by the argument codex receives.
     $committed = @(
         $CommandAst.CommandElements |
             Select-Object -Skip 1 |
             Where-Object { $_.Extent.EndOffset -lt $CursorPosition } |
-            ForEach-Object { $_.Extent.Text }
+            ForEach-Object {
+                if ($_ -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $_.Value } else { $_.Extent.Text }
+            }
     )
-    $previousToken = if ($committed.Count -gt 0) { $committed[-1] } else { '' }
-    $node = 'codex'
-    foreach ($token in $committed) {
-        if ($token.StartsWith('-')) {
-            break
-        }
 
-        $node += ';' + $token
+    # Options and their values are skipped, so a global option before a subcommand
+    # does not hide it; a '--' that is not an option value ends option parsing.
+    $node = 'codex'
+    $pendingOption = $null
+    $endOfOptions = $false
+    foreach ($token in $committed) {
+        if ($null -ne $pendingOption) {
+            $pendingOption = $null
+        } elseif ($endOfOptions) {
+            continue
+        } elseif ($token -ceq '--') {
+            $endOfOptions = $true
+        } elseif ($token.StartsWith('-')) {
+            if ($valueOptions.Contains($token)) {
+                $pendingOption = $token
+            }
+        } else {
+            $node += ';' + $token
+        }
     }
 
     $optionName = $null
     $valuePrefix = ''
     $valueWord = $WordToComplete
-    if ($WordToComplete -match '^(?<option>--?[A-Za-z][A-Za-z0-9-]*)=(?<value>.*)$') {
+    # Past '--' an option-shaped word is an operand, so it gets no inline-value dispatch.
+    if (-not $endOfOptions -and $WordToComplete -match '^(?<option>--?[A-Za-z][A-Za-z0-9-]*)=(?<value>.*)$') {
         $optionName = $Matches.option
         $valuePrefix = $optionName + '='
         $valueWord = $Matches.value
-    } elseif ($previousToken.StartsWith('-')) {
-        $optionName = $previousToken
+    } elseif ($null -ne $pendingOption) {
+        $optionName = $pendingOption
     }
 
     if ($optionName) {
@@ -498,6 +603,18 @@ function Get-CodexValueCompletion {
         }
 
         if ($directoryOptions.Contains($optionName)) {
+            # Only a local file system directory is enumerated. Anything else echoes the typed
+            # word, so PowerShell's own file completion does not retry the same location.
+            $pathText = $valueWord.Trim([char[]]@([char]34, [char]39))
+            $parent = $pathText.Substring(0, $pathText.LastIndexOfAny([char[]]'\/') + 1)
+            if (-not (Test-CodexLocalDirectory -Path $(if ($parent) { $parent } else { '.' }))) {
+                if (-not $valueWord) {
+                    return @()
+                }
+
+                return @([System.Management.Automation.CompletionResult]::new($valuePrefix + $valueWord, $valueWord, 'ParameterValue', $valueWord))
+            }
+
             return @(foreach ($item in [System.Management.Automation.CompletionCompleters]::CompleteFilename($valueWord)) {
                 if ($item.ResultType -ne [System.Management.Automation.CompletionResultType]::ProviderContainer) {
                     continue
@@ -539,6 +656,11 @@ function Get-CodexValueCompletion {
         })
     }
 
+    # The generated script would offer options and subcommands, which '--' has turned into operands.
+    if ($endOfOptions) {
+        $Handled.Value = $true
+    }
+
     @()
 }
 
@@ -566,8 +688,34 @@ function Invoke-CodexCompletion {
     & $completionInvoker $WordToComplete $CommandAst $CursorPosition
 }
 
+function Get-CodexUncEchoResult {
+    # PowerShell's own file completion runs on any word no slot answers, and on a UNC word it
+    # would contact the host. Such a word (bare, quoted, provider-qualified or after '--opt=') is
+    # echoed exactly as typed instead.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            if ($extent.Text -match '^(?:--?[^=]+=)?[''"\u2018-\u201E]?(?:(?:Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+                [System.Management.Automation.CompletionResult]::new($extent.Text, $extent.Text, 'ProviderItem', $extent.Text)
+            }
+
+            return
+        }
+    }
+}
+
 Register-ArgumentCompleter -Native -CommandName @('codex', 'codex.cmd', 'codex.ps1') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
-    Invoke-CodexCompletion -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition
+    $results = @(Invoke-CodexCompletion -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition)
+    if ($results.Count -gt 0) {
+        return $results
+    }
+
+    Get-CodexUncEchoResult -CommandAst $commandAst -CursorPosition $cursorPosition
 }

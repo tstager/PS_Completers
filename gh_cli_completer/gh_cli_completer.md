@@ -39,7 +39,7 @@ Load it with:
 Used when gh returns no suggestions (and, for `gh help `, alongside them):
 
 - `gh api -X ` / `--method ` → `GET POST PUT PATCH DELETE HEAD`, and the attached spellings `--method=P` / `-XP` → `--method=POST` / `-XPOST`
-- `gh api ` → common endpoint paths (`user`, `graphql`, `repos/{owner}/{repo}`, ...) or an `<endpoint>` placeholder
+- `gh api ` → common endpoint paths (`user`, `graphql`, `repos/{owner}/{repo}`, ...) or an `<endpoint>` placeholder; a path with braces is inserted single-quoted (`'repos/{owner}/{repo}'`), because bare braces are PowerShell script blocks, and a typed word that matches no listed value is kept as one argument in the quote it was typed in
 - `gh config get|set ` → the documented keys; `gh config set <key> ` → the closed value set for enum keys (`git_protocol`, `prompt`, `clipboard`, `telemetry`, ...)
 - `gh alias delete|set ` → alias names read from the local `config.yml`
 - `--hostname ` → hosts from the local `hosts.yml` plus `github.com`

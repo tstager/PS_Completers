@@ -42,9 +42,11 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 ## How completion works
 
 - Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
+- Help is read only from a resolved `false` application, never from a function, alias or script of the same name.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
 - Operand slots return nothing, so PowerShell's default filename completion applies.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
+- The word is matched by the value `false` receives: a quoted (`'--he`, `"--he`, typographic quotes included) or backtick-escaped prefix (a backtick anywhere in the word: `` `--he ``, `` -`-he ``, `` --he`l ``) is decoded without evaluation by parsing it as an argument of `false`, so it completes like the bare spelling, and a typed quote is kept on the candidate (`"--help"`).
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Representative validation scenarios

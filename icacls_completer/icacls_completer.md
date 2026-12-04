@@ -64,13 +64,13 @@ Register-ArgumentCompleter -Native -CommandName 'icacls', 'icacls.exe' -ScriptBl
         # Sid:perm slots complete the principal first, then hand over to the permission engine.
         if ($expectedValueOption -in @('/grant', '/grant:r', '/deny') -and -not $currentWord.Trim('"').Contains(':')) {
             return @(Get-IcaclsIdentityCompletions -WordToComplete $currentWord -OperandPath $operandPath -PermissionStage) | ForEach-Object {
-                New-IcaclsCompletionResult -CompletionText $_ -ResultType 'ParameterValue' -ToolTip $_
+                New-IcaclsCompletionResult -CompletionText $_.Text -ListItemText $_.List -ResultType 'ParameterValue' -ToolTip $_.List
             }
         }
 
         if ($expectedValueOption -in @('/setowner', '/findsid', '/remove', '/remove:g', '/remove:d', '/substitute')) {
             return @(Get-IcaclsIdentityCompletions -WordToComplete $currentWord -OperandPath $operandPath) | ForEach-Object {
-                New-IcaclsCompletionResult -CompletionText $_ -ResultType 'ParameterValue' -ToolTip $_
+                New-IcaclsCompletionResult -CompletionText $_.Text -ListItemText $_.List -ResultType 'ParameterValue' -ToolTip $_.List
             }
         }
 
@@ -235,7 +235,7 @@ The registered completer scriptblock:
 
 ### Specialized value completion
 - `Get-IcaclsPathCompletions` uses `Get-ChildItem`; a trailing separator lists that directory's children. A typed quoted word is read with the PowerShell tokenizer (`ConvertFrom-IcaclsTypedWord`), and `ConvertTo-IcaclsQuotedPath` single-quotes any path containing whitespace or PowerShell metacharacters (or keeps the quote the user typed), so names such as `a$b.txt`, `amp&c.txt` or `it's.txt` stay one literal argument. Directories end with a separator inside the quotes.
-- `Get-IcaclsIdentityList` builds the principals a `Sid` operand can name: well-known accounts, the current user, local users and groups (once per session), plus the identities already on the operand path's ACL (`Get-Acl`, cached per path for 30 s). `Get-IcaclsIdentityCompletions` serves them to `/setowner`, `/findsid`, `/remove[:g|:d]` and both `/substitute` operands, and as `Identity:` to the `/grant`, `/grant:r` and `/deny` slots before the colon is typed.
+- `Get-IcaclsIdentityList` builds the principals a `Sid` operand can name: well-known accounts, the current user, local users and groups (once per session), plus the identities already on the operand path's ACL (`Get-Acl`, cached per path for 30 s). The ACL is read only when `Test-IcaclsLocalPath` resolves the operand, without touching it, to a local FileSystem path: UNC operands in either spelling (`\\host\share`, `//host/share`), drives whose root is a share, network drive letters and non-filesystem providers get the static identities only. Path completion applies the same check to the parent before `Get-ChildItem` and echoes a nonlocal word unchanged. `Get-IcaclsIdentityCompletions` serves them to `/setowner`, `/findsid`, `/remove[:g|:d]` and both `/substitute` operands, and as `Identity:` to the `/grant`, `/grant:r` and `/deny` slots before the colon is typed.
 - `Get-IcaclsInlineOptionCompletions` supports inline forms for:
   - `/inheritance:e|d|r`
   - `/remove:g|d`
@@ -282,8 +282,8 @@ Common and modification options are mostly parsed from help text. The implementa
 
 ### Value completions
 - `/save` and `/restore` complete file system paths.
-- `/setowner`, `/findsid`, `/remove`, `/remove:g`, `/remove:d` and `/substitute` complete principals (quoted when they contain spaces).
-- `/grant`, `/grant:r`, and `/deny` complete a principal as `Identity:` first, then permission expressions.
+- `/setowner`, `/findsid`, `/remove`, `/remove:g`, `/remove:d` and `/substitute` complete principals as one literal argument: single-quoted (or in the quote you typed, escaped for it) when they contain whitespace or a PowerShell metacharacter such as `$`, `;`, `#` or a quote. The menu shows the raw name.
+- `/grant`, `/grant:r`, and `/deny` complete a principal as `Identity:` first, then permission expressions. A principal that needs quoting is inserted with its quote left open (`'Demo User:`) so the permission can be typed inside it.
 - `/setintegritylevel` completes integrity level values.
 - Non-option arguments are completed as file system paths.
 
@@ -325,5 +325,5 @@ Because the completion catalog is generated from help text, availability and wor
 - The parser is intentionally tied to `icacls /?` formatting, so help text changes can change or break discovered tokens.
 - Catalog initialization is one-time per session; the script does not refresh the cached data automatically.
 - If `icacls.exe` cannot be found or returns no help text, the catalog stays effectively empty and completion results will be limited.
-- Principal completion is local-only (well-known accounts, local users and groups, the operand's own ACL); domain accounts and numeric `*S-1-...` SIDs are not enumerated.
+- Principal completion is local-only (well-known accounts, local users and groups, the operand's own ACL when the operand is a local path); domain accounts and numeric `*S-1-...` SIDs are not enumerated.
 - Path completion uses `Get-ChildItem`. A bare name completes to the fully qualified path; a typed directory part (`.\`, `./`, `..\`, `sub\`) is kept exactly as typed. Paths are quoted when they contain whitespace or PowerShell metacharacters or start with a dash.

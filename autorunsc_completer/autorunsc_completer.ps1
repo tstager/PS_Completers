@@ -82,34 +82,22 @@ function New-AutorunscCompletionResult {
     )
 }
 
-function Remove-AutorunscOuterQuotes {
-    param([string]$Value)
-
-    if ([string]::IsNullOrEmpty($Value)) {
-        return ''
-    }
-
-    if ($Value.Length -ge 2 -and $Value.StartsWith('"') -and $Value.EndsWith('"')) {
-        return $Value.Substring(1, $Value.Length - 2)
-    }
-
-    $Value.TrimStart('"')
-}
-
 function ConvertFrom-AutorunscTypedWord {
     # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
-    # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes.
-    # Returns $null when text follows the closing quote: that word is not one plain value.
+    # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes; so
+    # is a bare word with backtick escapes ('Demo` d' is 'Demo d'). Returns $null when the word
+    # is not one plain value, such as text after the closing quote.
     param([string]$Value)
 
-    if ($Value -notmatch '^[''"\u2018-\u201E]') {
+    if ($Value -notmatch '^[''"\u2018-\u201E]' -and -not $Value.Contains('`')) {
         return $Value
     }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
-    if ($tokens[0].Extent.EndOffset -lt $Value.Length) {
+    if ($tokens[0] -isnot [System.Management.Automation.Language.StringToken] -or
+        $tokens[0].Extent.EndOffset -lt $Value.Length) {
         return $null
     }
 
@@ -145,79 +133,36 @@ function ConvertTo-AutorunscQuotedValue {
     $QuoteChar + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + $QuoteChar
 }
 
-function Get-AutorunscTokenState {
+function Get-AutorunscWordState {
+    # Words come from the parsed command elements, which keep a backtick-escaped space and the
+    # inside of an open quote in one word. A settled word is classified by its decoded constant
+    # value (either quote style, backtick escapes), so '-a' routes like -a; the active word is
+    # its source text up to the cursor, which is also the span PowerShell replaces.
     param(
-        [string]$Line,
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
         [int]$CursorPosition
     )
 
-    if ($null -eq $Line) {
-        $Line = ''
-    }
-
-    $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
-    $prefix = $Line.Substring(0, $safeCursor)
-    $tokens = New-Object System.Collections.Generic.List[string]
-    $builder = New-Object System.Text.StringBuilder
-    $quoteChar = ''
-
-    foreach ($character in $prefix.ToCharArray()) {
-        # PowerShell reads U+2018-U+201B as single quotes and U+201C-U+201E as double quotes.
-        $quoteClass = if ([string]$character -match '[''\u2018-\u201B]') { "'" } elseif ([string]$character -match '["\u201C-\u201E]') { '"' } else { '' }
-        if ($quoteClass) {
-            if (-not $quoteChar) {
-                $quoteChar = $quoteClass
-            } elseif ($quoteChar -eq $quoteClass) {
-                $quoteChar = ''
-            }
-
-            [void]$builder.Append($character)
-            continue
+    $settled = New-Object System.Collections.Generic.List[string]
+    $currentWord = ''
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -ge $CursorPosition) {
+            break
         }
 
-        if ([char]::IsWhiteSpace($character) -and -not $quoteChar) {
-            if ($builder.Length -gt 0) {
-                $tokens.Add($builder.ToString())
-                [void]$builder.Clear()
-            }
-
-            continue
+        if ($extent.EndOffset -ge $CursorPosition) {
+            $currentWord = $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
+            break
         }
 
-        [void]$builder.Append($character)
-    }
-
-    $hasTrailingSpace = $prefix -match '\s$'
-    if ($builder.Length -gt 0) {
-        $tokens.Add($builder.ToString())
-    }
-
-    if ($hasTrailingSpace) {
-        return [pscustomobject]@{
-            TokensBeforeCurrent = @($tokens)
-            CurrentToken        = ''
-        }
-    }
-
-    if ($tokens.Count -gt 0) {
-        return [pscustomobject]@{
-            TokensBeforeCurrent = @($tokens | Select-Object -First ($tokens.Count - 1))
-            CurrentToken        = $tokens[$tokens.Count - 1]
-        }
+        $value = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $extent.Text }
+        $settled.Add($value)
     }
 
     [pscustomobject]@{
-        TokensBeforeCurrent = @()
-        CurrentToken        = ''
-    }
-}
-
-function Get-AutorunscArgumentsFromTokenState {
-    param([pscustomobject]$TokenState)
-
-    [pscustomobject]@{
-        ArgumentsBeforeCurrent = @($TokenState.TokensBeforeCurrent | Select-Object -Skip 1)
-        CurrentArgument        = $TokenState.CurrentToken
+        ArgumentsBeforeCurrent = @($settled.ToArray())
+        CurrentArgument        = $currentWord
     }
 }
 
@@ -242,6 +187,55 @@ function Get-AutorunscUniqueCompletions {
     @($unique.ToArray())
 }
 
+function Select-AutorunscLocalDrive {
+    # Passes ready local drives. DriveType comes from the local drive table, so a mapped network
+    # drive is dropped before IsReady could wait on its server.
+    param([Parameter(ValueFromPipeline)]$Drive)
+
+    process {
+        if ($Drive.DriveType -ne [System.IO.DriveType]::Network -and $Drive.IsReady) {
+            $Drive
+        }
+    }
+}
+
+function Test-AutorunscLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-AutorunscPathCompletions {
     param(
         [string]$CurrentWord,
@@ -262,11 +256,7 @@ function Get-AutorunscPathCompletions {
     # directory, so start them at the volume roots instead of the cwd listing.
     if ($DirectoriesOnly -and [string]::IsNullOrWhiteSpace($typedValue)) {
         try {
-            foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
-                if (-not $drive.IsReady) {
-                    continue
-                }
-
+            foreach ($drive in @([System.IO.DriveInfo]::GetDrives() | Select-AutorunscLocalDrive)) {
                 [void]$results.Add((New-AutorunscCompletionResult -CompletionText (ConvertTo-AutorunscQuotedValue -Value $drive.Name -QuoteChar $quoteChar) -ListItemText $drive.Name -ResultType 'ParameterValue' -ToolTip $ToolTip))
             }
         } catch {
@@ -292,7 +282,10 @@ function Get-AutorunscPathCompletions {
         $leaf = $typedValue.Substring($separatorIndex + 1)
     }
 
-    $items = if (-not (Test-Path -LiteralPath $parentPath -PathType Container -ErrorAction Ignore)) {
+    # Only a local file system directory is tested and enumerated; anything else gets the
+    # typed-text echo below, so PowerShell's own file completion does not retry it either.
+    $items = if (-not (Test-AutorunscLocalDirectory -Path $parentPath) -or
+        -not (Test-Path -LiteralPath $parentPath -PathType Container -ErrorAction Ignore)) {
         @()
     } elseif ($DirectoriesOnly) {
         @(Get-ChildItem -LiteralPath $parentPath -Directory -Force -ErrorAction Ignore)
@@ -434,13 +427,7 @@ function Complete-Autorunsc {
 
     Initialize-AutorunscCompletionCatalog
 
-    $line = if ($CommandAst.Extent -and $null -ne $CommandAst.Extent.Text) { $CommandAst.Extent.Text } else { $CommandAst.ToString() }
-    $relativeCursor = $CursorPosition - $CommandAst.Extent.StartOffset
-    if ($relativeCursor -gt $line.Length) {
-        $line = $line.PadRight($relativeCursor)
-    }
-    $tokenState = Get-AutorunscTokenState -Line $line -CursorPosition $relativeCursor
-    $argumentsState = Get-AutorunscArgumentsFromTokenState -TokenState $tokenState
+    $argumentsState = Get-AutorunscWordState -CommandAst $CommandAst -CursorPosition $CursorPosition
     $state = Get-AutorunscCommandState -ArgumentsBeforeCurrent $argumentsState.ArgumentsBeforeCurrent
     $currentWord = $argumentsState.CurrentArgument
     $results = New-Object System.Collections.Generic.List[object]
@@ -449,8 +436,14 @@ function Complete-Autorunsc {
         'Selection' {
             # Help's usage line is '-a <*|bcdeghi klmnoprstw>': category letters may be
             # concatenated, so a typed run of letters is a prefix to extend, not a token
-            # to match. Offer the run itself first, then every letter not yet in it.
-            $typedValue = Remove-AutorunscOuterQuotes -Value $currentWord
+            # to match. Offer the run itself first, then every letter not yet in it. A quoted
+            # run ('ls) is matched by its value and completed in the quote that was typed.
+            $typedValue = ConvertFrom-AutorunscTypedWord -Value $currentWord
+            if ($null -eq $typedValue) {
+                return @()
+            }
+
+            $quoteChar = if ($currentWord -match '^[''"\u2018-\u201E]') { $currentWord.Substring(0, 1) } else { '' }
             if ($typedValue -match '^[A-Za-z]+$') {
                 $letterSpecs = @($script:AutorunscCompletionCatalog.SelectionValues | Where-Object { $_.Token -ne '*' })
                 $known = @{}
@@ -465,7 +458,7 @@ function Complete-Autorunsc {
                 }
 
                 $describedRun = (@($typedLetters | ForEach-Object { $known[$_] }) -join ' ')
-                [void]$results.Add((New-AutorunscCompletionResult -CompletionText $typedValue -ListItemText $typedValue -ResultType 'ParameterValue' -ToolTip $describedRun))
+                [void]$results.Add((New-AutorunscCompletionResult -CompletionText (ConvertTo-AutorunscQuotedValue -Value $typedValue -QuoteChar $quoteChar) -ListItemText $typedValue -ResultType 'ParameterValue' -ToolTip $describedRun))
 
                 foreach ($selection in $letterSpecs) {
                     if ($selection.Token.ToLowerInvariant() -in $typedLetters) {
@@ -473,7 +466,7 @@ function Complete-Autorunsc {
                     }
 
                     $clustered = $typedValue + $selection.Token
-                    [void]$results.Add((New-AutorunscCompletionResult -CompletionText $clustered -ListItemText $clustered -ResultType 'ParameterValue' -ToolTip ('Add ' + $selection.Description)))
+                    [void]$results.Add((New-AutorunscCompletionResult -CompletionText (ConvertTo-AutorunscQuotedValue -Value $clustered -QuoteChar $quoteChar) -ListItemText $clustered -ResultType 'ParameterValue' -ToolTip ('Add ' + $selection.Description)))
                 }
 
                 return Get-AutorunscUniqueCompletions -Results @($results.ToArray())
@@ -485,7 +478,7 @@ function Complete-Autorunsc {
                     continue
                 }
 
-                [void]$results.Add((New-AutorunscCompletionResult -CompletionText $selection.Token -ListItemText $selection.Token -ResultType 'ParameterValue' -ToolTip $selection.Description))
+                [void]$results.Add((New-AutorunscCompletionResult -CompletionText (ConvertTo-AutorunscQuotedValue -Value $selection.Token -QuoteChar $quoteChar) -ListItemText $selection.Token -ResultType 'ParameterValue' -ToolTip $selection.Description))
             }
 
             return Get-AutorunscUniqueCompletions -Results @($results.ToArray())
@@ -530,14 +523,21 @@ function Complete-Autorunsc {
             } elseif ($state.OfflinePaths -eq 1) {
                 $results.AddRange((Get-AutorunscPathCompletions -CurrentWord $currentWord -ToolTip 'Offline user profile path.' -Placeholder '<offline-userprofile>' -DirectoriesOnly))
             } else {
-                $terminalText = if ([string]::IsNullOrWhiteSpace($currentWord)) { '<no-more-arguments>' } else { $currentWord }
-                $results.Add((New-AutorunscCompletionResult -CompletionText $terminalText -ListItemText $terminalText -ResultType 'ParameterValue' -ToolTip 'Autorunsc accepts no further positional arguments after -z <systemroot> <userprofile>.'))
+                if (-not [string]::IsNullOrWhiteSpace($currentWord)) {
+                    $results.Add((New-AutorunscCompletionResult -CompletionText $currentWord -ListItemText $currentWord -ResultType 'ParameterValue' -ToolTip 'Autorunsc accepts no further positional arguments after -z <systemroot> <userprofile>.'))
+                }
+            }
+        } elseif ($state.Positionals.Count -gt 0) {
+            # Autorunsc takes a single [user] operand; once it is supplied no other user fits.
+            if (-not [string]::IsNullOrWhiteSpace($currentWord)) {
+                $results.Add((New-AutorunscCompletionResult -CompletionText $currentWord -ListItemText $currentWord -ResultType 'ParameterValue' -ToolTip 'Autorunsc accepts a single user argument.'))
             }
         } else {
             Update-AutorunscUserProfiles
             $typedValue = ConvertFrom-AutorunscTypedWord -Value $currentWord
             $quoteChar = if ($currentWord -match '^[''"\u2018-\u201E]') { $currentWord.Substring(0, 1) } else { '' }
-            foreach ($userName in @('*', $env:USERNAME) + $script:AutorunscCompletionCatalog.UserProfiles + @('<user>')) {
+            # USERNAME is unset off Windows.
+            foreach ($userName in @(@('*', $env:USERNAME) + $script:AutorunscCompletionCatalog.UserProfiles | Where-Object { $_ })) {
                 if ($null -eq $typedValue) {
                     break
                 }
@@ -548,10 +548,16 @@ function Complete-Autorunsc {
                 }
 
                 # Profile folder names may hold spaces or other PowerShell metacharacters.
-                $userText = if ($userName -eq '<user>') { $userName } else { ConvertTo-AutorunscQuotedValue -Value $userName -QuoteChar $quoteChar }
+                $userText = ConvertTo-AutorunscQuotedValue -Value $userName -QuoteChar $quoteChar
                 [void]$results.Add((New-AutorunscCompletionResult -CompletionText $userText -ListItemText $userName -ResultType 'ParameterValue' -ToolTip 'User account name or * for all profiles.'))
             }
         }
+    }
+
+    # A typed UNC word that no slot answered gets a handled no-result, so PowerShell's
+    # filename fallback does not retry the host.
+    if ($results.Count -eq 0 -and (ConvertFrom-AutorunscTypedWord -Value $currentWord) -match '^[\\/]{2}') {
+        return $null
     }
 
     Get-AutorunscUniqueCompletions -Results @($results.ToArray())

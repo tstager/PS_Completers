@@ -165,7 +165,11 @@ function Get-PythonCommandLineState {
     }
 
     $safeCursor = [Math]::Min([Math]::Max($relativeCursor, 0), $line.Length)
-    $prefix = $line.Substring(0, $safeCursor)
+    # Arguments start after the command-name element, so an invocation operator in front
+    # of it ('& python') is never read as an argument.
+    $argumentStart = if ($null -eq $CommandAst) { 0 } else { $CommandAst.CommandElements[0].Extent.EndOffset - $CommandAst.Extent.StartOffset }
+    $argumentStart = [Math]::Min($argumentStart, $safeCursor)
+    $prefix = $line.Substring($argumentStart, $safeCursor - $argumentStart)
     $tokens = New-Object System.Collections.Generic.List[string]
     $builder = New-Object System.Text.StringBuilder
     $quoteKind = ''
@@ -224,20 +228,10 @@ function Get-PythonCommandLineState {
 function Get-PythonArgumentState {
     param([pscustomobject]$CommandLineState)
 
-    $tokensBeforeCurrent = @($CommandLineState.TokensBeforeCurrent)
     $currentArgument = if ($null -eq $CommandLineState.CurrentToken) { '' } else { $CommandLineState.CurrentToken }
-    $argumentsBeforeCurrent = if ($tokensBeforeCurrent.Count -gt 0) {
-        @($tokensBeforeCurrent | Select-Object -Skip 1)
-    } else {
-        @()
-    }
-
-    if ($tokensBeforeCurrent.Count -eq 0 -and $currentArgument -match '^(?i:python(?:\.exe)?)$') {
-        $currentArgument = ''
-    }
 
     [pscustomobject]@{
-        ArgumentsBeforeCurrent = $argumentsBeforeCurrent
+        ArgumentsBeforeCurrent = @($CommandLineState.TokensBeforeCurrent)
         CurrentArgument        = $currentArgument
     }
 }
@@ -294,8 +288,36 @@ function Get-PythonCompletionContext {
             continue
         }
 
+        if ($argument.Length -gt 2 -and $argument.StartsWith('-', [System.StringComparison]::Ordinal) -and -not $argument.StartsWith('--', [System.StringComparison]::Ordinal)) {
+            # A short-option cluster (-Bm, -mhttp.server, -cprint(1), -Wignore): python reads
+            # switches until one that takes a value; the rest of the word is that value, or the
+            # next word is. A -c or -m value ends python's own options.
+            for ($index = 1; $index -lt $argument.Length; $index++) {
+                $spec = $null
+                if (-not $optionMap.TryGetValue('-' + $argument[$index], [ref]$spec)) {
+                    break
+                }
+
+                if ([string]::IsNullOrWhiteSpace($spec.ValueKind)) {
+                    continue
+                }
+
+                if ($index -eq $argument.Length - 1) {
+                    $pendingValueKind = $spec.ValueKind
+                } elseif ($spec.ValueKind -eq 'CommandString') {
+                    $terminalMode = 'CommandTail'
+                } elseif ($spec.ValueKind -eq 'ModuleName') {
+                    $terminalMode = 'ModuleTail'
+                }
+
+                break
+            }
+
+            continue
+        }
+
         if ($argument.StartsWith('-', [System.StringComparison]::Ordinal) -and $argument.Length -gt 1) {
-            # Unknown or clustered switch: it is not the program operand.
+            # Unknown switch: it is not the program operand.
             continue
         }
 
@@ -405,8 +427,7 @@ function Get-PythonClosedValueCompletions {
     }
 
     if ($results.Count -eq 0) {
-        $fallback = if ([string]::IsNullOrWhiteSpace($CurrentWord)) { '<value>' } else { $CurrentWord }
-        [void]$results.Add((New-PythonCompletionResult -CompletionText $fallback -ResultType 'ParameterValue' -ToolTip $ToolTip))
+        return @(Get-PythonPlaceholderCompletions -CurrentWord $CurrentWord -Placeholder '<value>' -ToolTip $ToolTip)
     }
 
     @($results.ToArray())
@@ -419,9 +440,11 @@ function Get-PythonPlaceholderCompletions {
         [string]$ToolTip
     )
 
-    $completionText = if ([string]::IsNullOrWhiteSpace($CurrentWord)) { $Placeholder } else { $CurrentWord }
+    # The placeholder is menu text only ('<' is a redirection to PowerShell): accepting it
+    # keeps the typed word.
+    $completionText = if ([string]::IsNullOrWhiteSpace($CurrentWord)) { ' ' } else { $CurrentWord }
     @(
-        New-PythonCompletionResult -CompletionText $completionText -ResultType 'ParameterValue' -ToolTip $ToolTip
+        New-PythonCompletionResult -CompletionText $completionText -ResultType 'ParameterValue' -ToolTip $ToolTip -ListItemText $Placeholder
     )
 }
 

@@ -502,12 +502,14 @@ function Test-WtcliLiveTerminal {
 }
 
 function Invoke-WtcliJsonQuery {
-    # Runs one read-only `wtcli --json <args>` query with a short timeout. Successful results are
-    # cached for $TtlSeconds and failures for 10 seconds, so a dead server costs one Tab, not every Tab.
+    # Runs one read-only `wtcli --json <args>` query with a short timeout, capped by $Deadline when
+    # a walk passes one; a spent deadline runs nothing. Successful results are cached for
+    # $TtlSeconds and failures for 10 seconds, so a dead server costs one Tab, not every Tab.
     param(
         [string[]]$Arguments,
         [string]$Property,
-        [int]$TtlSeconds = 5
+        [int]$TtlSeconds = 5,
+        [datetime]$Deadline = [datetime]::MaxValue
     )
 
     if (-not (Test-WtcliLiveTerminal)) {
@@ -524,9 +526,15 @@ function Invoke-WtcliJsonQuery {
         }
     }
 
+    $remainingMs = ($Deadline - [DateTime]::UtcNow).TotalMilliseconds
+    $timeoutMs = if ($remainingMs -ge 1500) { 1500 } else { [int][Math]::Max(0, $remainingMs) }
+    if ($timeoutMs -le 0) {
+        return @()
+    }
+
     $items = @()
     $ok = $false
-    $result = Invoke-WtcliCapture -Arguments (@('--json') + $Arguments) -TimeoutMs 1500
+    $result = Invoke-WtcliCapture -Arguments (@('--json') + $Arguments) -TimeoutMs $timeoutMs
     if ($null -ne $result -and $result.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($result.Output) -and
         (Test-Json -Json $result.Output -ErrorAction Ignore)) {
         $data = ConvertFrom-Json -InputObject $result.Output -AsHashtable -ErrorAction Ignore
@@ -536,21 +544,32 @@ function Invoke-WtcliJsonQuery {
         }
     }
 
-    $cache[$key] = @{ Ok = $ok; Time = [DateTime]::UtcNow; Items = $items }
+    # A failure under a wait the deadline shortened says nothing about the server, so it is not
+    # cached; the next walk retries that query.
+    if ($ok -or $timeoutMs -ge 1500) {
+        $cache[$key] = @{ Ok = $ok; Time = [DateTime]::UtcNow; Items = $items }
+    }
+
     return $items
 }
 
 function Get-WtcliWindows {
-    return @(Invoke-WtcliJsonQuery -Arguments @('list-windows') -Property 'windows')
+    param([datetime]$Deadline = [datetime]::MaxValue)
+
+    return @(Invoke-WtcliJsonQuery -Arguments @('list-windows') -Property 'windows' -Deadline $Deadline)
 }
 
 function Get-WtcliTabs {
-    param([string]$WindowId)
+    # One tab list per window; every query shares one 2.5 second deadline unless a caller passes its own.
+    param(
+        [string]$WindowId,
+        [datetime]$Deadline = [DateTime]::UtcNow.AddMilliseconds(2500)
+    )
 
-    $windowIds = if ($WindowId -match '^\d+$') { @($WindowId) } else { @(Get-WtcliWindows | ForEach-Object { [string]$_['window_id'] }) }
+    $windowIds = if ($WindowId -match '^\d+$') { @($WindowId) } else { @(Get-WtcliWindows -Deadline $Deadline | ForEach-Object { [string]$_['window_id'] }) }
     $tabs = New-Object System.Collections.Generic.List[object]
     foreach ($id in $windowIds) {
-        foreach ($tab in @(Invoke-WtcliJsonQuery -Arguments @('list-tabs', '-w', $id) -Property 'tabs')) {
+        foreach ($tab in @(Invoke-WtcliJsonQuery -Arguments @('list-tabs', '-w', $id) -Property 'tabs' -Deadline $Deadline)) {
             [void]$tabs.Add(@{ Window = $id; Tab = [string]$tab['tab_id']; Title = [string]$tab['title']; Active = [bool]$tab['is_active'] })
         }
     }
@@ -559,8 +578,9 @@ function Get-WtcliTabs {
 }
 
 function Get-WtcliPanes {
-    # list-panes covers one tab, so every pane takes one query per tab. The walk stops after
-    # 2.5 seconds and the whole result is cached for 5 seconds.
+    # list-panes covers one tab, so every pane takes one query per tab. The window, tab and pane
+    # lists share one 2.5 second deadline, each wait capped by the time left, and a complete result
+    # is cached for 5 seconds.
     $cache = Get-WtcliCache -Name 'WtcliQueryCache'
     $entry = $cache['#panes']
     if ($null -ne $entry -and ([DateTime]::UtcNow - $entry.Time).TotalSeconds -lt 5) {
@@ -568,13 +588,9 @@ function Get-WtcliPanes {
     }
 
     $panes = New-Object System.Collections.Generic.List[object]
-    $timer = [System.Diagnostics.Stopwatch]::StartNew()
-    foreach ($tab in @(Get-WtcliTabs)) {
-        if ($timer.ElapsedMilliseconds -gt 2500) {
-            break
-        }
-
-        foreach ($pane in @(Invoke-WtcliJsonQuery -Arguments @('list-panes', '-w', $tab.Window, '-t', $tab.Tab) -Property 'panes')) {
+    $deadline = [DateTime]::UtcNow.AddMilliseconds(2500)
+    foreach ($tab in @(Get-WtcliTabs -Deadline $deadline)) {
+        foreach ($pane in @(Invoke-WtcliJsonQuery -Arguments @('list-panes', '-w', $tab.Window, '-t', $tab.Tab) -Property 'panes' -Deadline $deadline)) {
             $id = [string]$pane['session_id']
             if ($id) {
                 [void]$panes.Add(@{ Id = $id; Pid = [string]$pane['pid']; Active = [bool]$pane['is_active']; Window = $tab.Window; Tab = $tab.Tab; Title = $tab.Title })
@@ -582,8 +598,13 @@ function Get-WtcliPanes {
         }
     }
 
+    # A walk that reached the deadline may have skipped or cut short a query, so its partial list
+    # is returned but not cached.
     $items = @($panes.ToArray())
-    $cache['#panes'] = @{ Ok = $true; Time = [DateTime]::UtcNow; Items = $items }
+    if ([DateTime]::UtcNow -lt $deadline) {
+        $cache['#panes'] = @{ Ok = $true; Time = [DateTime]::UtcNow; Items = $items }
+    }
+
     return $items
 }
 
@@ -725,7 +746,7 @@ function Get-WtcliValueCandidates {
                 [void]$items.Add(@{ Value = $value; ToolTip = $Option.Description })
             }
 
-            [void]$items.Add(@{ Value = 'custom:<name>'; ToolTip = 'A custom agent provider' })
+            [void]$items.Add(@{ Value = 'custom:<name>'; ToolTip = 'A custom agent provider'; Placeholder = $true })
         }
         'clisource' {
             foreach ($value in @('copilot', 'claude', 'codex', 'gemini', 'opencode', 'antigravity')) {
@@ -738,20 +759,20 @@ function Get-WtcliValueCandidates {
             }
 
             if ($Kind -ne 'hookevent') {
-                [void]$items.Add(@{ Value = '<event-type>'; ToolTip = 'Any event type; Terminal passes unknown types through' })
+                [void]$items.Add(@{ Value = '<event-type>'; ToolTip = 'Any event type; Terminal passes unknown types through'; Placeholder = $true })
             }
         }
         'pid' {
             [void]$items.Add(@{ Value = [string]$PID; ToolTip = 'This PowerShell process' })
-            [void]$items.Add(@{ Value = '<pid>'; ToolTip = $Option.Description })
+            [void]$items.Add(@{ Value = '<pid>'; ToolTip = $Option.Description; Placeholder = $true })
         }
         default {
-            [void]$items.Add(@{ Value = (Get-WtcliPlaceholder -Option $Option); ToolTip = $Option.Description })
+            [void]$items.Add(@{ Value = (Get-WtcliPlaceholder -Option $Option); ToolTip = $Option.Description; Placeholder = $true })
         }
     }
 
     if ($null -ne $placeholder -and $items.Count -eq 0) {
-        [void]$items.Add(@{ Value = $placeholder; ToolTip = $Option.Description })
+        [void]$items.Add(@{ Value = $placeholder; ToolTip = $Option.Description; Placeholder = $true })
     }
 
     # new-tab -w 0 targets the most recent window whether or not live ids are known.
@@ -782,8 +803,8 @@ function Add-WtcliValueResults {
             continue
         }
 
-        # Placeholders are typed over, never accepted as values; they are not quoted.
-        $text = if ($value -match '<[^<>\s]+>') { $value } else { ConvertTo-WtcliQuotedValue -Value $value -QuoteChar $quoteChar }
+        # Placeholders (marked by their slot) are typed over, never accepted as values; they are not quoted.
+        $text = if ($candidate.Contains('Placeholder')) { $value } else { ConvertTo-WtcliQuotedValue -Value $value -QuoteChar $quoteChar }
         $listItemText = if ($candidate.Contains('ListItemText')) { [string]$candidate.ListItemText } else { $value }
         $item = New-WtcliCompletionResult -CompletionText ($Prefix + $text) -ToolTip ([string]$candidate.ToolTip) -ListItemText $listItemText
         if ($null -ne $item) {
@@ -878,7 +899,7 @@ function Get-WtcliPositionalCompletions {
     }
 
     $placeholder = switch ($positional.Name) { 'keys' { '<text>' } 'json' { '<json>' } default { "<$($positional.Name)>" } }
-    [void]$candidates.Add(@{ Value = $placeholder; ToolTip = $positional.Description })
+    [void]$candidates.Add(@{ Value = $placeholder; ToolTip = $positional.Description; Placeholder = $true })
 
     $results = New-Object System.Collections.Generic.List[object]
     Add-WtcliValueResults -Results $results -Candidates @($candidates.ToArray()) -RawWord $RawWord -Prefix '' -IgnoreCase $false

@@ -287,11 +287,47 @@ function Expand-StringsPathText {
     $expanded
 }
 
+function Test-StringsLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-StringsPathCompletions {
     param(
         [string]$CurrentWord,
-        [string]$ToolTip,
-        [string]$Placeholder = '<file-or-directory>'
+        [string]$ToolTip
     )
 
     $typedValue = ConvertFrom-StringsTypedWord -Value $CurrentWord
@@ -319,6 +355,21 @@ function Get-StringsPathCompletions {
         $typedParent
     }
     $enumeratePath = if ([string]::IsNullOrEmpty($typedParent)) { '.' } else { $expandedParent }
+
+    # Only a local file system directory is enumerated. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-StringsLocalDirectory -Path $enumeratePath)) {
+        if ([string]::IsNullOrEmpty($CurrentWord)) {
+            return @()
+        }
+
+        return @(New-StringsCompletionResult -CompletionText $CurrentWord -ListItemText $CurrentWord -ResultType 'ParameterValue' -ToolTip $ToolTip)
+    }
+
+    # PowerShell expands $env:NAME in a bare word but leaves CMD-style %NAME% alone, and so
+    # does strings, so a parent spelled with %NAME% is inserted as the resolved path.
+    $cmdExpanded = [System.Environment]::ExpandEnvironmentVariables($typedParent) -ne $typedParent
+
     $items = @()
     try {
         $items = @(Get-ChildItem -LiteralPath $enumeratePath -ErrorAction Ignore)
@@ -348,7 +399,7 @@ function Get-StringsPathCompletions {
         $candidate = $parent + $name
         # A bare $env:/~ prefix stays live while the name needs no quoting; a quoted word
         # would not expand it, so quoted candidates spell out the expanded parent instead.
-        if (-not $quoteChar -and $parent -ne $valueParent -and (ConvertTo-StringsQuotedValue -Value $name) -eq $name) {
+        if (-not $quoteChar -and -not $cmdExpanded -and $parent -ne $valueParent -and (ConvertTo-StringsQuotedValue -Value $name) -eq $name) {
             $completionText = $candidate
         } else {
             $completionText = ConvertTo-StringsQuotedValue -Value ($valueParent + $name) -QuoteChar $quoteChar
@@ -357,12 +408,8 @@ function Get-StringsPathCompletions {
         [void]$results.Add((New-StringsCompletionResult -CompletionText $completionText -ListItemText $candidate -ResultType 'ParameterValue' -ToolTip $ToolTip))
     }
 
-    # With nothing typed, the placeholder keeps the slot visible; with a typed value that
-    # matches nothing, return nothing so PowerShell's own path completion can take over.
-    if ($results.Count -eq 0 -and [string]::IsNullOrWhiteSpace($CurrentWord)) {
-        [void]$results.Add((New-StringsCompletionResult -CompletionText $Placeholder -ListItemText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip))
-    }
-
+    # A typed value that matches nothing returns nothing, so PowerShell's own path completion
+    # can take over.
     @($results.ToArray())
 }
 
@@ -452,7 +499,9 @@ function Complete-Strings {
     }
 
     $results = New-Object System.Collections.Generic.List[object]
-    $wantsSwitches = [string]::IsNullOrEmpty($currentWord) -or $currentWord.StartsWith('-') -or $currentWord.StartsWith('/')
+    # A word opening with // or /\ is a UNC path, not a /switch, so it takes the guarded path route.
+    $isSwitchWord = $currentWord.StartsWith('-') -or ($currentWord.StartsWith('/') -and $currentWord -notmatch '^/[\\/]')
+    $wantsSwitches = [string]::IsNullOrEmpty($currentWord) -or $isSwitchWord
 
     if ($wantsSwitches) {
         foreach ($switchSpec in $script:StringsCompletionCatalog.Switches) {
@@ -469,8 +518,8 @@ function Complete-Strings {
         }
     }
 
-    if (-not $currentWord.StartsWith('-') -and -not $currentWord.StartsWith('/')) {
-        foreach ($item in (Get-StringsPathCompletions -CurrentWord $currentWord -ToolTip 'File or directory to scan for strings.' -Placeholder '<file-or-directory>')) {
+    if (-not $isSwitchWord) {
+        foreach ($item in (Get-StringsPathCompletions -CurrentWord $currentWord -ToolTip 'File or directory to scan for strings.')) {
             [void]$results.Add($item)
         }
     }

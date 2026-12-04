@@ -44,7 +44,9 @@ Before the command slot is chosen, the completer suggests safe remote-target for
 A partially typed `\\host` that matches none of these is echoed back, so the slot
 never proposes a `<command>` placeholder where only a host name is legal.
 
-When the current token starts with `@`, completion switches to local path completion for the file portion while preserving the `@` prefix. Path completion handles a trailing separator and the `.` / `..` leaves, so `@.\` and `-c .\` enumerate the current directory. A UNC copy source (`-c \\server\share\...`) is never enumerated: resolving the share can block the prompt for seconds on an unknown host, so the typed path is echoed back unchanged.
+`@file` is only the menu label: a bare `@file` would be read by PowerShell as a splat, so accepting it inserts `'@.\'`, the quoted start of a local `@file` path that a second Tab completes. Likewise `\\<computer>` inserts only `\\`, to type the host name after, because `<` is a PowerShell redirection.
+
+When the current token starts with `@`, completion switches to local path completion for the file portion while preserving the `@` prefix. Path completion handles a trailing separator and the `.` / `..` leaves, so `@.\` and `-c .\` enumerate the current directory. Only a directory on a local FileSystem drive is listed: a UNC path in either spelling (`\\server\share\...` or `//server/share/...`), a mapped network drive, an unknown drive or a non-FileSystem drive is never tested or enumerated, for `@file` and for the `-c` copy source alike, because resolving a share can block the prompt for seconds on an unknown host. The typed path is echoed back unchanged instead, also with the cursor mid-word (`@//pro|be.invalid/share` is not read as the local root `\` plus `pro`).
 
 The word being completed is the parser's element under the cursor, cut at the cursor, so an open quote that contains a space (`-c "C:\Program Fi`, `'@C:\Program Fi`) stays one path. The word is read from the command line itself rather than from `$wordToComplete`, which a registered completer receives with `$name` already expanded (`cost$1.txt` would arrive as `cost.txt`). With the cursor mid-word, Tab replaces the whole word, and a typed value that matches nothing is echoed back whole, so text after the cursor is never lost.
 
@@ -64,14 +66,16 @@ The completer covers the locally validated help surface, including:
 
 Value-aware slots return placeholders or sample values instead of falling back to filesystem completion:
 
-- `-u` -> `<username>`, `<domain\user>`, `$env:USERDOMAIN\$env:USERNAME`
-- `-p` -> `<password>`
+- `-u` -> `<username>`, `$env:USERDOMAIN\$env:USERNAME`
+- `-p` -> nothing: the password slot never offers, inserts or echoes anything, typed or not, and returns `$null`, which PowerShell reads as a handled answer with no completions, so the typed secret never appears in the menu and filesystem fallback does not run
 - `-n` -> timeout samples
-- `-r` -> `PSEXESVC`, `<service-name>`
+- `-r` -> `PSEXESVC`
 - `-i` -> session samples
 - `-w` -> `<remote-directory>`
 - `-g` -> processor-group samples
-- `-a` -> `1`..`n` for up to eight CPUs, the documented `2,4` example, and `<cpu-list>`; help numbers CPUs from 1, so `0` is not offered
+- `-a` -> `1`..`n` for up to eight CPUs and the documented `2,4` example; help numbers CPUs from 1, so `0` is not offered. The example is inserted as `'2,4'`: a bare `2,4` is a PowerShell array, which psexec would receive as two arguments
+
+A `<name>` placeholder is only the menu label: `<` is a PowerShell redirection, so accepting one inserts an empty quoted value (`''`) to fill in.
 
 Every hint list is filtered by the text already typed, and when nothing matches
 that text is echoed back, so Tab never rewrites a partially typed value into an
@@ -88,12 +92,16 @@ would anywhere else.
 
 With a `\\computer` target and no `-c`, the command and later arguments are treated conservatively:
 
-- the first command slot returns placeholder/echo results such as `<command>`
-- later arguments return placeholder/echo results such as `<argument>`
+- a typed first command word is echoed back
+- later arguments get the `<argument>` label (inserting `''`) or an echo
 
 That suppresses generic filesystem fallback without pretending the local machine knows the remote command environment.
 
 With `-c`, or with no remote target at all, the first command slot uses local executable/path completion because the argument names a local program or script.
+
+PsExec's own switches end at the command: every later word is an argument of the child program, so `psexec cmd.exe -n ` or `psexec -c tool.exe ` gets the `<argument>` placeholder or an echo, never PsExec timeouts or more executables.
+
+After `-?` or `/?` nothing more is offered, because PsExec prints its usage and ignores the rest of the line: the completer returns `$null`, a handled answer with no completions, so Tab does not fall back to file names either. A quoted `'-?'` or `"/?"` counts too, because PowerShell drops the quotes before psexec sees the word.
 
 Tokens to the right of the cursor never classify the current slot: the element list is truncated at the cursor, so a mid-line completion sees only what was typed to its left.
 

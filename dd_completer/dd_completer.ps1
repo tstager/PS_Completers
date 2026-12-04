@@ -9,10 +9,10 @@ function Get-DdCompletionOptions {
         return $cache.Value
     }
 
-    $fallbackOptions = @('--if=', '--of=', '--bs=', '--ibs=', '--obs=', '--skip=', '--seek=', '--count=', '--conv=', '--status=', '--help', '--version')
+    $fallbackOptions = @('--help', '--version')
     $commandCandidates = @('dd.exe', 'dd')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -85,13 +85,14 @@ function New-DdCompletionResult {
 }
 
 function ConvertFrom-DdTypedWord {
-    # The value of a typed word. A word holding a quote (ASCII or typographic) is read by the
-    # PowerShell tokenizer as one command argument, which drops the quotes and undoes that quote
-    # style's escapes (if='sp'a reads as if=spa). $null when the word is not a single argument
-    # token ('sp a'.tx), so nothing is offered rather than replacing text the value lost.
+    # The value of a typed word. A word holding a quote (ASCII or typographic) or a backtick is
+    # read by the PowerShell tokenizer as one command argument, which drops the quotes and undoes
+    # the escapes (if='sp'a reads as if=spa, `\\host\share as \\host\share). $null when the word
+    # is not a single argument token ('sp a'.tx), so nothing is offered rather than replacing text
+    # the value lost.
     param([string]$Value)
 
-    if ($Value -notmatch '[''"\u2018-\u201E]') {
+    if ($Value -notmatch '[''"\u2018-\u201E`]') {
         return $Value
     }
 
@@ -150,12 +151,70 @@ function Get-DdCurrentToken {
     ''
 }
 
+function Get-DdCurrentTokenTail {
+    # The part of the word under the cursor that lies right of it. PowerShell replaces the whole
+    # word with a completion, so an echo that leaves the line unchanged ends with this text.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-DdLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    # Two leading separators make a UNC path on Windows only; elsewhere //usr is the path /usr.
+    if ($IsWindows -and $Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or ($IsWindows -and $resolved -match '^[\\/]{2}')) {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-DdPathCompletions {
-    # $InputPath is the whole typed word; $Attached is an option head it starts with (if=), which
-    # the caller puts back in front of each candidate.
+    # $InputPath is the typed word up to the cursor; $Attached is an option head it starts with
+    # (if=), which the caller puts back in front of each candidate. $Tail is the part of the word
+    # right of the cursor, kept in the echo of a nonlocal word.
     param(
         [string]$InputPath,
-        [string]$Attached = ''
+        [string]$Attached = '',
+        [string]$Tail = ''
     )
 
     $cleanInput = ConvertFrom-DdTypedWord -Value $InputPath
@@ -170,7 +229,9 @@ function Get-DdPathCompletions {
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
         $parent = '.'
         $leaf = ''
-    } elseif ($cleanInput -match '[\\/]+$') {
+    } elseif ($cleanInput -match '[\\/]+$' -or ($IsWindows -and $cleanInput -match '^[\\/]{2}')) {
+        # A UNC word (\\host, //host/share/x) is its own parent: Split-Path reads //host as the
+        # local root \.
         $parent = $cleanInput
         $leaf = ''
     } else {
@@ -180,6 +241,18 @@ function Get-DdPathCompletions {
         }
 
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-DdLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($typedValue)) {
+            return @()
+        }
+
+        # PowerShell replaces the whole word, so the echo keeps the text right of the cursor.
+        $echo = $typedValue + $Tail
+        return New-DdCompletionResult -CompletionText $echo -ListItemText $echo -ResultType 'ParameterValue' -ToolTip $echo
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
@@ -228,11 +301,12 @@ function Get-DdPathCompletions {
 
 function Get-DdOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
         [string]$CurrentWord,
-        [string]$WordToComplete
+        [string]$WordToComplete,
+        [string]$Tail
     )
 
+    # dd reads only key=value operands: a value is completed only attached to its key.
     $option = $null
     $prefix = $CurrentWord
     $attached = ''
@@ -240,52 +314,45 @@ function Get-DdOptionValueCompletions {
         $option = $Matches['option']
         $prefix = $Matches['value']
         $attached = $option + '='
-    } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
     }
 
+    # A metavariable such as <size> is only the menu label (Text) of an editable example (Insert),
+    # so dd never receives the literal text 'bs=<size>'.
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
     $table['if'] = 'path'
     $table['of'] = 'path'
     $table['bs'] = @(
-        @{ Text = '<size>'; Tip = 'Size, suffixes K, M, G accepted.' }
+        @{ Text = '<size>'; Insert = '512'; Tip = 'Size, suffixes K, M, G accepted; inserts the example 512.' }
         @{ Text = '1K'; Tip = '1 KiB.' }
         @{ Text = '1M'; Tip = '1 MiB.' }
         @{ Text = '1G'; Tip = '1 GiB.' }
     )
     $table['ibs'] = @(
-        @{ Text = '<size>'; Tip = 'Size, suffixes K, M, G accepted.' }
+        @{ Text = '<size>'; Insert = '512'; Tip = 'Size, suffixes K, M, G accepted; inserts the example 512.' }
         @{ Text = '1K'; Tip = '1 KiB.' }
         @{ Text = '1M'; Tip = '1 MiB.' }
         @{ Text = '1G'; Tip = '1 GiB.' }
     )
     $table['obs'] = @(
-        @{ Text = '<size>'; Tip = 'Size, suffixes K, M, G accepted.' }
+        @{ Text = '<size>'; Insert = '512'; Tip = 'Size, suffixes K, M, G accepted; inserts the example 512.' }
         @{ Text = '1K'; Tip = '1 KiB.' }
         @{ Text = '1M'; Tip = '1 MiB.' }
         @{ Text = '1G'; Tip = '1 GiB.' }
     )
     $table['cbs'] = @(
-        @{ Text = '<size>'; Tip = 'Size, suffixes K, M, G accepted.' }
+        @{ Text = '<size>'; Insert = '512'; Tip = 'Size, suffixes K, M, G accepted; inserts the example 512.' }
         @{ Text = '1K'; Tip = '1 KiB.' }
         @{ Text = '1M'; Tip = '1 MiB.' }
         @{ Text = '1G'; Tip = '1 GiB.' }
     )
     $table['count'] = @(
-        @{ Text = '<blocks>'; Tip = 'Number of blocks.' }
+        @{ Text = '<blocks>'; Insert = '1'; Tip = 'Number of blocks; inserts the example 1.' }
     )
     $table['skip'] = @(
-        @{ Text = '<blocks>'; Tip = 'Number of blocks.' }
+        @{ Text = '<blocks>'; Insert = '1'; Tip = 'Number of blocks; inserts the example 1.' }
     )
     $table['seek'] = @(
-        @{ Text = '<blocks>'; Tip = 'Number of blocks.' }
+        @{ Text = '<blocks>'; Insert = '1'; Tip = 'Number of blocks; inserts the example 1.' }
     )
     $table['conv'] = @(
         @{ Text = 'ascii'; Tip = 'EBCDIC to ASCII.' }
@@ -373,8 +440,8 @@ function Get-DdOptionValueCompletions {
     $spec = $table[$option]
     if ($spec -is [string] -and $spec -eq 'path') {
         return @(
-            foreach ($result in Get-DdPathCompletions -InputPath $CurrentWord -Attached $attached) {
-                New-DdCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType 'ProviderItem' -ToolTip $result.ToolTip
+            foreach ($result in Get-DdPathCompletions -InputPath $CurrentWord -Attached $attached -Tail $Tail) {
+                New-DdCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip
             }
         )
     }
@@ -401,7 +468,8 @@ function Get-DdOptionValueCompletions {
     @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal) -and -not ($usedSymbols -ccontains $entry.Text)) {
-                New-DdCompletionResult -CompletionText ($attached + $listHead + $entry.Text).Substring($emitFrom) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                $insert = if ($entry.ContainsKey('Insert')) { $entry.Insert } else { $entry.Text }
+                New-DdCompletionResult -CompletionText ($attached + $listHead + $insert).Substring($emitFrom) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
@@ -426,8 +494,9 @@ function Complete-Dd {
     )
 
     $currentWord = Get-DdCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $tail = Get-DdCurrentTokenTail -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-DdOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -WordToComplete $wordToComplete)
+    $optionValues = @(Get-DdOptionValueCompletions -CurrentWord $currentWord -WordToComplete $wordToComplete -Tail $tail)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
@@ -446,7 +515,7 @@ function Complete-Dd {
         )
     }
 
-    Get-DdPathCompletions -InputPath $currentWord
+    Get-DdPathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'dd', 'dd.exe' -ScriptBlock {

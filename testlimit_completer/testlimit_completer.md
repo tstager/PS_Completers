@@ -4,7 +4,7 @@
 
 `testlimit_completer.ps1` registers a native PowerShell completer for `testlimit`, `testlimit.exe`, `Testlimit`, and `Testlimit.exe`.
 
-It is fully static and numeric-placeholder-driven, and it models the v5.24 usage
+It is fully static and numeric-sample-driven, and it models the v5.24 usage
 grammar rather than a flat switch list:
 
 ```text
@@ -73,23 +73,34 @@ context-specific nested switches:
 - `-i` is only suggested after `-u`
 - `-c` "must be the last option specified", so once it is present no further
   switch is suggested
-- `-?` and `/?` are offered while no other switch has been consumed
+- `-?` and `/?` are offered while no other switch has been consumed; help is
+  terminal, so after `-?` or `/?` nothing is offered (a null result, which
+  PowerShell 7.7 and later read as "no completions")
 - a `-` or `/` typed inside a value slot completes switches, never a value
+- settled arguments are read from the parsed command by their value, so a quoted
+  `'-c'` counts as `-c`, and the word being completed is cut at the cursor, so
+  `-<TAB>accepteula` lists every legal switch, not only `-accepteula`; it is read
+  by its value too, so an open quote (`'-<TAB>`) still lists switches
+- Testlimit takes no file operand, so wherever no sample or legal switch is left
+  (`testlimit -c 10 <TAB>`) nothing is offered (a null result) instead of file names
 
 ### Numeric hint sets
 
 Representative value completions include:
 
-- MB slots -> `1`, `16`, `64`, `256`, `<mb>`
-- `-c` -> `1`, `10`, `100`, `1000`, `<count>`
-- `-e` -> `0`, `1`, `5`, `10`, `<seconds>`
-- `-g` -> `0`, `1`, `256`, `4096`, `<object-size-bytes>`
-- `-n` after `-t` -> `64`, `128`, `256`, `1024`, `<stack-kb>`
+- MB slots -> `1`, `16`, `64`, `256` (tooltip `<mb>`)
+- `-c` -> `1`, `10`, `100`, `1000` (tooltip `<count>`)
+- `-e` -> `0`, `1`, `5`, `10` (tooltip `<seconds>`)
+- `-g` -> `0`, `1`, `256`, `4096` (tooltip `<object-size-bytes>`)
+- `-n` after `-t` -> `64`, `128`, `256`, `1024` (tooltip `<stack-kb>`)
 
-Each of these slots also lists the switches that remain legal, because the value
-is optional in every case. A typed value that is not in the sample ladder is
-offered back when it is numeric; anything else collapses to the placeholder so a
-numeric-only slot never confirms invalid input.
+The `<...>` notation is only shown in the tooltip; it is never inserted, because
+an argument starting with `<` is redirection syntax to PowerShell. Each of these
+slots also lists the switches that remain legal, because the value is optional
+in every case. The samples are filtered by the text left of the cursor, and a
+whole typed number that is not in the sample ladder is offered back too, so
+`-c 1<TAB>23` lists `1`, `10`, `100`, `1000` and `123`; anything else gets no
+completion (a null result), so a numeric-only slot never confirms invalid input.
 
 ## Dependencies or external command expectations
 
@@ -114,4 +125,4 @@ Validated with `pwsh -NoProfile` and `TabExpansion2`, including both bare and `.
 ## Limitations / notes
 
 - The completer does not try to model the full stress-workflow semantics beyond the validated switch/value shapes.
-- It intentionally favors numeric placeholders over deeper command validation.
+- It intentionally favors numeric samples over deeper command validation.

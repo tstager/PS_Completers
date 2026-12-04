@@ -3,6 +3,64 @@
 
 Set-StrictMode -Version 2.0
 
+function Invoke-TouchHelp {
+    # Standard output of '<Path> --help', or $null. Stdin is closed, one 3-second deadline covers
+    # both the end of the output and the exit, and output goes into a fixed 256 KB buffer, so a
+    # write past the cap faults the copy instead of growing memory. A child that fails, hangs,
+    # floods or exits non-zero yields $null and is killed with its process tree; standard error
+    # is discarded, so diagnostics never reach the parser.
+    param([string]$Path)
+
+    $text = $null
+    $started = $false
+    $errorCountBefore = $Error.Count
+    $process = [System.Diagnostics.Process]::new()
+    $bytes = [byte[]]::new(256KB)
+    $buffer = [System.IO.MemoryStream]::new($bytes, $true)
+    try {
+        $process.StartInfo = [System.Diagnostics.ProcessStartInfo]::new($Path)
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardInput = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        [void]$process.StartInfo.ArgumentList.Add('--help')
+
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $started = $process.Start()
+        $process.StandardInput.Close()
+        $copy = $process.StandardOutput.BaseStream.CopyToAsync($buffer)
+        [void]$process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        if ($copy.Wait(3000) -and
+            $process.WaitForExit([int][math]::Max(0, 3000 - $clock.ElapsedMilliseconds)) -and
+            $process.ExitCode -eq 0) {
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes, 0, [int]$buffer.Position)
+        }
+    } catch {
+        $text = $null
+    } finally {
+        if ($started) {
+            try {
+                if (-not $process.HasExited) {
+                    $process.Kill($true)
+                }
+            } catch {
+                $text = $null
+            }
+        }
+
+        $process.Dispose()
+        $buffer.Dispose()
+        # A tool that fails, hangs or floods means the static fallback, not a fault to leave
+        # in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+    }
+
+    $text
+}
+
 function Get-TouchCompletionOptions {
     $cache = Get-Variable -Name 'TouchCompletionOptions' -Scope Script -ErrorAction Ignore
     if ($null -ne $cache -and $null -ne $cache.Value) {
@@ -10,41 +68,36 @@ function Get-TouchCompletionOptions {
     }
 
     $fallbackOptions = @('-a', '-t', '-d', '--date', '-f', '-m', '-c', '--no-create', '-h', '--no-dereference', '-r', '--reference', '--time', '-V', '--version', '--help')
-    $commandCandidates = @('touch.exe', 'touch')
-    foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
-        if ($null -eq $command) {
-            continue
-        }
+    # Only the first application found is asked for help, so one deadline bounds the cold Tab.
+    $command = @('touch.exe', 'touch' | ForEach-Object { Get-Command -Name $_ -CommandType Application -ErrorAction Ignore }) | Select-Object -First 1
+    $helpOutput = if ($null -ne $command) { Invoke-TouchHelp -Path $command.Source }
+    if (-not [string]::IsNullOrWhiteSpace($helpOutput)) {
+        $helpOutput = $helpOutput -replace '\e\[[0-9;?]*[ -/]*[@-~]', ''
 
-        try {
-            $helpOutput = $null | & $command.Source --help 2>&1 | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' } | Out-String
-        } catch {
-            continue
-        }
-
-        if ([string]::IsNullOrWhiteSpace($helpOutput)) {
-            continue
-        }
-
+        # Options come only from declaration rows: an indented line that starts with the option
+        # spellings ('-c, --no-create', '-d, --date=STRING', '-t STAMP') followed by two spaces
+        # and the description, or by nothing. Prose, notes and diagnostics that merely mention
+        # an option are not rows.
         $options = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $descriptions = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+        $spelling = '-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:\[?=[^\s,\]]+\]?|\s<[^>]+>|\s[A-Z][A-Z_]*)?'
         foreach ($line in ([regex]::Split($helpOutput, '\r?\n'))) {
-            foreach ($match in [regex]::Matches($line, '(?<!\S)(--?[A-Za-z0-9][A-Za-z0-9-]*)(?=(\s|,|=|\[|$))')) {
-                $rawOption = $match.Groups[1].Value
-                $normalized = $rawOption.Trim()
-                if ($normalized.StartsWith('--')) {
-                    $normalized = $normalized -replace '\[.*$', ''
-                    $normalized = $normalized -replace '=.*$', ''
-                }
-                if ($normalized -match '^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$') {
-                    [void]$options.Add($normalized)
-                if (-not $descriptions.ContainsKey($normalized)) {
-                    $description = ($line -replace '^\s*(?:-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:[=\[]\S*)?[,\s]+)+', '').Trim()
-                    if ($description -and $description -ne $line.Trim()) {
-                        $descriptions[$normalized] = $description
-                    }
-                }
+            $row = [regex]::Match($line, "^\s{1,8}(?<decl>$spelling(?:,\s*$spelling)*)(?:\s{2,}(?<desc>\S.*?))?\s*$")
+            if (-not $row.Success) {
+                continue
+            }
+
+            # The spellings are the declaration's comma-separated names plus any marked alias
+            # field in the description ('[alias: -C]').
+            $names = @([regex]::Matches($row.Groups['decl'].Value, '(?:^|,\s*)(?<name>-{1,2}[A-Za-z0-9][A-Za-z0-9-]*)') | ForEach-Object { $_.Groups['name'].Value })
+            foreach ($aliasField in [regex]::Matches($row.Groups['desc'].Value, '\[(?:short )?alias(?:es)?: (?<list>[^\]]+)\]')) {
+                $names += @([regex]::Matches($aliasField.Groups['list'].Value, '(?<![\w-])-{1,2}[A-Za-z0-9][A-Za-z0-9-]*') | ForEach-Object { $_.Value })
+            }
+
+            foreach ($normalized in $names) {
+                [void]$options.Add($normalized)
+                if ($row.Groups['desc'].Success -and -not $descriptions.ContainsKey($normalized)) {
+                    $descriptions[$normalized] = $row.Groups['desc'].Value
                 }
             }
         }
@@ -213,28 +266,57 @@ function Get-TouchPathCompletions {
     }
 }
 
+function Get-TouchWordState {
+    # Reads the elements that end before the active word: a separate value-taking option leaves
+    # its value pending, and a '--' that is not such a value ends option parsing. A quoted or
+    # escaped element counts by the argument touch receives. Text right of the cursor is never
+    # read.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $valueOptions = @('-d', '--date', '-r', '--reference', '-t', '--time')
+    $pendingOption = $null
+    $optionsEnded = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($null -ne $pendingOption) {
+            $pendingOption = $null
+        } elseif ($optionsEnded) {
+            continue
+        } elseif ($text -ceq '--') {
+            $optionsEnded = $true
+        } elseif ($text -cin $valueOptions) {
+            $pendingOption = $text
+        }
+    }
+
+    [pscustomobject]@{
+        PendingOption = $pendingOption
+        OptionsEnded  = $optionsEnded
+    }
+}
+
 function Get-TouchOptionValueCompletions {
     param(
         [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
+        [string]$CurrentWord,
+        [int]$CursorPosition,
+        [AllowNull()][string]$PendingOption
     )
 
-    $option = $null
+    $option = $PendingOption
     $prefix = $CurrentWord
     $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+    if ([string]::IsNullOrEmpty($option) -and $CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
         $option = $Matches['option']
         $prefix = $Matches['value']
         $attached = $option + '='
-    } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
     }
 
     if ([string]::IsNullOrEmpty($option)) {
@@ -256,9 +338,7 @@ function Get-TouchOptionValueCompletions {
     )
     $table['-r'] = 'path'
     $table['--reference'] = 'path'
-    $table['-t'] = @(
-        @{ Text = '<stamp>'; Tip = '[[CC]YY]MMDDhhmm[.ss] timestamp.' }
-    )
+    $table['-t'] = 'stamp'
     $table['--time'] = @(
         @{ Text = 'access'; Tip = 'Change the access time.' }
         @{ Text = 'atime'; Tip = 'Change the access time.' }
@@ -279,14 +359,40 @@ function Get-TouchOptionValueCompletions {
         )
     }
 
-    $values = if ($spec -is [scriptblock]) { @(& $spec) } else { @($spec) }
-    @(
-        foreach ($entry in $values) {
-            if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-TouchCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+    # The slot belongs to the option from here on: a miss keeps the whole typed word, so
+    # PowerShell's filename fallback cannot offer a file in its place.
+    $typedEcho = $null
+    foreach ($element in $commandAst.CommandElements) {
+        if ($element.Extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $element.Extent.EndOffset) {
+            $typedEcho = New-TouchCompletionResult -CompletionText $element.Extent.Text -ResultType 'ParameterValue' -ToolTip ('Value for ' + $option + '.')
+        }
+    }
+
+    if ($spec -is [string] -and $spec -eq 'stamp') {
+        # An empty slot gets the current time as an editable example; '<stamp>' is only the
+        # list text.
+        if ([string]::IsNullOrEmpty($prefix)) {
+            return @(New-TouchCompletionResult -CompletionText ($attached + [datetime]::Now.ToString('yyyyMMddHHmm')) -ListItemText '<stamp>' -ResultType 'ParameterValue' -ToolTip '[[CC]YY]MMDDhhmm[.ss] timestamp, for example the current time.')
+        }
+
+        return @($typedEcho)
+    }
+
+    # A quoted prefix ('mod) is matched by its value and completed in the quote that was typed.
+    $quote = Get-TouchTypedQuote -Value $prefix
+    $typedValue = Remove-TouchOuterQuotes -Value $prefix
+    $results = @(
+        foreach ($entry in @($spec)) {
+            if ($entry.Text.StartsWith($typedValue, [System.StringComparison]::Ordinal)) {
+                New-TouchCompletionResult -CompletionText ($attached + (ConvertTo-TouchQuotedValue -Value $entry.Text -Quote $quote)) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
+    if ($results.Count -gt 0) {
+        return $results
+    }
+
+    @($typedEcho)
 }
 
 function Get-TouchOptionDescription {
@@ -309,8 +415,18 @@ function Complete-Touch {
     )
 
     $currentWord = Get-TouchCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $wordState = Get-TouchWordState -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-TouchOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    # After '--' every word is a FILE operand, a dash-leading one too.
+    if ($wordState.OptionsEnded) {
+        if ([string]::IsNullOrEmpty($currentWord)) {
+            return @()
+        }
+
+        return Get-TouchPathCompletions -InputPath $currentWord
+    }
+
+    $optionValues = @(Get-TouchOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -CursorPosition $cursorPosition -PendingOption $wordState.PendingOption)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }

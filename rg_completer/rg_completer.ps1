@@ -142,7 +142,7 @@ function Resolve-RgCommandName {
         return $catalog.CommandName
     }
 
-    $command = Get-Command -Name rg.exe, rg -ErrorAction Ignore | Select-Object -First 1
+    $command = Get-Command -Name rg.exe, rg -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($command) {
         $catalog.CommandName = if ($command.Source) { $command.Source } else { $command.Name }
     }
@@ -602,9 +602,10 @@ function New-RgLiteralValueResults {
         [string]$Prefix = ''
     )
 
+    # The placeholder is menu text only; accepting it inserts an empty quoted value to edit.
     if ([string]::IsNullOrWhiteSpace($CurrentValue)) {
         return @(
-            New-RgCompletionResult -CompletionText ($Prefix + $Placeholder) -ListItemText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
+            New-RgCompletionResult -CompletionText ($Prefix + "''") -ListItemText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
         )
     }
 
@@ -915,7 +916,7 @@ function Get-RgCompletionContext {
         $cluster = if ($cleanToken.Length -gt 2) { Resolve-RgShortToken -Token $cleanToken } else { $null }
         if ($cluster) {
             foreach ($flag in $cluster.Flags) {
-                if ($flag.Token -in @('-h', '-V')) {
+                if ($flag.Token -cin @('-h', '-V')) {
                     $terminalMode = $true
                 }
             }
@@ -952,7 +953,7 @@ function Get-RgCompletionContext {
             if ($option.Token -eq '--files') {
                 $filesMode = $true
             }
-            if ($option.Token -in @('-h', '--help', '-V', '--version', '--pcre2-version', '--type-list')) {
+            if ($option.Token -cin @('-h', '--help', '-V', '--version', '--pcre2-version', '--type-list')) {
                 $terminalMode = $true
             }
 
@@ -1038,7 +1039,7 @@ Register-ArgumentCompleter -Native -CommandName 'rg', 'rg.exe' -ScriptBlock {
     $tokensBeforeCurrent = Get-RgArgumentTokens -CommandAst $commandAst -CursorPosition $cursorPosition
     $context = Get-RgCompletionContext -TokensBeforeCurrent $tokensBeforeCurrent
 
-    if ($currentToken -match '^(--[^=]+)=(.*)$') {
+    if (-not $context.EndOfOptions -and $currentToken -match '^(--[^=]+)=(.*)$') {
         $optionKey = Get-RgCanonicalOptionKey -Token $matches[1]
         $valuePrefix = $matches[2]
         if ($catalog.OptionByToken.ContainsKey($optionKey)) {

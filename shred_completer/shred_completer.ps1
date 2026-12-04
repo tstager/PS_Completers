@@ -12,39 +12,46 @@ function Get-ShredCompletionOptions {
     $fallbackOptions = @('-f', '--force', '-n', '--iterations', '-s', '--size', '-u', '--remove', '-v', '--verbose', '-x', '--exact', '-r', '-z', '--zero', '--random-source', '-h', '--help', '-V', '--version', '-b')
     $commandCandidates = @('shred.exe', 'shred')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
 
+        # The status is reset first: a command that sets none (a script on PATH) must not leave
+        # it unset under StrictMode or carry a failure from the user's previous command.
         try {
-            $helpOutput = $null | & $command.Source --help 2>&1 | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' } | Out-String
+            $global:LASTEXITCODE = 0
+            $helpLines = @($null | & $command.Source --help 2>$null | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' })
         } catch {
             continue
         }
 
-        if ([string]::IsNullOrWhiteSpace($helpOutput)) {
+        # Only a successful run is trusted, and only its option declaration column is read: an
+        # indented line that starts with the option spellings, each of which may carry a value
+        # placeholder after one space ('  -n, --iterations <NUMBER>   overwrite ...', '-s N').
+        # Diagnostics and prose that mention an option never become candidates.
+        if ($LASTEXITCODE -ne 0) {
             continue
         }
 
         $options = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $descriptions = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
-        foreach ($line in ([regex]::Split($helpOutput, '\r?\n'))) {
-            foreach ($match in [regex]::Matches($line, '(?<!\S)(--?[A-Za-z0-9][A-Za-z0-9-]*)(?=(\s|,|=|\[|$))')) {
-                $rawOption = $match.Groups[1].Value
-                $normalized = $rawOption.Trim()
-                if ($normalized.StartsWith('--')) {
-                    $normalized = $normalized -replace '\[.*$', ''
-                    $normalized = $normalized -replace '=.*$', ''
+        $spellingPattern = '--?[A-Za-z0-9][^\s,]*(?: (?:<[^<>\s]+>|\[[^\[\]\s]+\]|[A-Z][A-Z0-9_-]*))?'
+        foreach ($line in $helpLines) {
+            if ($line -cnotmatch ('^\s+(?<declaration>' + $spellingPattern + '(?:,\s*' + $spellingPattern + ')*)(?:\s{2,}(?<description>\S.*?))?\s*$')) {
+                continue
+            }
+
+            $description = $Matches['description']
+            foreach ($spelling in ($Matches['declaration'] -split ',\s*')) {
+                $option = $spelling -replace '[=\[\s].*$', ''
+                if ($option -notmatch '^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$') {
+                    continue
                 }
-                if ($normalized -match '^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$') {
-                    [void]$options.Add($normalized)
-                if (-not $descriptions.ContainsKey($normalized)) {
-                    $description = ($line -replace '^\s*(?:-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:[=\[]\S*)?[,\s]+)+', '').Trim()
-                    if ($description -and $description -ne $line.Trim()) {
-                        $descriptions[$normalized] = $description
-                    }
-                }
+
+                [void]$options.Add($option)
+                if ($description -and -not $descriptions.ContainsKey($option)) {
+                    $descriptions[$option] = $description
                 }
             }
         }
@@ -142,9 +149,8 @@ function ConvertTo-ShredQuotedValue {
 function Get-ShredCurrentToken {
     # The word under the cursor comes from the parser: an unterminated quote is one element
     # that runs to the cursor, so a quoted path with a space stays whole. PowerShell replaces
-    # such an element up to the end of the line, so the words typed after the cursor (from
-    # the first whitespace on) are returned as Tail for every candidate to carry; the rest of
-    # the current word is replaced, as it is for any other word.
+    # such an element up to the end of the line, so the text typed after the cursor from the
+    # first whitespace on is returned as Tail.
     param(
         [System.Management.Automation.Language.CommandAst]$CommandAst,
         [int]$CursorPosition
@@ -165,16 +171,56 @@ function Get-ShredCurrentToken {
                 }
             }
 
-            return [pscustomobject]@{ Word = $element.Extent.Text.Substring(0, $cut); Tail = $tail }
+            return [pscustomobject]@{ Word = $element.Extent.Text.Substring(0, $cut); Tail = $tail; WholeWord = $element.Extent.Text }
         }
     }
 
-    [pscustomobject]@{ Word = ''; Tail = '' }
+    [pscustomobject]@{ Word = ''; Tail = ''; WholeWord = '' }
+}
+
+function Test-ShredLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
 }
 
 function Get-ShredPathCompletions {
+    # InputPath is the word (or attached value) cut at the cursor; WholeWord is all of it, which
+    # the engine replaces.
     param(
         [string]$InputPath,
+        [string]$WholeWord,
         [switch]$Attached
     )
 
@@ -182,6 +228,13 @@ function Get-ShredPathCompletions {
     $typedQuote = ''
     if ($InputPath -match ('^[''"' + [char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B + [char]0x201C + [char]0x201D + [char]0x201E + ']')) {
         $typedQuote = $Matches[0]
+    }
+
+    # A UNC path in any spelling (\\host, //host, /\host\share), a bare host included, gets the
+    # whole typed word back before Split-Path sees it (Split-Path turns //host into \), so
+    # neither this completer nor PowerShell's own file completion reaches the share.
+    if ($cleanInput -match '^[\\/]{2}') {
+        return New-ShredCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
     }
 
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
@@ -201,6 +254,16 @@ function Get-ShredPathCompletions {
 
     # The directory part is kept as typed (.\, ./, ..\ and the separator style included).
     $typedDirectory = if ([string]::IsNullOrWhiteSpace($cleanInput)) { '' } else { $cleanInput.Substring(0, $cleanInput.Length - $leaf.Length) }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-ShredLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($WholeWord)) {
+            return @()
+        }
+
+        return New-ShredCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
         return @()
@@ -230,52 +293,74 @@ function Get-ShredPathCompletions {
     }
 }
 
+function Get-ShredCommandState {
+    # Settled state from the elements that end before the cursor word: the option still waiting
+    # for its separate value, and whether a committed '--' ended option parsing. A '--' that is
+    # the pending option's value is that value, not the terminator.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $separateValueOptions = @('-n', '--iterations', '-s', '--size', '--random-source')
+    $pendingOption = $null
+    $terminated = $false
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($null -ne $pendingOption) {
+            $pendingOption = $null
+        } elseif ($terminated) {
+            continue
+        } elseif ($text -ceq '--') {
+            $terminated = $true
+        } elseif ($text -cin $separateValueOptions) {
+            $pendingOption = $text
+        }
+    }
+
+    [pscustomobject]@{ PendingOption = $pendingOption; Terminated = $terminated }
+}
+
 function Get-ShredOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
+        [string]$CurrentWord,
+        [string]$WholeWord,
+        [string]$WordToComplete,
+        [pscustomobject]$State
     )
 
     $option = $null
     $prefix = $CurrentWord
     $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+    if ($State.Terminated) {
+        return @()
+    } elseif ($null -ne $State.PendingOption) {
+        # A required value takes the next word even when it starts with a dash.
+        $option = $State.PendingOption
+    } elseif ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
         $option = $Matches['option']
         $prefix = $Matches['value']
         $attached = $option + '='
-    } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
     }
 
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
     $table['-n'] = @(
-        @{ Text = '3'; Tip = 'Default, 3 passes.' }
-        @{ Text = '<n>'; Tip = 'Number of passes.' }
+        @{ Text = '3'; Tip = 'Number of passes (N); 3 is the default.' }
     )
-    $table['--iterations'] = @(
-        @{ Text = '3'; Tip = 'Default, 3 passes.' }
-        @{ Text = '<n>'; Tip = 'Number of passes.' }
-    )
+    $table['--iterations'] = $table['-n']
     $table['--random-source'] = 'path'
     $table['-s'] = @(
-        @{ Text = '<size>'; Tip = 'Size, suffixes K, M, G accepted.' }
-        @{ Text = '1K'; Tip = '1 KiB.' }
-        @{ Text = '1M'; Tip = '1 MiB.' }
-        @{ Text = '1G'; Tip = '1 GiB.' }
+        @{ Text = '1K'; Tip = 'SIZE to shred (suffixes K, M, G): 1 KiB.' }
+        @{ Text = '1M'; Tip = 'SIZE to shred (suffixes K, M, G): 1 MiB.' }
+        @{ Text = '1G'; Tip = 'SIZE to shred (suffixes K, M, G): 1 GiB.' }
     )
-    $table['--size'] = @(
-        @{ Text = '<size>'; Tip = 'Size, suffixes K, M, G accepted.' }
-        @{ Text = '1K'; Tip = '1 KiB.' }
-        @{ Text = '1M'; Tip = '1 MiB.' }
-        @{ Text = '1G'; Tip = '1 GiB.' }
-    )
+    $table['--size'] = $table['-s']
+    # --remove[=HOW] takes its optional mode only attached, so only '--remove=' reaches it; a
+    # separate word after --remove is a FILE.
     $table['--remove'] = @(
         @{ Text = 'unlink'; Tip = 'Just unlink.' }
         @{ Text = 'wipe'; Tip = 'Obfuscate the name before unlinking.' }
@@ -288,20 +373,40 @@ function Get-ShredOptionValueCompletions {
     $spec = $table[$option]
     if ($spec -is [string] -and $spec -eq 'path') {
         return @(
-            foreach ($result in Get-ShredPathCompletions -InputPath $prefix -Attached:($attached -ne '')) {
-                New-ShredCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType 'ProviderItem' -ToolTip $result.ToolTip
+            foreach ($result in Get-ShredPathCompletions -InputPath $prefix -WholeWord $WholeWord.Substring($attached.Length) -Attached:($attached -ne '')) {
+                New-ShredCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip
             }
         )
     }
 
     $values = if ($spec -is [scriptblock]) { @(& $spec) } else { @($spec) }
-    @(
+    $results = @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
                 New-ShredCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
+
+    # A recognized value slot owns the word even when no example matches: the typed value
+    # (the whole span PowerShell replaces) is kept instead of falling through to file names.
+    # PowerShell hands over that span unquoted, so an attached value is quoted again in the
+    # quote the user typed and stays one argument.
+    if ($results.Count -eq 0 -and $WordToComplete) {
+        $echo = $WordToComplete
+        if ($attached) {
+            if (-not $WordToComplete.StartsWith($attached, [System.StringComparison]::Ordinal)) {
+                return @()
+            }
+
+            $typedQuote = if ($prefix -match ('^[''"' + [char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B + [char]0x201C + [char]0x201D + [char]0x201E + ']')) { $Matches[0] } else { '' }
+            $echo = $attached + (ConvertTo-ShredQuotedValue -Value $WordToComplete.Substring($attached.Length) -Quote $typedQuote)
+        }
+
+        return @(New-ShredCompletionResult -CompletionText $echo -ListItemText $echo -ResultType 'ParameterValue' -ToolTip @($values)[0].Tip)
+    }
+
+    $results
 }
 
 function Get-ShredOptionDescription {
@@ -316,7 +421,6 @@ function Get-ShredOptionDescription {
 }
 
 function Complete-Shred {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'wordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; wordToComplete closes an open quote and spans past the cursor.')]
     param(
         [string]$wordToComplete,
         [System.Management.Automation.Language.CommandAst]$commandAst,
@@ -326,32 +430,36 @@ function Complete-Shred {
     $token = Get-ShredCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
     $currentWord = $token.Word
 
-    $results = @(Get-ShredOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
-    if ($results.Count -eq 0) {
-        if ([string]::IsNullOrEmpty($currentWord)) {
-            return @()
-        }
-
-        $results = if ($currentWord.StartsWith('-')) {
-            @(
-                foreach ($option in Get-ShredCompletionOptions) {
-                    if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
-                        New-ShredCompletionResult -CompletionText $option -ListItemText $option -ResultType 'ParameterName' -ToolTip (Get-ShredOptionDescription -Option $option)
-                    }
-                }
-            )
-        } else {
-            @(Get-ShredPathCompletions -InputPath $currentWord)
-        }
+    # Inside an unterminated quote the words after the cursor belong to the same argument, and
+    # PowerShell replaces through the end of the line: any candidate would either drop that text
+    # or move it outside the closed quote as another operand, so completion is declined.
+    if ($token.Tail) {
+        return @()
     }
 
-    if ([string]::IsNullOrEmpty($token.Tail)) {
+    $state = Get-ShredCommandState -CommandAst $commandAst -CursorPosition $cursorPosition
+    $results = @(Get-ShredOptionValueCompletions -CurrentWord $currentWord -WholeWord $token.WholeWord -WordToComplete $wordToComplete -State $state)
+    if ($results.Count -gt 0) {
         return $results
     }
 
-    foreach ($result in $results) {
-        [System.Management.Automation.CompletionResult]::new($result.CompletionText + $token.Tail, $result.ListItemText, $result.ResultType, $result.ToolTip)
+    if ([string]::IsNullOrEmpty($currentWord)) {
+        return @()
     }
+
+    # After a committed '--' every word is a FILE operand, never an option; the word after a
+    # value option is that option's value.
+    if (-not $state.Terminated -and $null -eq $state.PendingOption -and $currentWord.StartsWith('-')) {
+        return @(
+            foreach ($option in Get-ShredCompletionOptions) {
+                if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
+                    New-ShredCompletionResult -CompletionText $option -ListItemText $option -ResultType 'ParameterName' -ToolTip (Get-ShredOptionDescription -Option $option)
+                }
+            }
+        )
+    }
+
+    @(Get-ShredPathCompletions -InputPath $currentWord -WholeWord $token.WholeWord)
 }
 
 Register-ArgumentCompleter -Native -CommandName 'shred', 'shred.exe' -ScriptBlock {

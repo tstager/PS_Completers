@@ -74,7 +74,8 @@ function ConvertTo-PsSuspendArgument {
     )
 
     if (-not $Quote) {
-        if ($Value -notmatch '[\s{}();,|&<>''"`$]' -and $Value -notmatch '^[@#]') {
+        # A typographic quote (U+2018-U+201E) is a quote to PowerShell too, so it is never bare.
+        if ($Value -notmatch '[\s{}();,|&<>''"`$\u2018-\u201E]' -and $Value -notmatch '^[@#]') {
             return $Value
         }
 
@@ -82,10 +83,10 @@ function ConvertTo-PsSuspendArgument {
     }
 
     if ($Quote -eq "'") {
-        return "'" + $Value.Replace("'", "''") + "'"
+        return "'" + ($Value -replace "(['\u2018-\u201B])", '$1$1') + "'"
     }
 
-    '"' + ($Value -replace '([`"$])', '`$1') + '"'
+    '"' + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + '"'
 }
 
 function Update-PsSuspendProcessCache {
@@ -139,7 +140,7 @@ function New-PsSuspendLiteralValueResults {
 
     if ([string]::IsNullOrWhiteSpace($CurrentValue)) {
         return @(
-            New-PsSuspendCompletionResult -CompletionText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
+            New-PsSuspendCompletionResult -CompletionText "''" -ListItemText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
         )
     }
 
@@ -189,7 +190,7 @@ function Get-PsSuspendCommandState {
             continue
         }
 
-        $lookup = $token.ToLowerInvariant()
+        $lookup = $token.ToLowerInvariant() -replace '^/(?=[up]$)', '-'
 
         if ($lookup -in @('-?', '/?', '--help')) {
             $helpRequested = $true
@@ -219,7 +220,7 @@ function Get-PsSuspendCommandState {
             continue
         }
 
-        if (-not $remoteTarget -and $token.StartsWith('\\')) {
+        if (-not $remoteTarget -and $token -match '^[\\/]{2}') {
             $remoteTarget = $token
             continue
         }
@@ -289,10 +290,9 @@ function Complete-PsSuspend {
 
     $state = Get-PsSuspendCommandState -TokensBeforeCurrent $tokensBeforeCurrent
 
+    # Nothing follows -? or /?: a handled no-result, so filename fallback does not run either.
     if ($state.HelpRequested) {
-        return @(
-            New-PsSuspendCompletionResult -CompletionText '-?' -ResultType 'ParameterName' -ToolTip 'Display pssuspend help.'
-        )
+        return $null
     }
 
     switch ($state.ValueContext) {
@@ -300,13 +300,23 @@ function Complete-PsSuspend {
             return @(New-PsSuspendLiteralValueResults -CurrentValue $currentWord -Placeholder '<username>' -ToolTip 'Remote user name.')
         }
         '-p' {
-            return @(New-PsSuspendLiteralValueResults -CurrentValue $currentWord -Placeholder '<password>' -ToolTip 'Remote password.')
+            # A password slot, typed or empty, is a handled no-result: nothing echoes the
+            # secret and filename fallback cannot run.
+            return $null
         }
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($currentWord) -and $currentWord.StartsWith('\\')) {
+    # The generic host is offered only while the typed text still leads to it; a host the user
+    # supplied ('\\example') is kept as typed rather than replaced.
+    if (-not [string]::IsNullOrWhiteSpace($currentWord) -and $currentWord -match '^[\\/]{2}') {
+        if ('\\computer'.StartsWith($currentWord, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return @(
+                New-PsSuspendCompletionResult -CompletionText '\\computer' -ResultType 'ParameterValue' -ToolTip 'Remote computer placeholder.'
+            )
+        }
+
         return @(
-            New-PsSuspendCompletionResult -CompletionText '\\computer' -ResultType 'ParameterValue' -ToolTip 'Remote computer placeholder.'
+            New-PsSuspendCompletionResult -CompletionText $currentWord -ResultType 'ParameterValue' -ToolTip 'Remote computer.'
         )
     }
 
@@ -322,8 +332,8 @@ function Complete-PsSuspend {
 
         if (-not $state.ProcessTarget) {
             if ($state.RemoteTarget) {
-                $results.Add((New-PsSuspendCompletionResult -CompletionText '<process-name>' -ResultType 'ParameterValue' -ToolTip 'Remote process name.'))
-                $results.Add((New-PsSuspendCompletionResult -CompletionText '<pid>' -ResultType 'ParameterValue' -ToolTip 'Remote process ID.'))
+                $results.Add((New-PsSuspendCompletionResult -CompletionText "''" -ListItemText '<process-name>' -ResultType 'ParameterValue' -ToolTip 'Remote process name.'))
+                $results.Add((New-PsSuspendCompletionResult -CompletionText "''" -ListItemText '<pid>' -ResultType 'ParameterValue' -ToolTip 'Remote process ID.'))
             } else {
                 $results.Add((New-PsSuspendCompletionResult -CompletionText '\\computer' -ResultType 'ParameterValue' -ToolTip 'Remote computer placeholder.'))
                 foreach ($item in @(Get-PsSuspendProcessCompletions -CurrentWord '')) {

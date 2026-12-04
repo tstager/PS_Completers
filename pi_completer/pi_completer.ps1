@@ -40,6 +40,11 @@ function New-PiCompletionResult {
         $ToolTip = $ListItemText
     }
 
+    # A '<name>' placeholder is menu text only: '<' is a redirection, so it inserts an empty
+    # quoted value to fill in, or just the option prefix typed before it.
+    if ($CompletionText -match '^(?<lead>[^<>]*)<[^<>]+>$') {
+        $CompletionText = if ($Matches.lead) { $Matches.lead } else { "''" }
+    }
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
         $ListItemText,
@@ -139,6 +144,7 @@ function Get-PiCompletionCache {
             New-PiOptionSpec -Tokens @('--fork') -Description 'Fork a session file or partial UUID into a new session.' -ValueKind 'SessionPathOrId'
             New-PiOptionSpec -Tokens @('--session-dir') -Description 'Directory for session storage and lookup.' -ValueKind 'DirectoryPath'
             New-PiOptionSpec -Tokens @('--session-id') -Description 'Use exact project session ID, creating it if missing.' -ValueKind 'SessionId'
+            New-PiOptionSpec -Tokens @('--agent-dir') -Description 'Config directory for settings, auth, and resources.' -ValueKind 'DirectoryPath'
             New-PiOptionSpec -Tokens @('--no-session') -Description 'Do not save the session.'
             New-PiOptionSpec -Tokens @('--name', '-n') -Description 'Set session display name.' -ValueKind 'SessionName'
             New-PiOptionSpec -Tokens @('--models') -Description 'Comma-separated model patterns for Ctrl+P cycling.' -ValueKind 'ModelPatternList'
@@ -149,6 +155,7 @@ function Get-PiCompletionCache {
             New-PiOptionSpec -Tokens @('--thinking') -Description 'Set the thinking level.' -ValueKind 'Thinking'
             New-PiOptionSpec -Tokens @('--extension', '-e') -Description 'Load an extension file or directory.' -ValueKind 'ExtensionPath'
             New-PiOptionSpec -Tokens @('--no-extensions', '-ne') -Description 'Disable extension discovery.'
+            New-PiOptionSpec -Tokens @('--no-mcp') -Description 'Disable built-in MCP support.'
             New-PiOptionSpec -Tokens @('--skill') -Description 'Load a skill file or directory.' -ValueKind 'SkillPath'
             New-PiOptionSpec -Tokens @('--no-skills', '-ns') -Description 'Disable skill discovery and loading.'
             New-PiOptionSpec -Tokens @('--prompt-template') -Description 'Load a prompt template file or directory.' -ValueKind 'PromptTemplatePath'
@@ -161,6 +168,8 @@ function Get-PiCompletionCache {
             New-PiOptionSpec -Tokens @('--list-models') -Description 'List available models, optionally filtered by search text.' -ValueKind 'ModelSearch' -OptionalValue
             New-PiOptionSpec -Tokens @('--verbose') -Description 'Force verbose startup.'
             New-PiOptionSpec -Tokens @('--tui-mode') -Description 'TUI mode: regular (default) or fullscreen.' -ValueKind 'TuiMode'
+            New-PiOptionSpec -Tokens @('--approve', '-a') -Description 'Trust project-local files for this run.'
+            New-PiOptionSpec -Tokens @('--no-approve', '-na') -Description 'Ignore project-local files for this run.'
             New-PiOptionSpec -Tokens @('--offline') -Description 'Disable startup network operations.'
             New-PiOptionSpec -Tokens @('--') -Description 'End option parsing; treat remaining arguments as messages/files.'
             New-PiOptionSpec -Tokens @('--help', '-h') -Description 'Show help.'
@@ -228,23 +237,16 @@ function Get-PiCompletionCache {
             New-PiCommandSpec -Name 'mcp' -Description 'Configure and check MCP servers.' -Positionals @('McpCommand') -Options $mcpHelpOptions
         )
 
-        $commandLookup = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        # pi matches command names exactly (`pi LIST` is a message), so the lookup is ordinal.
+        $commandLookup = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
         foreach ($commandSpec in $commandSpecs) {
             $commandLookup[$commandSpec.Name] = $commandSpec
-        }
-
-        $staticCommandLookup = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        foreach ($commandSpec in $commandSpecs) {
-            $staticCommandLookup[$commandSpec.Name] = $commandSpec
         }
 
         $script:PiCompletionCache = @{
             RootCommands = $commandSpecs
             CommandLookup = $commandLookup
             GlobalOptions = $globalOptions
-            StaticRootCommands = $commandSpecs
-            StaticCommandLookup = $staticCommandLookup
-            StaticGlobalOptions = $globalOptions
             BuiltInProviders = @(
                 'anthropic',
                 'openai',
@@ -303,8 +305,6 @@ function Get-PiCompletionCache {
             CustomModelCandidates = @()
             DefaultModelCandidates = @()
             HelpVersionStamp = ''
-            RootHelpLoadedAt = [datetime]::MinValue
-            RootHelpTtlSeconds = 900
             CommandHelpLoadedAt = @{
                 install   = [datetime]::MinValue
                 remove    = [datetime]::MinValue
@@ -323,7 +323,14 @@ function Get-PiCompletionCache {
             McpServerNames = @()
             SessionFilesLoadedAt = [datetime]::MinValue
             SessionFilesTtlSeconds = 60
+            SessionFilesLocation = ''
             SessionFiles = @()
+            ResourcePathsLocation = @{
+                extension       = ''
+                skill           = ''
+                'prompt-template' = ''
+                theme           = ''
+            }
             ResourcePathsLoadedAt = @{
                 extension       = [datetime]::MinValue
                 skill           = [datetime]::MinValue
@@ -352,14 +359,9 @@ function Resolve-PiExecutablePath {
     $cache.ExecutablePathProbed = $true
     $cache.ExecutablePath = $null
 
-    # The application shims start node directly; pi.ps1 would add a pwsh start-up
-    # to every capture, so it is only the last resort.
-    foreach ($candidate in @(
-            @{ Name = 'pi.cmd'; Type = 'Application' },
-            @{ Name = 'pi'; Type = 'Application' },
-            @{ Name = 'pi.ps1'; Type = 'ExternalScript' }
-        )) {
-        $command = Get-Command -Name $candidate.Name -CommandType $candidate.Type -ErrorAction Ignore | Select-Object -First 1
+    # Only an application shim is ever started; a pi.ps1 script is not run for help.
+    foreach ($candidate in @('pi.cmd', 'pi')) {
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($command) {
             $cache.ExecutablePath = if ($command.Source) { $command.Source } else { $command.Name }
             break
@@ -389,14 +391,12 @@ function Get-PiAgentDirectory {
 
 function Sync-PiHelpVersionStamp {
     # Help output changes when pi is upgraded (managed installs rewrite
-    # install/current-version, npm installs rewrite the shim) or when a package
-    # with extension CLI flags is added to settings.json.
+    # install/current-version, npm installs rewrite the shim).
     $cache = Get-PiCompletionCache
     $stampPaths = New-Object System.Collections.Generic.List[string]
     $agentDirectory = Get-PiAgentDirectory
     if (-not [string]::IsNullOrWhiteSpace($agentDirectory)) {
         [void]$stampPaths.Add([System.IO.Path]::Combine($agentDirectory, 'install', 'current-version'))
-        [void]$stampPaths.Add([System.IO.Path]::Combine($agentDirectory, 'settings.json'))
     }
 
     $executablePath = Resolve-PiExecutablePath
@@ -415,7 +415,6 @@ function Sync-PiHelpVersionStamp {
     }
 
     $cache.HelpVersionStamp = $stamp
-    $cache.RootHelpLoadedAt = [datetime]::MinValue
     foreach ($commandName in @($cache.CommandHelpLoadedAt.Keys)) {
         $cache.CommandHelpLoadedAt[$commandName] = [datetime]::MinValue
     }
@@ -454,19 +453,7 @@ function Invoke-PiCapture {
         $startInfo.Environment['FORCE_COLOR'] = '0'
         $startInfo.Environment['NO_COLOR'] = '1'
 
-        if ($executablePath.EndsWith('.ps1', [System.StringComparison]::OrdinalIgnoreCase)) {
-            $startInfo.FileName = (Get-Command -Name pwsh -CommandType Application -ErrorAction Ignore | Select-Object -First 1 -ExpandProperty Source)
-            if ([string]::IsNullOrWhiteSpace($startInfo.FileName)) {
-                return @()
-            }
-
-            [void]$startInfo.ArgumentList.Add('-NoProfile')
-            [void]$startInfo.ArgumentList.Add('-File')
-            [void]$startInfo.ArgumentList.Add($executablePath)
-            foreach ($argument in @($Arguments)) {
-                [void]$startInfo.ArgumentList.Add($argument)
-            }
-        } elseif ($executablePath.EndsWith('.cmd', [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ($executablePath.EndsWith('.cmd', [System.StringComparison]::OrdinalIgnoreCase)) {
             $startInfo.FileName = $env:ComSpec
             if ([string]::IsNullOrWhiteSpace($startInfo.FileName)) {
                 return @()
@@ -848,113 +835,6 @@ function Set-PiCommandSpec {
     $cache.RootCommands = @($updatedCommands.ToArray())
 }
 
-function ConvertFrom-PiEnumeratedDescription {
-    param([string]$Description)
-
-    if ([string]::IsNullOrWhiteSpace($Description) -or $Description -notmatch ':\s*(?<list>[^:]+)$') {
-        return @()
-    }
-
-    $listText = $Matches.list -replace '\([^)]*\)', ''
-    $listText = $listText -replace '\bor\b', ','
-    $values = New-Object System.Collections.Generic.List[string]
-    foreach ($part in @($listText -split ',')) {
-        $candidate = $part.Trim().TrimEnd('.')
-        if ([string]::IsNullOrWhiteSpace($candidate)) {
-            continue
-        }
-
-        if ($candidate -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') {
-            return @()
-        }
-
-        [void]$values.Add($candidate)
-    }
-
-    @($values.ToArray())
-}
-
-function Update-PiRootHelpData {
-    Sync-PiHelpVersionStamp
-    $cache = Get-PiCompletionCache
-    if (Test-PiCacheFresh -LoadedAt $cache.RootHelpLoadedAt -TtlSeconds $cache.RootHelpTtlSeconds) {
-        return
-    }
-
-    $cache.RootHelpLoadedAt = Get-Date
-
-    $text = ConvertTo-PiPlainText -InputLines (Invoke-PiCapture -Arguments @('--help'))
-    if ([string]::IsNullOrWhiteSpace($text)) {
-        return
-    }
-
-    $commandSpecs = @($cache.StaticRootCommands)
-    $commandLookup = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($commandSpec in @($commandSpecs)) {
-        $commandLookup[$commandSpec.Name] = $commandSpec
-    }
-
-    $commandsSection = Get-PiHelpSectionText -Text $text -Heading 'Commands:' -NextHeadings @('Options:')
-    foreach ($line in @($commandsSection -split "`n")) {
-        if ($line -notmatch '^\s*pi\s+(?<name>[A-Za-z0-9-]+)(?:\s+(?<usage>.*?))?\s{2,}(?<description>.+)$') {
-            continue
-        }
-
-        $commandName = $Matches.name
-        $description = $Matches.description.Trim()
-        $existingCommand = if ($commandLookup.ContainsKey($commandName)) { $commandLookup[$commandName] } else { $null }
-        if ($existingCommand) {
-            $commandLookup[$commandName] = New-PiCommandSpec -Name $existingCommand.Name -Description $description -Positionals $existingCommand.Positionals -Options $existingCommand.Options
-        } else {
-            $commandLookup[$commandName] = New-PiCommandSpec -Name $commandName -Description $description -Positionals @() -Options @(
-                New-PiOptionSpec -Tokens @('--help', '-h') -Description 'Show subcommand help.'
-            )
-        }
-    }
-
-    $globalOptions = Merge-PiOptionSpecs `
-        -BaseOptions $cache.StaticGlobalOptions `
-        -OverrideOptions (ConvertFrom-PiHelpOptionSection -SectionText (Get-PiHelpSectionText -Text $text -Heading 'Options:' -NextHeadings @('Extension CLI Flags:', 'Examples:', 'Environment Variables:', 'Built-in Tool Names:')) -CommandName '')
-
-    $globalOptions = Merge-PiOptionSpecs `
-        -BaseOptions $globalOptions `
-        -OverrideOptions (ConvertFrom-PiHelpOptionSection -SectionText (Get-PiHelpSectionText -Text $text -Heading 'Extension CLI Flags:' -NextHeadings @('Examples:', 'Environment Variables:', 'Built-in Tool Names:')) -CommandName '')
-
-    $builtInTools = New-Object System.Collections.Generic.List[string]
-    $builtInToolSection = Get-PiHelpSectionText -Text $text -Heading 'Built-in Tool Names:' -NextHeadings @()
-    foreach ($line in @($builtInToolSection -split "`n")) {
-        if ($line -match '^\s*(?<tool>[A-Za-z0-9-]+)\s+-') {
-            [void]$builtInTools.Add($Matches.tool)
-        }
-    }
-
-    foreach ($enumOption in @(
-            @{ Token = '--thinking'; Key = 'ThinkingLevels' },
-            @{ Token = '--mode'; Key = 'OutputModes' },
-            @{ Token = '--tui-mode'; Key = 'TuiModes' }
-        )) {
-        $spec = Find-PiOptionSpec -Token $enumOption.Token -Options $globalOptions
-        if ($null -eq $spec) {
-            continue
-        }
-
-        $values = @(ConvertFrom-PiEnumeratedDescription -Description $spec.Description)
-        if ($values.Count -ge 2) {
-            $cache[$enumOption.Key] = $values
-        }
-    }
-
-    $cache.CommandLookup = $commandLookup
-    $cache.RootCommands = @($commandLookup.Values | Sort-Object {
-            $index = [array]::IndexOf(@($cache.StaticRootCommands.Name), $_.Name)
-            if ($index -lt 0) { [int]::MaxValue } else { $index }
-        })
-    $cache.GlobalOptions = $globalOptions
-    if ($builtInTools.Count -gt 0) {
-        $cache.BuiltInTools = Get-PiUniqueStrings -Items @($builtInTools.ToArray())
-    }
-}
-
 function Update-PiCommandHelpData {
     param([string]$CommandName)
 
@@ -962,8 +842,10 @@ function Update-PiCommandHelpData {
         return
     }
 
+    # pi answers `<command> --help` before loading extensions only for the exact package
+    # command spellings; any other spelling is a message and would load every extension.
     $cache = Get-PiCompletionCache
-    if (-not $cache.CommandHelpLoadedAt.ContainsKey($CommandName)) {
+    if ($CommandName -cnotin @($cache.CommandHelpLoadedAt.Keys)) {
         return
     }
 
@@ -979,17 +861,11 @@ function Update-PiCommandHelpData {
         return
     }
 
-    $baseCommandSpec = if ($cache.CommandLookup.ContainsKey($CommandName)) {
-        $cache.CommandLookup[$CommandName]
-    } elseif ($cache.StaticCommandLookup.ContainsKey($CommandName)) {
-        $cache.StaticCommandLookup[$CommandName]
-    } else {
-        $null
-    }
-
-    if (-not $baseCommandSpec) {
+    if (-not $cache.CommandLookup.ContainsKey($CommandName)) {
         return
     }
+
+    $baseCommandSpec = $cache.CommandLookup[$CommandName]
 
     $description = $baseCommandSpec.Description
     $lines = @($text -split "`n")
@@ -1036,12 +912,12 @@ function Update-PiCommandHelpData {
 }
 
 function Get-PiRootCommands {
-    Update-PiRootHelpData
+    # Root commands and global options are static: `pi --help` loads every installed
+    # extension to list their flags, so it is never run on Tab.
     (Get-PiCompletionCache).RootCommands
 }
 
 function Get-PiGlobalOptions {
-    Update-PiRootHelpData
     (Get-PiCompletionCache).GlobalOptions
 }
 
@@ -1300,7 +1176,6 @@ function Get-PiCommandSpec {
         return $null
     }
 
-    Update-PiRootHelpData
     Update-PiCommandHelpData -CommandName $CommandName
     $cache = Get-PiCompletionCache
     if ($cache.CommandLookup.ContainsKey($CommandName)) {
@@ -1585,20 +1460,16 @@ function Get-PiModelCandidates {
 }
 
 function Get-PiSessionFileSuggestions {
+    # Sessions live under the resolved agent directory; the cache is keyed by that root.
     $cache = Get-PiCompletionCache
-    if (Test-PiCacheFresh -LoadedAt $cache.SessionFilesLoadedAt -TtlSeconds $cache.SessionFilesTtlSeconds) {
+    $agentDirectory = Get-PiAgentDirectory
+    $sessionRoot = if ([string]::IsNullOrWhiteSpace($agentDirectory)) { '' } else { [System.IO.Path]::Combine($agentDirectory, 'sessions') }
+    if ($cache.SessionFilesLocation -ceq $sessionRoot -and (Test-PiCacheFresh -LoadedAt $cache.SessionFilesLoadedAt -TtlSeconds $cache.SessionFilesTtlSeconds)) {
         return $cache.SessionFiles
     }
 
-    $homePath = [Environment]::GetFolderPath('UserProfile')
-    if ([string]::IsNullOrWhiteSpace($homePath)) {
-        $cache.SessionFiles = @()
-        $cache.SessionFilesLoadedAt = Get-Date
-        return $cache.SessionFiles
-    }
-
-    $sessionRoot = Join-Path $homePath '.pi\agent\sessions'
-    if (-not (Test-Path -LiteralPath $sessionRoot -PathType Container)) {
+    $cache.SessionFilesLocation = $sessionRoot
+    if ([string]::IsNullOrWhiteSpace($sessionRoot) -or -not (Test-Path -LiteralPath $sessionRoot -PathType Container)) {
         $cache.SessionFiles = @()
         $cache.SessionFilesLoadedAt = Get-Date
         return $cache.SessionFiles
@@ -1616,41 +1487,38 @@ function Get-PiSessionFileSuggestions {
 function Get-PiKnownResourceRoots {
     param([string]$Kind)
 
-    $homePath = [Environment]::GetFolderPath('UserProfile')
-    $roots = New-Object System.Collections.Generic.List[string]
-
-    switch ($Kind) {
-        'extension' {
-            if (-not [string]::IsNullOrWhiteSpace($homePath)) { [void]$roots.Add((Join-Path $homePath '.pi\agent\extensions')) }
-            [void]$roots.Add((Join-Path (Get-Location) '.pi\extensions'))
-        }
-        'skill' {
-            if (-not [string]::IsNullOrWhiteSpace($homePath)) { [void]$roots.Add((Join-Path $homePath '.pi\agent\skills')) }
-            [void]$roots.Add((Join-Path (Get-Location) '.pi\skills'))
-        }
-        'prompt-template' {
-            if (-not [string]::IsNullOrWhiteSpace($homePath)) { [void]$roots.Add((Join-Path $homePath '.pi\agent\prompts')) }
-            [void]$roots.Add((Join-Path (Get-Location) '.pi\prompts'))
-        }
-        'theme' {
-            if (-not [string]::IsNullOrWhiteSpace($homePath)) { [void]$roots.Add((Join-Path $homePath '.pi\agent\themes')) }
-            [void]$roots.Add((Join-Path (Get-Location) '.pi\themes'))
-        }
+    # The global root is in the resolved agent directory, the project root in .pi of the
+    # current directory.
+    $folder = switch ($Kind) {
+        'extension' { 'extensions' }
+        'skill' { 'skills' }
+        'prompt-template' { 'prompts' }
+        'theme' { 'themes' }
     }
 
+    $roots = New-Object System.Collections.Generic.List[string]
+    $agentDirectory = Get-PiAgentDirectory
+    if (-not [string]::IsNullOrWhiteSpace($agentDirectory)) {
+        [void]$roots.Add([System.IO.Path]::Combine($agentDirectory, $folder))
+    }
+
+    [void]$roots.Add((Join-Path (Get-Location) ".pi\$folder"))
     Get-PiUniqueStrings -Items $roots
 }
 
 function Get-PiKnownResourcePaths {
     param([string]$Kind)
 
+    # Cached per kind and keyed by the resolved global and project roots.
     $cache = Get-PiCompletionCache
-    if (Test-PiCacheFresh -LoadedAt $cache.ResourcePathsLoadedAt[$Kind] -TtlSeconds $cache.ResourcePathsTtlSeconds) {
+    $roots = @(Get-PiKnownResourceRoots -Kind $Kind)
+    $location = $roots -join '|'
+    if ($cache.ResourcePathsLocation[$Kind] -ceq $location -and (Test-PiCacheFresh -LoadedAt $cache.ResourcePathsLoadedAt[$Kind] -TtlSeconds $cache.ResourcePathsTtlSeconds)) {
         return $cache.ResourcePaths[$Kind]
     }
 
     $paths = New-Object System.Collections.Generic.List[string]
-    foreach ($root in @(Get-PiKnownResourceRoots -Kind $Kind)) {
+    foreach ($root in $roots) {
         if (-not (Test-Path -LiteralPath $root -PathType Container)) {
             continue
         }
@@ -1661,6 +1529,7 @@ function Get-PiKnownResourcePaths {
     }
 
     $cache.ResourcePaths[$Kind] = Get-PiUniqueStrings -Items @($paths.ToArray())
+    $cache.ResourcePathsLocation[$Kind] = $location
     $cache.ResourcePathsLoadedAt[$Kind] = Get-Date
     $cache.ResourcePaths[$Kind]
 }
@@ -2139,6 +2008,7 @@ function Complete-Pi {
     $positionalsConsumed = 0
     $expectingValue = $null
     $rootMessageMode = $false
+    $terminated = $false
     $mcpCommandArguments = $false
     $mcpSubcommand = ''
     $exportInputConsumed = $false
@@ -2173,15 +2043,19 @@ function Complete-Pi {
             $expectingValue = $null
         }
 
+        # pi's root parser ends option parsing at a '--' in any position, also after
+        # message words.
+        if (-not $commandSpec -and $token -eq '--') {
+            $rootMessageMode = $true
+            $terminated = $true
+            continue
+        }
+
         if ($rootMessageMode -or $mcpCommandArguments) {
             continue
         }
 
         if (-not $commandSpec) {
-            if ($token -eq '--') {
-                $rootMessageMode = $true
-                continue
-            }
 
             if ($token.StartsWith('-')) {
                 $globalOption = Find-PiOptionSpec -Token $token -Options $globalOptions
@@ -2285,8 +2159,9 @@ function Complete-Pi {
         }
     }
 
-    # pi mcp's own option parser has no --option=value form.
-    $attachedValues = -not ($commandSpec -and $commandSpec.Name -eq 'mcp')
+    # pi mcp's own option parser has no --option=value form, and after a committed '--'
+    # every word is message text, so '--mode=j' is left as typed.
+    $attachedValues = -not $terminated -and -not ($commandSpec -and $commandSpec.Name -eq 'mcp')
 
     if ($attachedValues -and [string]::IsNullOrEmpty($WordToComplete) -and $tokens.Count -gt 0 -and $tokens[-1].Contains('=')) {
         $options = if ($commandSpec) { $commandSpec.Options } else { $globalOptions }
@@ -2378,8 +2253,9 @@ function Complete-Pi {
                 [void]$results.Add($option)
             }
 
-            # A bare '@' does not parse, so the hint is a placeholder to type over.
-            [void]$results.Add((New-PiCompletionResult -CompletionText '@<file>' -ToolTip 'Prefix a file path with @ to include it in the message'))
+            # A bare '@' does not parse, so '@<file>' stays the menu label and the quoted start of a
+            # local @file path is inserted.
+            [void]$results.Add((New-PiCompletionResult -CompletionText "'@./'" -ListItemText '@<file>' -ToolTip 'Prefix a file path with @ to include it in the message'))
         }
 
         $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)

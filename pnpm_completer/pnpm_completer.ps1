@@ -362,10 +362,10 @@ function Get-PnpmArgumentToken {
             continue
         }
 
-        $text = $element.Extent.Text
-        if (-not [string]::IsNullOrWhiteSpace($text)) {
-            [void]$tokens.Add($text.Trim())
-        }
+        # Settled words are classified by their constant value, so 'run', "run" and
+        # r`un all route like run. Nothing is evaluated: other elements keep their text.
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        [void]$tokens.Add($text)
     }
 
     @($tokens.ToArray())
@@ -397,10 +397,22 @@ function Resolve-PnpmCommandPath {
     $catalog = Get-PnpmCatalog -CommandPath @()
     $skipNext = $false
     $operandCount = 0
+    $terminated = $false
 
     foreach ($token in @($Tokens)) {
         if ($skipNext) {
             $skipNext = $false
+            continue
+        }
+
+        # A committed '--' ends option parsing; every later word is forwarded text.
+        if ($terminated) {
+            $operandCount++
+            continue
+        }
+
+        if ($token -ceq '--') {
+            $terminated = $true
             continue
         }
 
@@ -441,6 +453,7 @@ function Resolve-PnpmCommandPath {
         Path         = @($path.ToArray())
         Catalog      = $catalog
         OperandCount = $operandCount
+        Terminated   = $terminated
     }
 }
 
@@ -467,7 +480,6 @@ function Get-PnpmWorkingDirectory {
         }
     }
 
-    $directory = ConvertFrom-PnpmTypedWord -Value $directory
     if ([string]::IsNullOrWhiteSpace($directory)) {
         return $location.ProviderPath
     }
@@ -836,6 +848,12 @@ function Invoke-PnpmCompletion {
     $tokens = @(Get-PnpmArgumentToken -CommandAst $CommandAst -CursorPosition $CursorPosition)
     $resolved = Resolve-PnpmCommandPath -Tokens $tokens
     $catalog = $resolved.Catalog
+
+    # After a committed '--' the words are forwarded to the script: pnpm's own option
+    # names and values are not offered, and a bare word falls to path completion.
+    if ($resolved.Terminated) {
+        return @()
+    }
 
     # Attached form: --reporter=sil
     if ($word -match '^(?<name>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {

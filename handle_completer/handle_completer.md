@@ -54,7 +54,7 @@ offers `/?`.
 
 ### Token-state parsing
 
-The completer reconstructs the current token when needed and scans prior arguments to determine:
+The completer reads the parser's command elements that end before the cursor, by their literal value (either quote style, backtick escapes, nothing evaluated), so `-p 'Demo App'` is one process argument. Text right of the cursor does not change the slot. From those settled arguments it determines:
 
 - whether the current slot is the value for `-c` or `-p`
 - which of handle's three alternative groups the line has committed to
@@ -84,6 +84,7 @@ It also keeps a few contextual restrictions:
 - `-y` is only suggested after `-c`
 - `-v` and `-vt` suppress each other
 - help aliases are only suggested before other arguments
+- after a help alias no argument is valid, so Tab returns nothing at all (an explicit no-result: PowerShell's file completion does not run either)
 
 ### `-c <handle>`
 
@@ -101,6 +102,12 @@ In normal search mode it offers both names and PIDs, with names first: handle's 
 
 In close-handle mode, it falls back to PID-oriented suggestions or a `<pid>` placeholder.
 
+A process name is inserted as one literal argument: a name with a space or a PowerShell metacharacter (`$`, `;`, `#`, quotes and so on) is single-quoted, and the menu shows the raw name. A typed prefix with an opening quote (`-p 'De`) is matched by its value.
+
+### Placeholders
+
+Placeholders such as `<hex-handle>`, `<pid>` and `<name-fragment>` are menu text. Accepting one inserts it single-quoted (`'<hex-handle>'`), one literal argument to replace, never redirection syntax.
+
 ### Trailing search fragment
 
 For an empty trailing `name` slot the completer returns the `<name-fragment>` placeholder.
@@ -109,6 +116,10 @@ Once you start typing, the fragment is completed from the filesystem with
 `[System.Management.Automation.CompletionCompleters]::CompleteFilename`, because handle's
 canonical example searches a path fragment and the filesystem is the only real source of
 candidates for an object name.
+
+Only local locations are looked up. A fragment on a UNC path in either slash spelling
+(`\\host\share`, `//host/share`) or on a network drive is echoed unchanged and never
+enumerated, and a `//` word is a name fragment, not a `/?` switch prefix.
 
 ## Dependencies or external command expectations
 

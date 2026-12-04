@@ -39,7 +39,11 @@ The file keeps its top level compatible with `CompleterActions`:
 
 ## Runtime quirks
 
-- `wslconfig.exe` writes UTF-16 style output with embedded NUL characters; distribution discovery removes those before parsing names.
+- `wslconfig.exe` writes UTF-16 output by default. Distribution discovery runs the resolved `wslconfig.exe /l` with `WSL_UTF8=1`, stdin closed and a 2 second deadline; output larger than 64K characters counts as a failure. The result, including a failure or timeout, is cached for 15 seconds.
+- When no distribution is listed, an empty distribution slot offers `<distribution-name>` as menu text and inserts `''` to fill in, because `<` would parse as a redirection.
+- Distribution names are inserted as one literal argument (`'Test Distro'`). A prefix typed in quotes (`"Te`, `"Build `) is decoded for the lookup, a space inside the open quote stays part of the name, and the name is inserted in that quote.
+- `/all` and `/running` are offered only after `/l` or `/list`. `/l` takes one option (`wslconfig /l /all /running` prints usage), so after it nothing further is offered.
+- The cursor is rebased to the command's own text, so completion is the same when `wslconfig` follows another statement (`0; wslconfig /s Te`).
 - `wslconfig.exe` is a legacy CLI with slash switches, so the completer only treats slash-prefixed tokens as switches.
 - The command does not have a rich subcommand grammar; completion stays intentionally small and focused.
 

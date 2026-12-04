@@ -55,7 +55,8 @@ The script exposes the locally validated AccessChk switch surface:
 
 The completer keeps `-f` and `-t` value-aware:
 
-- `-f` becomes a comma-separated account filter unless process mode `-p` is already active
+- `-f` becomes a comma-separated account filter unless process mode `-p` is already active; only the last segment completes and the earlier accounts are kept (`-f Everyone,Us` gives `Everyone,Users`, a quoted `'Everyone,Us` gives `'Everyone,Users'`); with the cursor before more of a quoted list the whole word is echoed, because PowerShell would replace the text right of the cursor too
+- outside `-f`, a bare comma word (`-p -f Everyone,Us`) is still one argument but PowerShell replaces only its last segment, so that segment is echoed unchanged
 - `-t` suggests object types (with or without `-o`), but remains a plain switch after `-p`
 - inside a mode value slot (`-c <TAB>`, `-p <TAB>`, ...) only values are offered; switches return once you type `-`
 
@@ -83,6 +84,9 @@ The script uses local `Get-ChildItem` inspection for path-like operands so that:
 - bare operand slots can complete files and directories
 - command-specific value slots do not fall back to unrelated provider completion
 - partial and quoted paths still produce usable completions
+- only a local filesystem directory is enumerated: a UNC parent in either spelling (`\\host\share\`, `//host/share/`), a mapped network drive, an unknown drive or another provider gets the typed text back unchanged, so PowerShell's own file completion does not retry it
+
+Static values that need quoting are inserted as one argument (`-o \RPC` gives `'\RPC Control'`), in the quote style you typed.
 
 ## Dependencies or external command expectations
 

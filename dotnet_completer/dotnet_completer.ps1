@@ -177,7 +177,7 @@ function Get-DotnetProjectDirectory {
     $path = '.'
     for ($i = 0; $i -lt $SettledTokens.Count - 1; $i++) {
         if ($SettledTokens[$i] -eq '--project') {
-            $path = $SettledTokens[$i + 1].Trim("'", '"')
+            $path = $SettledTokens[$i + 1]
         }
     }
 
@@ -358,15 +358,17 @@ function ConvertTo-DotnetArgument {
 Register-ArgumentCompleter -Native -CommandName 'dotnet' -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
+    # The command path is read only from words that end before the active word;
+    # text right of the cursor does not route the completion. A quoted word
+    # routes by its value, so 'watch' and "watch" route like watch.
     $commandElements = $commandAst.CommandElements
     $command = @(
         'dotnet'
         for ($i = 1; $i -lt $commandElements.Count; $i++) {
             $element = $commandElements[$i]
-            if ($element -isnot [StringConstantExpressionAst] -or
-                $element.StringConstantType -ne [StringConstantType]::BareWord -or
-                $element.Value.StartsWith('-') -or
-                $element.Value -eq $wordToComplete) {
+            if ($element.Extent.EndOffset -ge $cursorPosition -or
+                $element -isnot [StringConstantExpressionAst] -or
+                $element.Value.StartsWith('-')) {
                 break
             }
             $element.Value
@@ -2049,6 +2051,7 @@ Register-ArgumentCompleter -Native -CommandName 'dotnet' -ScriptBlock {
         }
     }
     $word =if ($null -eq $wordToComplete) { '' } else { $wordToComplete }
+    $typed = ConvertFrom-DotnetTypedWord -Text $word
 
     # The vendored table lists every spelling of an option as its own row with the
     # canonical name in CompletionText and the spelling in ListItemText. Match and
@@ -2062,16 +2065,30 @@ Register-ArgumentCompleter -Native -CommandName 'dotnet' -ScriptBlock {
         }
     }
 
-    # $cursorPosition is an offset into the whole line; the extent is
-    # command-relative and stops at the last token, so a cursor sitting after a
-    # trailing space needs the text padded back out to it.
-    $relativeCursor = [Math]::Max($cursorPosition - $commandAst.Extent.StartOffset, 0)
-    $extentText = $commandAst.Extent.Text
-    if ($relativeCursor -gt $extentText.Length) {
-        $extentText = $extentText.PadRight($relativeCursor)
-    }
+    # The words before the cursor, by value: a quoted word reads like the bare one.
+    $settledTokens = @(
+        foreach ($element in @($commandElements | Select-Object -Skip 1)) {
+            if ($null -ne $element -and $null -ne $element.Extent -and $element.Extent.EndOffset -lt $cursorPosition) {
+                if ($element -is [StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+            }
+        }
+    )
 
-    $safeCursor = [Math]::Min($relativeCursor, $extentText.Length)
+    # The SDK's engine splits on whitespace and reads only double quotes, so it is
+    # asked about those values and the value typed so far, not their PowerShell
+    # spelling. An empty last word is the empty slot after a trailing space.
+    $prefix = ''
+    foreach ($element in @($commandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.StartOffset -lt $cursorPosition -and $element.Extent.EndOffset -ge $cursorPosition) {
+            $prefix = $element.Extent.Text.Substring(0, $cursorPosition - $element.Extent.StartOffset)
+        }
+    }
+    $liveText = @(
+        foreach ($liveWord in @('dotnet') + $settledTokens + (ConvertFrom-DotnetTypedWord -Text $prefix).Value) {
+            if ($liveWord -match '\s') { '"' + $liveWord + '"' } else { $liveWord }
+        }
+    ) -join ' '
+
     # The bundled tools (dev-certs, user-jwts, user-secrets, watch) are outside
     # the SDK's completion engine, which answers them with the root command list.
     # 'watch run|test|build' is the exception: watch forwards the command to the
@@ -2080,17 +2097,10 @@ Register-ArgumentCompleter -Native -CommandName 'dotnet' -ScriptBlock {
         $command -notmatch '^dotnet;watch;(?:run|test|build)(?:;|$)'
     $liveTokens = @(
         if (-not $bundledTool) {
-            Get-DotnetLiveCompletion -Text $extentText.Substring(0, $safeCursor) -Position $safeCursor
+            Get-DotnetLiveCompletion -Text $liveText -Position $liveText.Length
         }
     )
 
-    $settledTokens = @(
-        foreach ($element in @($commandElements | Select-Object -Skip 1)) {
-            if ($null -ne $element -and $null -ne $element.Extent -and $element.Extent.EndOffset -lt $cursorPosition) {
-                $element.Extent.Text
-            }
-        }
-    )
     $previousToken = if ($settledTokens.Count -gt 0) { $settledTokens[$settledTokens.Count - 1] } else { '' }
     $previousOption = if ($candidates.Contains($previousToken)) { $candidates[$previousToken].CompletionText } else { $previousToken }
     $liveOptionCount = @($liveTokens | Where-Object { Test-DotnetOptionToken -Token $_ }).Count
@@ -2100,7 +2110,6 @@ Register-ArgumentCompleter -Native -CommandName 'dotnet' -ScriptBlock {
         # profiles, ...) gets its values here, or nothing, but never the option list.
         $values = Get-DotnetOptionValue -Command $command -Option $previousOption -SettledTokens $settledTokens
         if ($null -ne $values) {
-            $typed = ConvertFrom-DotnetTypedWord -Text $word
             return @(
                 foreach ($value in $values) {
                     if ($value.StartsWith($typed.Value, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -2124,8 +2133,8 @@ Register-ArgumentCompleter -Native -CommandName 'dotnet' -ScriptBlock {
         # and the option list must not be repeated into it.
         return @(
             foreach ($token in $liveTokens) {
-                if ($token.StartsWith($word, [System.StringComparison]::Ordinal)) {
-                    [CompletionResult]::new($token, $token, [CompletionResultType]::ParameterValue, "$previousToken $token")
+                if ($token.StartsWith($typed.Value, [System.StringComparison]::Ordinal)) {
+                    [CompletionResult]::new((ConvertTo-DotnetArgument -Value $token -Quote $typed.Quote), $token, [CompletionResultType]::ParameterValue, "$previousToken $token")
                 }
             }
         )
@@ -2140,12 +2149,12 @@ Register-ArgumentCompleter -Native -CommandName 'dotnet' -ScriptBlock {
 
     $results = New-Object System.Collections.Generic.List[object]
     foreach ($name in @($candidates.Keys)) {
-        if (-not $name.StartsWith($word, [System.StringComparison]::Ordinal)) {
+        if (-not $name.StartsWith($typed.Value, [System.StringComparison]::Ordinal)) {
             continue
         }
 
         $source = $candidates[$name]
-        [void]$results.Add([CompletionResult]::new($name, $name, $source.ResultType, $source.ToolTip))
+        [void]$results.Add([CompletionResult]::new((ConvertTo-DotnetArgument -Value $name -Quote $typed.Quote), $name, $source.ResultType, $source.ToolTip))
     }
 
     $ordered = @($results.ToArray() | Sort-Object -Property ListItemText)

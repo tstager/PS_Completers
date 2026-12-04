@@ -12,7 +12,7 @@ function Get-PrintfCompletionOptions {
     $fallbackOptions = @('--help', '--version')
     $commandCandidates = @('printf.exe', 'printf')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -261,8 +261,66 @@ function Get-PrintfCurrentToken {
     ''
 }
 
+function Get-PrintfWordTail {
+    # The text of the word under the cursor that lies right of the cursor. PowerShell replaces
+    # the whole word with the accepted result, so an echo of the typed word carries it too.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -lt $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-PrintfLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-PrintfPathCompletions {
-    param([string]$InputPath)
+    param(
+        [string]$InputPath,
+        [string]$Tail = ''
+    )
 
     # Read the typed word through the parser: an opening ASCII or typographic quote is
     # recognised, and doubled quotes and backtick escapes resolve to the real name.
@@ -285,6 +343,18 @@ function Get-PrintfPathCompletions {
     $prefix = $cleanInput.Substring(0, $cleanInput.LastIndexOfAny([char[]]'\/:') + 1)
     $leaf = $cleanInput.Substring($prefix.Length)
     $parent = if ($prefix) { $prefix } else { '.' }
+
+    # Only a local file system directory is looked up. Anything else echoes the whole typed word
+    # (Tail is the text right of the cursor, which PowerShell replaces too), so PowerShell's own
+    # file completion does not retry the same location.
+    if (-not (Test-PrintfLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        $typedWord = $InputPath + $Tail
+        return New-PrintfCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
         return @()
@@ -326,6 +396,14 @@ function Get-PrintfOptionDescription {
     'Option for printf.'
 }
 
+function Test-PrintfTerminator {
+    # Whether an element reaches printf as '--', judged by its decoded value.
+    param([System.Management.Automation.Language.Ast]$Element)
+
+    $value = if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $Element.Value } else { $Element.Extent.Text }
+    $value -ceq '--'
+}
+
 function Get-PrintfFormatContext {
     param(
         [System.Management.Automation.Language.CommandAst]$CommandAst,
@@ -334,7 +412,7 @@ function Get-PrintfFormatContext {
 
     # FORMAT is the first operand; GNU printf and uutils both skip a leading '--'.
     $elements = $CommandAst.CommandElements
-    $formatIndex = if ($elements.Count -gt 2 -and $elements[1].Extent.Text -eq '--') { 2 } else { 1 }
+    $formatIndex = if ($elements.Count -gt 2 -and (Test-PrintfTerminator -Element $elements[1])) { 2 } else { 1 }
     if ($elements.Count -le $formatIndex) {
         return $null
     }
@@ -390,6 +468,8 @@ function Get-PrintfFormatContext {
         return $null
     }
 
+    # The engine replaces the whole element, so the text right of the cursor is kept and
+    # spliced back after the inserted conversion.
     [pscustomobject]@{
         Kind      = $kind
         Spec      = $tail
@@ -397,6 +477,8 @@ function Get-PrintfFormatContext {
         Quote     = $quote
         Raw       = $raw
         Value     = $value
+        Typed     = $typed
+        Suffix    = $element.Extent.Text.Substring($CursorPosition - $element.Extent.StartOffset)
     }
 }
 
@@ -406,14 +488,21 @@ function ConvertTo-PrintfFormatArgument {
         [string]$Insert
     )
 
-    # Keep the user's quote and typed text, escaping only what is appended; a bare word
-    # is single-quoted once the result needs it.
+    # Keep the user's quote and typed text on both sides of the cursor, escaping only what
+    # is inserted; the typed suffix carries its own closing quote, if any. A bare word with
+    # text right of the cursor keeps both sides as typed source and backtick-escapes the
+    # insert; without such text it is single-quoted once the result needs it.
+    $closing = if ($Context.Suffix) { $Context.Suffix } else { $Context.Quote }
     if ($Context.TokenKind -eq 'StringLiteral') {
-        return $Context.Quote + $Context.Raw + ($Insert -replace '([''\u2018-\u201B])', '$1$1') + $Context.Quote
+        return $Context.Quote + $Context.Raw + ($Insert -replace '([''\u2018-\u201B])', '$1$1') + $closing
     }
 
     if ($Context.TokenKind -eq 'StringExpandable') {
-        return $Context.Quote + $Context.Raw + ($Insert -replace '([`"$\u201C-\u201E])', '`$1') + $Context.Quote
+        return $Context.Quote + $Context.Raw + ($Insert -replace '([`"$\u201C-\u201E])', '`$1') + $closing
+    }
+
+    if ($Context.Suffix) {
+        return $Context.Typed + ($Insert -replace '([\s{}();,|&<>''"`$@#\u2018-\u201E])', '`$1') + $Context.Suffix
     }
 
     ConvertTo-PrintfQuotedValue -Value ($Context.Value + $Insert)
@@ -450,19 +539,24 @@ function Complete-Printf {
     )
 
     $currentWord = Get-PrintfCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $tail = Get-PrintfWordTail -CommandAst $commandAst -CursorPosition $cursorPosition
     if ([string]::IsNullOrEmpty($currentWord)) {
         return @()
     }
 
     # A FORMAT word ending in an open '%' spec gets the conversions; one ending in an
-    # unpaired backslash gets the escapes, unless it names a directory (.\, C:\). A lone
+    # unpaired backslash gets the escapes, unless it names a local directory (.\, C:\). A lone
     # backslash is the start of an escape, not the drive root.
     $format = Get-PrintfFormatContext -CommandAst $commandAst -CursorPosition $cursorPosition
-    if ($null -ne $format -and -not ($format.Kind -eq 'Escape' -and $format.Value.Length -gt 1 -and (Test-Path -LiteralPath $format.Value -PathType Container))) {
+    if ($null -ne $format -and -not ($format.Kind -eq 'Escape' -and $format.Value.Length -gt 1 -and (Test-PrintfLocalDirectory -Path $format.Value) -and (Test-Path -LiteralPath $format.Value -PathType Container))) {
         return @(Get-PrintfFormatCompletion -Context $format)
     }
 
-    if ($currentWord.StartsWith('-')) {
+    # A leading '--' (by value, so '--' and `-- count too) ends option parsing: later dash
+    # words are operands.
+    $elements = $commandAst.CommandElements
+    $terminated = $elements.Count -gt 1 -and (Test-PrintfTerminator -Element $elements[1]) -and $cursorPosition -gt $elements[1].Extent.EndOffset
+    if ($currentWord.StartsWith('-') -and -not $terminated) {
         return @(
             foreach ($option in Get-PrintfCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
@@ -472,7 +566,7 @@ function Complete-Printf {
         )
     }
 
-    Get-PrintfPathCompletions -InputPath $currentWord
+    Get-PrintfPathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'printf', 'printf.exe' -ScriptBlock {

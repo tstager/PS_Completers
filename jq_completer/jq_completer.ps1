@@ -184,12 +184,14 @@ function Get-JqCommandTokens {
     }
 
     # The element under the cursor is the word being completed, not a filled slot, so it is
-    # left out ('jq ke' must not count 'ke' as the filter operand).
+    # left out ('jq ke' must not count 'ke' as the filter operand). Settled words are read by
+    # their literal value, so a quoted '--' is the terminator jq receives.
     return @(
         $CommandAst.CommandElements |
             Where-Object { $_.Extent.EndOffset -lt $CursorPosition } |
-            ForEach-Object { $_.Extent.Text.Trim() } |
-            Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+            ForEach-Object {
+                if ($_ -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $_.Value } else { $_.Extent.Text }
+            }
     )
 }
 
@@ -281,14 +283,34 @@ function Complete-Jq {
     $pending = @()
     $operands = 0
     $fromFile = $false
+    $terminated = $false
+    $argsMode = $null
     foreach ($token in ($tokens | Select-Object -Skip 1)) {
         if ($pending.Count -gt 0) {
             $pending = @($pending | Select-Object -Skip 1)
             continue
         }
 
+        # After a settled '--' every word is positional, dash-leading or not.
+        if ($terminated) {
+            $operands++
+            continue
+        }
+
+        if ($token -ceq '--') {
+            $terminated = $true
+            continue
+        }
+
         if ($arity.ContainsKey($token)) {
             $pending = @($arity[$token])
+            continue
+        }
+
+        # --args and --jsonargs make every positional after the filter a string or a JSON
+        # text instead of an input file.
+        if ($token -ceq '--args' -or $token -ceq '--jsonargs') {
+            $argsMode = $token
             continue
         }
 
@@ -308,13 +330,18 @@ function Complete-Jq {
     if ($pending.Count -gt 0) {
         $kind = $pending[0]
         if ($kind -is [array]) {
-            return @(
+            $values = @(
                 foreach ($value in $kind) {
                     if ($value.StartsWith($currentToken, [System.StringComparison]::Ordinal)) {
                         New-JqCompletionResult -CompletionText $value -ListItemText $value -ResultType 'ParameterValue' -ToolTip 'Spaces of indentation (max 7).'
                     }
                 }
             )
+            if ($values.Count -gt 0) {
+                return $values
+            }
+
+            return @(New-JqCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip 'Spaces of indentation (max 7).')
         }
 
         if ($kind -eq 'path') {
@@ -326,15 +353,18 @@ function Complete-Jq {
         }
 
         if ([string]::IsNullOrWhiteSpace($currentToken)) {
+            # A bare '<name>' would be redirection; the placeholder goes in as a quoted literal to edit.
             return @(
-                New-JqCompletionResult -CompletionText $kind -ListItemText $kind -ResultType 'ParameterValue' -ToolTip 'jq option argument'
+                New-JqCompletionResult -CompletionText (ConvertTo-JqQuotedValue -Value $kind) -ListItemText $kind -ResultType 'ParameterValue' -ToolTip 'jq option argument'
             )
         }
 
-        return @()
+        # A free-text option argument owns the slot even when nothing is listed for it:
+        # echo the typed word so PowerShell's filename fallback does not take over.
+        return @(New-JqCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip 'jq option argument')
     }
 
-    if ($currentToken.StartsWith('-')) {
+    if (-not $terminated -and $currentToken.StartsWith('-')) {
         return @(
             foreach ($option in Get-JqCompletionOptions) {
                 if ($option.StartsWith($currentToken, [System.StringComparison]::Ordinal)) {
@@ -345,14 +375,28 @@ function Complete-Jq {
     }
 
     if ($operands -eq 0 -and -not $fromFile) {
+        # A starter is inserted as one literal argument: 'map(' bare would open a PowerShell
+        # sub-expression. A typed quote is matched by its value and kept.
+        $typedValue = ConvertFrom-JqTypedWord -Value $typedWord
+        $quoteChar = if ($typedWord -match '^[''"\u2018-\u201E]') { $typedWord.Substring(0, 1) } else { '' }
         $starters = @('.', '.[]', 'keys', 'keys_unsorted', 'length', 'type', 'to_entries', 'from_entries', 'with_entries(', 'map(', 'select(', 'add', 'sort_by(', 'group_by(', 'unique', 'has(', 'del(', 'paths', 'tostring', 'tonumber', 'split(', 'join(', 'test(')
         return @(
             foreach ($starter in $starters) {
-                if ($starter.StartsWith($currentToken, [System.StringComparison]::Ordinal)) {
-                    New-JqCompletionResult -CompletionText $starter -ListItemText $starter -ResultType 'ParameterValue' -ToolTip 'jq filter'
+                if ($starter.StartsWith($typedValue, [System.StringComparison]::Ordinal)) {
+                    New-JqCompletionResult -CompletionText (ConvertTo-JqQuotedValue -Value $starter -QuoteChar $quoteChar) -ListItemText $starter -ResultType 'ParameterValue' -ToolTip 'jq filter'
                 }
             }
         )
+    }
+
+    if ($argsMode -and $operands -ge 1) {
+        # Positionals after the filter are strings (--args) or JSON texts (--jsonargs), not files.
+        $placeholder = if ($argsMode -ceq '--args') { '<string>' } else { '<json>' }
+        if ([string]::IsNullOrEmpty($typedWord)) {
+            return @(New-JqCompletionResult -CompletionText (ConvertTo-JqQuotedValue -Value $placeholder) -ListItemText $placeholder -ResultType 'ParameterValue' -ToolTip ('Positional argument for {0}.' -f $argsMode))
+        }
+
+        return @(New-JqCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip ('Positional argument for {0}.' -f $argsMode))
     }
 
     Get-JqPathCompletions -InputPath $typedWord

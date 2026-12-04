@@ -30,7 +30,7 @@ Covered parameters include:
 - Values are completed in the separate (`-ExecutionPolicy By`), attached `=` (`-ExecutionPolicy=By`) and attached `:` (`-ExecutionPolicy:By`) forms; the `=` form keeps the `-Option=` prefix on every suggestion.
 - `-ExecutionPolicy` completes `Restricted`, `AllSigned`, `RemoteSigned`, `Unrestricted`, `Bypass`, `Undefined`, and `Default`.
 - `-InputFormat` and `-OutputFormat` complete `Text` and `XML`.
-- After `-File <path>`, remaining values are treated as script arguments and use placeholders rather than guessing script-specific parameters. The same applies after an implicit script operand (`pwsh ./a.ps1 -<Tab>`), because pwsh forwards every later token to the script.
+- After `-File <path>`, remaining values are treated as script arguments and use placeholders rather than guessing script-specific parameters. The same applies after an implicit script operand (`pwsh ./a.ps1 -<Tab>`), because pwsh forwards every later token to the script. This boundary is checked before any pwsh option value, so `pwsh demo.ps1 -OutputFormat X<Tab>` does not offer pwsh's `XML` and `pwsh demo.ps1 -File <Tab>` does not offer scripts (the script owns `-OutputFormat` and `-File` there): an empty script-argument slot gets the `<script-argument>` placeholder, a path-like word completes matching paths, and any other typed word, including a path that matches nothing, is kept exactly as typed (quotes and backtick escapes included). Likewise everything after `-Command`/`-CommandWithArgs` completes as command text, never as a pwsh option value.
 
 ## Import Compatibility
 

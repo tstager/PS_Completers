@@ -55,11 +55,12 @@ These suggestions keep PowerShell from falling back to unrelated file completion
 
 For the final `<file or directory>` operand, the completer uses local filesystem inspection so that:
 
-- blank path positions still return command-relevant completions
+- blank path positions offer the switches and the current directory's entries; no `<file-or-directory>` placeholder is inserted
 - partial and quoted paths continue to complete cleanly
 - directory suggestions keep a trailing `\` for continued navigation
-- `$env:NAME`, `${env:NAME}`, `%NAME%` and `~` prefixes are expanded for enumeration while the completion keeps the text you typed (`strings $env:WINDIR\<TAB>` lists `$env:WINDIR\System32\`)
-- a typed path that matches nothing returns no results, so PowerShell's own path completion can take over instead of echoing the token back
+- `$env:NAME`, `${env:NAME}` and `~` prefixes are expanded for enumeration while the completion keeps the text you typed (`strings $env:WINDIR\<TAB>` lists `$env:WINDIR\System32\`). PowerShell does not expand a CMD-style `%NAME%` and neither does strings, so a `%NAME%` prefix is enumerated through its value and inserted as the resolved path; the menu still shows the typed spelling
+- only a local file system directory is enumerated: a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server/share` or `/\server\share`), a mapped network drive or another provider is echoed back as typed, so neither the completer nor PowerShell's own file completion touches it
+- a typed local path that matches nothing returns no results, so PowerShell's own path completion can take over instead of echoing the token back
 
 The cursor offset is rebased to the command, so completion also works mid-token when `strings` is not the first statement on the line.
 

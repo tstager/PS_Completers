@@ -313,7 +313,7 @@ function Test-NetshContextDescription {
         return $false
     }
 
-    $Description -match "Changes to the [`'‘’]?netsh .+[`'‘’]? context\."
+    $Description -match "Changes to the [`'\u2018\u2019]?netsh .+[`'\u2018\u2019]? context\."
 }
 
 function Add-NetshCommandPhrase {
@@ -594,8 +594,8 @@ function Initialize-NetshCompletionCatalog {
     $script:NetshCompletionCatalog.GlobalOptions = @(
         [pscustomobject]@{ Token = '-a'; ExpectsValue = $true; ValueKind = 'Path';    ToolTip = 'Specifies an alias file to use.' },
         [pscustomobject]@{ Token = '-c'; ExpectsValue = $true; ValueKind = 'Context'; ToolTip = 'Changes to the specified netsh context.' },
-        [pscustomobject]@{ Token = '-r'; ExpectsValue = $true; ValueKind = 'Text';    ToolTip = 'Runs the command on a remote machine.'; Placeholder = '<RemoteMachine>' },
-        [pscustomobject]@{ Token = '-u'; ExpectsValue = $true; ValueKind = 'Text';    ToolTip = 'Specifies the user name for a remote connection.'; Placeholder = '<DomainName\UserName>' },
+        [pscustomobject]@{ Token = '-r'; ExpectsValue = $true; ValueKind = 'Text';    ToolTip = 'Runs the command on a remote machine.'; Placeholder = '<RemoteMachine>'; Example = 'RemoteMachine' },
+        [pscustomobject]@{ Token = '-u'; ExpectsValue = $true; ValueKind = 'Text';    ToolTip = 'Specifies the user name for a remote connection.'; Placeholder = '<DomainName\UserName>'; Example = 'DomainName\UserName' },
         [pscustomobject]@{ Token = '-p'; ExpectsValue = $true; ValueKind = 'Password'; ToolTip = 'Specifies the password for a remote connection, or * to prompt.' },
         [pscustomobject]@{ Token = '-f'; ExpectsValue = $true; ValueKind = 'Path';    ToolTip = 'Runs commands from a script file.' },
         [pscustomobject]@{ Token = '/?'; ExpectsValue = $false; ValueKind = 'None';   ToolTip = 'Displays netsh help.' },
@@ -692,6 +692,7 @@ function Get-NetshParsedState {
     $Tokens = @($Tokens | Where-Object { -not [string]::IsNullOrEmpty($_) })
     $contextTokens = New-Object System.Collections.Generic.List[string]
     $commandTokens = New-Object System.Collections.Generic.List[string]
+    $remote = $false
 
     for ($index = 0; $index -lt $Tokens.Count; $index++) {
         $token = $Tokens[$index]
@@ -717,6 +718,8 @@ function Get-NetshParsedState {
             foreach ($contextToken in (ConvertTo-NetshContextTokens -Value $valueToken)) {
                 $contextTokens.Add($contextToken)
             }
+        } elseif ($lookup -eq '-r') {
+            $remote = $true
         }
 
         $index++
@@ -725,6 +728,7 @@ function Get-NetshParsedState {
     [pscustomobject]@{
         ContextTokens = @($contextTokens.ToArray())
         CommandTokens = @($commandTokens.ToArray())
+        Remote        = $remote
     }
 }
 
@@ -739,6 +743,10 @@ function Resolve-NetshCommandPath {
     $path = @($BasePathTokens)
     $consumedCount = 0
 
+    # Working contexts that the parent's help does not list, keyed by the parent path:
+    # 'interface ip' is the legacy alias of 'interface ipv4'.
+    $hiddenContexts = @{ 'interface' = @('ip') }
+
     while ($consumedCount -lt $Tokens.Count) {
         Ensure-NetshPathLoaded -PathTokens $path
         $node = Get-NetshNode -PathTokens $path
@@ -747,11 +755,15 @@ function Resolve-NetshCommandPath {
         }
 
         $lookup = $Tokens[$consumedCount].ToLowerInvariant()
-        if (-not $node.NextTokens.Contains($lookup)) {
+        $pathKey = Get-NetshPathKey -PathTokens $path
+        if ($node.NextTokens.Contains($lookup)) {
+            $path += $node.NextTokens[$lookup].CompletionText
+        } elseif ($hiddenContexts.ContainsKey($pathKey) -and $hiddenContexts[$pathKey] -contains $lookup) {
+            $path += $lookup
+        } else {
             break
         }
 
-        $path += $node.NextTokens[$lookup].CompletionText
         $consumedCount++
     }
 
@@ -879,21 +891,38 @@ function Get-NetshInlineTagValueSuggestions {
         return @()
     }
 
+    # A quote may open the whole word ("admin=ena) or just the value (admin="ena): either is
+    # matched on its decoded text and the accepted word keeps the typed quote.
+    $wordQuote = ''
+    if ($WordToComplete -match '^[''"\u2018-\u201E]') {
+        $decodedWord = ConvertFrom-NetshTypedWord -Text $WordToComplete
+        $wordQuote = $decodedWord.Quote
+        $WordToComplete = $decodedWord.Value
+    }
+
     if ($WordToComplete -notmatch '^(?<Tag>[A-Za-z][A-Za-z0-9-]*)=(?<Value>.*)$') {
         return @()
     }
 
-    $tagKey = $matches.Tag.ToLowerInvariant()
-    $valuePrefix = $matches.Value
+    $tag = $matches.Tag
+    $tagKey = $tag.ToLowerInvariant()
+    $valueWord = ConvertFrom-NetshTypedWord -Text $matches.Value
+    $valuePrefix = $valueWord.Value
     if (-not $ValueHintsByTag.ContainsKey($tagKey)) {
         return @()
     }
 
     $results = foreach ($value in $ValueHintsByTag[$tagKey]) {
         if ([string]::IsNullOrWhiteSpace($valuePrefix) -or $value -like ([System.Management.Automation.WildcardPattern]::Escape($valuePrefix) + '*')) {
+            $completionText = if ($wordQuote) {
+                ConvertTo-NetshArgumentText -Value "$tag=$value" -Quote $wordQuote
+            } else {
+                "$tag=" + (ConvertTo-NetshArgumentText -Value $value -Quote $valueWord.Quote)
+            }
+
             [pscustomobject]@{
-                CompletionText = "$($matches.Tag)=$value"
-                ToolTip        = "Accepted value for $($matches.Tag)= in netsh."
+                CompletionText = $completionText
+                ToolTip        = "Accepted value for $tag= in netsh."
                 ResultType     = 'ParameterValue'
             }
         }
@@ -972,25 +1001,57 @@ function Get-NetshCursorTagValue {
 
     # An unquoted comma list parses as an array and PowerShell replaces only the
     # segment after the last comma (SegmentOnly).
+    # A quote may also open the whole word ("name=Wi): it is matched on its decoded text
+    # and the accepted word is wrapped in the typed quote again (WordQuote).
     $text = (Get-NetshCursorWord -CommandAst $CommandAst -CursorPosition $CursorPosition).Text
-    if ($text -notmatch '^(?<Tag>[A-Za-z][A-Za-z0-9-]*)=(?<Raw>.*)$') {
+    $wordQuote = $false
+    $matchText = $text
+    if ($text -match '^[''"\u2018-\u201E]') {
+        $decodedWord = ConvertFrom-NetshTypedWord -Text $text
+        $wordQuote = $true
+        $matchText = $decodedWord.Value
+    }
+
+    if ($matchText -notmatch '^(?<Tag>[A-Za-z][A-Za-z0-9-]*)=(?<Raw>.*)$') {
         return $null
     }
 
+    $tag = $matches.Tag
     $raw = $matches.Raw
-    $word = ConvertFrom-NetshTypedWord -Text $raw
-    $quote = $word.Quote
-    $value = $word.Value
+    if ($wordQuote) {
+        $quote = $decodedWord.Quote
+        $value = $raw
+    } else {
+        $word = ConvertFrom-NetshTypedWord -Text $raw
+        $quote = $word.Quote
+        $value = $word.Value
+    }
+
     $cut = $value.LastIndexOf(',') + 1
     [pscustomobject]@{
-        Tag         = $matches.Tag
-        RawValue    = $raw
+        Tag         = $tag
+        Text        = $text
         Quote       = $quote
+        WordQuote   = $wordQuote
         Value       = $value
         ListPrefix  = $value.Substring(0, $cut)
         Segment     = $value.Substring($cut)
         SegmentOnly = (-not $quote) -and $cut -gt 0
     }
+}
+
+function ConvertTo-NetshTagValueWord {
+    param(
+        [psobject]$TagValue,
+        [string]$Value
+    )
+
+    # The whole 'tag=value' word, quoted the way the user typed it.
+    if ($TagValue.WordQuote) {
+        return ConvertTo-NetshArgumentText -Value ($TagValue.Tag + '=' + $Value) -Quote $TagValue.Quote
+    }
+
+    $TagValue.Tag + '=' + (ConvertTo-NetshArgumentText -Value $Value -Quote $TagValue.Quote)
 }
 
 function ConvertTo-NetshArgumentText {
@@ -1167,7 +1228,7 @@ function Get-NetshTagValueSuggestion {
         # current directory, so 'program=' stays the bare tag (a lone quote is echoed).
         if (-not $TagValue.Value) {
             [pscustomobject]@{
-                CompletionText = $TagValue.Tag + '=' + $TagValue.RawValue
+                CompletionText = $TagValue.Text
                 ToolTip        = "File path for $($TagValue.Tag)=."
                 ResultType     = 'ParameterName'
             }
@@ -1175,7 +1236,7 @@ function Get-NetshTagValueSuggestion {
             # tag='C:\a b\it''s.txt' reaches netsh as the one argument tag=C:\a b\it's.txt.
             foreach ($item in (Get-NetshFilePathCompletions -Value $TagValue.Value)) {
                 [pscustomobject]@{
-                    CompletionText = $TagValue.Tag + '=' + (ConvertTo-NetshArgumentText -Value $item.Path -Quote $TagValue.Quote)
+                    CompletionText = ConvertTo-NetshTagValueWord -TagValue $TagValue -Value $item.Path
                     ToolTip        = $item.ToolTip
                     ResultType     = $item.ResultType
                 }
@@ -1202,7 +1263,7 @@ function Get-NetshTagValueSuggestion {
             }
 
             $completionText = if (-not $TagValue.SegmentOnly) {
-                $TagValue.Tag + '=' + (ConvertTo-NetshArgumentText -Value ($listPrefix + $name) -Quote $TagValue.Quote)
+                ConvertTo-NetshTagValueWord -TagValue $TagValue -Value ($listPrefix + $name)
             } elseif ($isList) {
                 ConvertTo-NetshArgumentText -Value $name -Quote ''
             } else {
@@ -1280,18 +1341,34 @@ Register-ArgumentCompleter -Native -CommandName 'netsh', 'netsh.exe' -ScriptBloc
                 return
             }
             'Text' {
-                # Free-form remote machine / user name: a placeholder (and the local
-                # machine name for -r) instead of the command tree or the filesystem.
-                $candidates = @($expectedOption.Placeholder)
+                # Free-form remote machine / user name: an editable example listed under its
+                # <placeholder> (and the local machine name for -r) instead of the command tree
+                # or the filesystem. A typed name that matches none is kept as typed. A quoted
+                # name is matched on its decoded text and the result keeps the typed quote.
+                $candidates = @([pscustomobject]@{ Text = $expectedOption.Example; List = $expectedOption.Placeholder })
                 if ($expectedOption.Token -eq '-r' -and -not [string]::IsNullOrWhiteSpace($env:COMPUTERNAME)) {
-                    $candidates = @($env:COMPUTERNAME) + $candidates
+                    $candidates = @([pscustomobject]@{ Text = $env:COMPUTERNAME; List = $env:COMPUTERNAME }) + $candidates
                 }
 
-                foreach ($candidate in $candidates) {
-                    if ([string]::IsNullOrWhiteSpace($currentWord) -or $candidate -like ([System.Management.Automation.WildcardPattern]::Escape($currentWord) + '*')) {
-                        New-NetshCompletionResult -CompletionText $candidate -ResultType 'ParameterValue' -ToolTip $expectedOption.ToolTip
+                $word = ConvertFrom-NetshTypedWord -Text (Get-NetshCursorWord -CommandAst $commandAst -CursorPosition $cursorPosition).Text
+                $matched = @(
+                    foreach ($candidate in $candidates) {
+                        if ([string]::IsNullOrWhiteSpace($word.Value) -or $candidate.Text -like ([System.Management.Automation.WildcardPattern]::Escape($word.Value) + '*')) {
+                            [System.Management.Automation.CompletionResult]::new((ConvertTo-NetshArgumentText -Value $candidate.Text -Quote $word.Quote), $candidate.List, 'ParameterValue', $expectedOption.ToolTip)
+                        }
+                    }
+                )
+
+                if ($matched.Count -eq 0) {
+                    $element = $commandAst.CommandElements |
+                        Where-Object { $_.Extent.StartOffset -lt $cursorPosition -and $_.Extent.EndOffset -ge $cursorPosition } |
+                        Select-Object -First 1
+                    if ($element) {
+                        $matched = @([System.Management.Automation.CompletionResult]::new($element.Extent.Text, $element.Extent.Text, 'ParameterValue', $expectedOption.ToolTip))
                     }
                 }
+
+                $matched
                 return
             }
             default {
@@ -1301,18 +1378,46 @@ Register-ArgumentCompleter -Native -CommandName 'netsh', 'netsh.exe' -ScriptBloc
     }
 
     $parsedState = Get-NetshParsedState -Tokens $tokensBeforeCurrent
-    Ensure-NetshPathLoaded -PathTokens $parsedState.ContextTokens
-    $resolved = Resolve-NetshCommandPath -BasePathTokens $parsedState.ContextTokens -Tokens $parsedState.CommandTokens
+
+    # A -c context is walked one catalog level at a time, so help is only requested for
+    # known paths. A context with an unknown component starts no process: an empty or option
+    # word still gets the global options, and any other typed word is kept as typed, so
+    # PowerShell does not fall back to file names.
+    $contextPath = Resolve-NetshCommandPath -BasePathTokens @() -Tokens $parsedState.ContextTokens
+    if ($contextPath.Remaining.Count -gt 0) {
+        $unknownContextResults = @(
+            if ([string]::IsNullOrEmpty($currentWord) -or $currentWord -like '-*' -or $currentWord -like '/*') {
+                foreach ($item in (Get-NetshGlobalOptionSuggestions -WordToComplete $currentWord)) {
+                    New-NetshCompletionResult -CompletionText $item.CompletionText -ResultType $item.ResultType -ToolTip $item.ToolTip
+                }
+            }
+        )
+
+        if ($unknownContextResults.Count -eq 0) {
+            $element = $commandAst.CommandElements |
+                Select-Object -Skip 1 |
+                Where-Object { $_.Extent.StartOffset -lt $cursorPosition -and $_.Extent.EndOffset -ge $cursorPosition } |
+                Select-Object -First 1
+            if ($element) {
+                $unknownContextResults = @([System.Management.Automation.CompletionResult]::new($element.Extent.Text, $element.Extent.Text, 'ParameterValue', 'Command in an unknown netsh context.'))
+            }
+        }
+
+        return $unknownContextResults
+    }
+
+    $resolved = Resolve-NetshCommandPath -BasePathTokens $contextPath.PathTokens -Tokens $parsedState.CommandTokens
     Ensure-NetshPathLoaded -PathTokens $resolved.PathTokens
     $activeNode = Get-NetshNode -PathTokens $resolved.PathTokens
     if (-not $activeNode) {
         $activeNode = Get-NetshNode -PathTokens $resolved.PathTokens -Create
     }
 
-    # Machine-state and path values for tags such as name=, scenario=, program=.
+    # Machine-state and path values for tags such as name=, scenario=, program=. They
+    # describe this machine, so a remote target (-r) gets only the help-derived hints.
     $tagValueSource = $null
     $tagValue = Get-NetshCursorTagValue -CommandAst $commandAst -CursorPosition $cursorPosition
-    if ($tagValue) {
+    if ($tagValue -and -not $parsedState.Remote) {
         $commandWords = @($resolved.PathTokens) + @($resolved.Remaining | Where-Object { $_ -notmatch '=' })
         $tagValueSource = Get-NetshTagValueSource -CommandWords $commandWords -Tag $tagValue.Tag
     }

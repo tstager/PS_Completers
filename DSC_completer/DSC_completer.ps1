@@ -398,11 +398,15 @@ Register-ArgumentCompleter -Native -CommandName 'dsc' -ScriptBlock {
         [void]$valueOptions.Add($key)
     }
 
-    # Walk the bare words left of the cursor. Options (and the value of a value-taking option) are
-    # skipped rather than ending the walk, so 'dsc -l debug config get' still reaches 'config;get'.
+    # Walk the words left of the cursor by the value dsc receives: a quoted or backtick-escaped
+    # constant ('config', "get", c`onfig) routes like its bare spelling; nothing is evaluated.
+    # Options (and the value of a value-taking option) are skipped rather than ending the walk, so
+    # 'dsc -l debug config get' still reaches 'config;get'.
     $commandElements = $commandAst.CommandElements
     $path = [System.Collections.Generic.List[string]]::new()
     $path.Add('dsc')
+    $listCommands = @('dsc;resource;list', 'dsc;extension;list', 'dsc;function;list')
+    $nameGiven = $false
     $skipValue = $false
     for ($i = 1; $i -lt $commandElements.Count; $i++) {
         $element = $commandElements[$i]
@@ -418,7 +422,7 @@ Register-ArgumentCompleter -Native -CommandName 'dsc' -ScriptBlock {
         # PowerShell parses '-l' as a CommandParameterAst and '--trace-level' as a bare word.
         if ($element -is [CommandParameterAst]) {
             $text = $element.Extent.Text
-        } elseif ($element -is [StringConstantExpressionAst] -and $element.StringConstantType -eq [StringConstantType]::BareWord) {
+        } elseif ($element -is [StringConstantExpressionAst]) {
             $text = $element.Value
         } else {
             break
@@ -434,15 +438,22 @@ Register-ArgumentCompleter -Native -CommandName 'dsc' -ScriptBlock {
             continue
         }
 
+        # A list command's optional NAME operand fills its one slot; it is not a subcommand.
+        if (($path -join ';') -in $listCommands) {
+            $nameGiven = $true
+            continue
+        }
+
         $path.Add($text)
     }
     $command = $path -join ';'
 
-    # Value slots: the option token left of the cursor, or the '--option=' prefix of the current word.
+    # Value slots: the option token left of the cursor (by its constant value), or the '--option='
+    # prefix of the current word.
     $previousToken = ''
     for ($i = $commandElements.Count - 1; $i -ge 1; $i--) {
         if ($commandElements[$i].Extent.EndOffset -lt $cursorPosition) {
-            $previousToken = $commandElements[$i].Extent.Text
+            $previousToken = if ($commandElements[$i] -is [StringConstantExpressionAst]) { $commandElements[$i].Value } else { $commandElements[$i].Extent.Text }
             break
         }
     }
@@ -980,7 +991,7 @@ Register-ArgumentCompleter -Native -CommandName 'dsc' -ScriptBlock {
     })
 
     # The optional [RESOURCE_NAME] / [EXTENSION_NAME] / [FUNCTION_NAME] positional of the list commands.
-    if (-not $wordToComplete.StartsWith('-') -and $command -in @('dsc;resource;list', 'dsc;extension;list', 'dsc;function;list')) {
+    if (-not $wordToComplete.StartsWith('-') -and -not $nameGiven -and $command -in $listCommands) {
         $names = if ($command -eq 'dsc;function;list') {
             Get-DscCompletionFunction
         } else {

@@ -251,7 +251,10 @@ function Get-AccessChkStaticValueResults {
         [string]$ToolTip
     )
 
-    $typedValue = Remove-AccessChkOuterQuotes -Value $CurrentValue
+    # Each value is inserted as one literal argument ('\RPC Control' is one object name), in
+    # the quote the user typed; the raw value stays the list text.
+    $typedValue = ConvertFrom-AccessChkTypedWord -Value $CurrentValue
+    $quoteChar = if ($CurrentValue -match '^[''"\u2018-\u201E]') { $CurrentValue.Substring(0, 1) } else { '' }
     $results = New-Object System.Collections.Generic.List[object]
 
     foreach ($value in $Values) {
@@ -260,7 +263,7 @@ function Get-AccessChkStaticValueResults {
             continue
         }
 
-        [void]$results.Add((New-AccessChkCompletionResult -CompletionText $value -ListItemText $value -ResultType 'ParameterValue' -ToolTip $ToolTip))
+        [void]$results.Add((New-AccessChkCompletionResult -CompletionText (ConvertTo-AccessChkQuotedValue -Value $value -QuoteChar $quoteChar) -ListItemText $value -ResultType 'ParameterValue' -ToolTip $ToolTip))
     }
 
     if ($results.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($CurrentValue)) {
@@ -268,6 +271,82 @@ function Get-AccessChkStaticValueResults {
     }
 
     @($results.ToArray())
+}
+
+function Get-AccessChkAccountListResults {
+    # -f takes one comma-separated account list and only its last segment completes. PowerShell
+    # replaces just that segment of a bare 'a,b' (an array literal) but the whole word when it
+    # is quoted, so only a quoted candidate carries the earlier segments.
+    param(
+        [string]$CurrentWord,
+        [string]$WordSuffix
+    )
+
+    $toolTip = 'Comma-separated account filter.'
+    $quoteChar = if ($CurrentWord -match '^[''"\u2018-\u201E]') { $CurrentWord.Substring(0, 1) } else { '' }
+    if ($quoteChar -and $WordSuffix -and $WordSuffix -notmatch '^[''"\u2018-\u201E]$') {
+        # The cursor sits before more of the quoted list; a candidate would replace that text
+        # too, so echo the whole word instead.
+        $wholeWord = $CurrentWord + $WordSuffix
+        return @(New-AccessChkCompletionResult -CompletionText $wholeWord -ListItemText $wholeWord -ResultType 'ParameterValue' -ToolTip $toolTip)
+    }
+
+    $typedValue = ConvertFrom-AccessChkTypedWord -Value $CurrentWord
+    $separatorIndex = $typedValue.LastIndexOf(',')
+    $head = if ($quoteChar) { $typedValue.Substring(0, $separatorIndex + 1) } else { '' }
+    $segment = $typedValue.Substring($separatorIndex + 1)
+
+    $results = @(
+        foreach ($value in @('Everyone', 'Users', 'Administrators', 'SYSTEM', '<account[,account...]>')) {
+            if ($value.StartsWith($segment, [System.StringComparison]::OrdinalIgnoreCase)) {
+                New-AccessChkCompletionResult -CompletionText (ConvertTo-AccessChkQuotedValue -Value ($head + $value) -QuoteChar $quoteChar) -ListItemText $value -ResultType 'ParameterValue' -ToolTip $toolTip
+            }
+        }
+    )
+
+    if ($results.Count -eq 0 -and -not [string]::IsNullOrEmpty($CurrentWord)) {
+        $echo = if ($quoteChar) { $CurrentWord } else { $segment }
+        $results = @(New-AccessChkCompletionResult -CompletionText $echo -ListItemText $echo -ResultType 'ParameterValue' -ToolTip $toolTip)
+    }
+
+    $results
+}
+
+function Test-AccessChkLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
 }
 
 function Get-AccessChkPathCompletions {
@@ -288,7 +367,8 @@ function Get-AccessChkPathCompletions {
     $leaf = $typedValue.Substring($separatorIndex + 1)
     $parentPath = if ($typedDirectory) { $typedDirectory } else { '.' }
 
-    $items = @(Get-ChildItem -LiteralPath $parentPath -ErrorAction Ignore)
+    # Only a local file system directory is enumerated; anything else gets the typed-text echo.
+    $items = if (Test-AccessChkLocalDirectory -Path $parentPath) { @(Get-ChildItem -LiteralPath $parentPath -ErrorAction Ignore) } else { @() }
 
     foreach ($item in $items) {
         if (-not [string]::IsNullOrWhiteSpace($leaf) -and
@@ -543,16 +623,43 @@ function Complete-AccessChk {
     $currentWord = $argumentsState.CurrentArgument
     $currentValue = Remove-AccessChkOuterQuotes -Value $currentWord
 
+    if ($state.ValueContext -eq '-f') {
+        $wordSuffix = ''
+        foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+            $extent = $element.Extent
+            if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -lt $extent.EndOffset) {
+                $wordSuffix = $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+                break
+            }
+        }
+
+        return Get-AccessChkAccountListResults -CurrentWord $currentWord -WordSuffix $wordSuffix
+    }
+
+    # Outside the -f list, a bare 'a,b' is still one argument to accesschk, but PowerShell
+    # replaces only its last segment (an array literal element). No whole-argument candidate
+    # fits that span, so echo the segment and accepting changes nothing.
+    if ($currentWord -notmatch '^[-''"\u2018-\u201E]' -and $currentWord.Contains(',')) {
+        $segment = $currentWord.Substring($currentWord.LastIndexOf(',') + 1)
+        if (-not $segment) {
+            return @()
+        }
+
+        return @(New-AccessChkCompletionResult -CompletionText $segment -ListItemText $segment -ResultType 'ParameterValue' -ToolTip 'One segment of a comma-separated argument.')
+    }
+
     if ($state.ValueContext) {
         switch ($state.ValueContext) {
-            '-f' { return Get-AccessChkStaticValueResults -CurrentValue $currentWord -Values @('Everyone', 'Users', 'Administrators', 'SYSTEM', '<account[,account...]>') -ToolTip 'Comma-separated account filter.' }
             '-t' { return Get-AccessChkStaticValueResults -CurrentValue $currentWord -Values $script:AccessChkCompletionCatalog.ObjectTypes -ToolTip 'Object Manager object type filter.' }
         }
     }
 
     $results = New-Object System.Collections.Generic.List[object]
 
-    if (-not $currentWord.StartsWith('-') -and -not $currentWord.StartsWith('/')) {
+    # '//host/share' is a UNC path, not a slash switch: it takes the path route, which echoes it
+    # without enumeration so PowerShell's own file completion does not retry it either.
+    $isSlashSwitch = $currentWord.StartsWith('/') -and -not $currentWord.StartsWith('//')
+    if (-not $currentWord.StartsWith('-') -and -not $isSlashSwitch) {
         switch ($state.Mode) {
             '-a' {
                 $results.AddRange(@(Get-AccessChkStaticValueResults -CurrentValue $currentWord -Values $script:AccessChkCompletionCatalog.AccountRights -ToolTip 'Account right name or * for all rights.'))
@@ -593,7 +700,7 @@ function Complete-AccessChk {
     }
 
     # An empty word directly inside a mode value slot (-c, -p, ...) is a value, not an option.
-    $wantsSwitches = $currentWord.StartsWith('-') -or $currentWord.StartsWith('/') -or
+    $wantsSwitches = $currentWord.StartsWith('-') -or $isSlashSwitch -or
         ([string]::IsNullOrEmpty($currentWord) -and -not $state.Mode)
     if ($wantsSwitches) {
         foreach ($switchSpec in $script:AccessChkCompletionCatalog.Switches) {

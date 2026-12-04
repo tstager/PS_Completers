@@ -165,9 +165,11 @@ function New-PsShutdownLiteralValueResults {
         [string]$ToolTip
     )
 
+    # The placeholder is menu text only ('<' is a redirection), so an empty quoted value is
+    # inserted to fill in.
     if ([string]::IsNullOrWhiteSpace($CurrentValue)) {
         return @(
-            New-PsShutdownCompletionResult -CompletionText $Placeholder -ListItemText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
+            New-PsShutdownCompletionResult -CompletionText "''" -ListItemText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
         )
     }
 
@@ -187,7 +189,15 @@ function Get-PsShutdownSampleValueResults {
     $typedValue = Remove-PsShutdownOuterQuotes -Value $CurrentValue
     $results = New-Object System.Collections.Generic.List[object]
 
+    # Metasyntax such as '<username>' or '[u|p]:xx:yy' is menu text only: it would insert a
+    # redirection or a pipeline, so an empty quoted value is inserted to fill in, and only for an
+    # empty word, so no typed text is replaced.
     foreach ($sample in $Samples) {
+        $isPlaceholder = $sample.CompletionText.StartsWith('<')
+        if ($isPlaceholder -and -not [string]::IsNullOrWhiteSpace($typedValue)) {
+            continue
+        }
+
         if (-not [string]::IsNullOrWhiteSpace($typedValue) -and
             -not $sample.CompletionText.StartsWith($typedValue, [System.StringComparison]::OrdinalIgnoreCase)) {
             continue
@@ -195,18 +205,17 @@ function Get-PsShutdownSampleValueResults {
 
         [void]$results.Add((
             New-PsShutdownCompletionResult `
-                -CompletionText $sample.CompletionText `
+                -CompletionText $(if ($isPlaceholder) { "''" } else { $sample.CompletionText }) `
                 -ListItemText $sample.ListItemText `
                 -ResultType 'ParameterValue' `
                 -ToolTip $sample.ToolTip
         ))
     }
 
-    if ([string]::IsNullOrWhiteSpace($typedValue) -or
-        $Placeholder.StartsWith($typedValue, [System.StringComparison]::OrdinalIgnoreCase)) {
+    if ([string]::IsNullOrWhiteSpace($typedValue)) {
         [void]$results.Add((
             New-PsShutdownCompletionResult `
-                -CompletionText $Placeholder `
+                -CompletionText "''" `
                 -ListItemText $Placeholder `
                 -ResultType 'ParameterValue' `
                 -ToolTip $PlaceholderToolTip
@@ -269,14 +278,44 @@ function ConvertTo-PsShutdownQuotedValue {
     $QuoteChar + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + $QuoteChar
 }
 
+function Test-PsShutdownLocalPath {
+    # True only when a path resolves, without touching it, to a local FileSystem location:
+    # UNC in either spelling, a drive whose root is a share, a network drive letter and
+    # non-filesystem providers are all nonlocal.
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        $Path = '.'
+    }
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    try {
+        $provider = $null
+        $drive = $null
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -notmatch '^[A-Za-z]:') {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($resolved.Substring(0, 1)).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-PsShutdownAtFileCompletions {
     param(
         [string]$CurrentWord,
         [string]$SpanText,
+        [string]$WordText,
         [bool]$StrandedAt = $false
     )
 
-    $rawValue = if ([string]::IsNullOrEmpty($CurrentWord)) { '@' } else { $CurrentWord }
+    $rawValue =if ([string]::IsNullOrEmpty($CurrentWord)) { '@' } else { $CurrentWord }
     $quoteChar = if ($rawValue -match '^[''"\u2018-\u201E]') { $rawValue.Substring(0, 1) } else { '' }
     $trimmedValue = ConvertFrom-PsShutdownTypedWord -Value $rawValue
     if (-not $trimmedValue.StartsWith('@')) {
@@ -290,6 +329,17 @@ function Get-PsShutdownAtFileCompletions {
     $leaf = $inputPath.Substring($directoryPart.Length)
     $parent = if ($directoryPart) { $directoryPart } else { '.' }
     $separator = if ($directoryPart.EndsWith('/')) { '/' } else { [string][System.IO.Path]::DirectorySeparatorChar }
+
+    # Only a local host file is listed: a nonlocal parent is never tested or enumerated, and the
+    # typed word is echoed so PowerShell's path completion does not retry it. The UNC test also
+    # reads the whole word, so a cursor between or before its two separators counts too.
+    if ($inputPath -match '^[\\/]{2}' -or (ConvertFrom-PsShutdownTypedWord -Value $WordText) -match '^@[\\/]{2}' -or -not (Test-PsShutdownLocalPath -Path $parent)) {
+        if ([string]::IsNullOrWhiteSpace($SpanText)) {
+            return @()
+        }
+
+        return @(New-PsShutdownCompletionResult -CompletionText $SpanText -ListItemText $SpanText -ResultType 'ParameterValue' -ToolTip 'Only a local host file is completed.')
+    }
 
     $items = @()
     if (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore) {
@@ -321,11 +371,12 @@ function Get-PsShutdownAtFileCompletions {
         ))
     }
 
+    # The '@file' example is inserted quoted: a bare '@file' would be read as splatting $file.
     if (-not $StrandedAt -and ([string]::IsNullOrWhiteSpace($inputPath) -or
             '@file'.StartsWith($trimmedValue, [System.StringComparison]::OrdinalIgnoreCase))) {
         [void]$results.Add((
             New-PsShutdownCompletionResult `
-                -CompletionText '@file' `
+                -CompletionText (ConvertTo-PsShutdownQuotedValue -Value '@file' -QuoteChar $quoteChar) `
                 -ListItemText '@file' `
                 -ResultType 'ParameterValue' `
                 -ToolTip 'Path to a file containing remote computer names.'
@@ -350,11 +401,12 @@ function Get-PsShutdownRemoteTargetCompletions {
     param(
         [string]$CurrentWord,
         [string]$SpanText,
+        [string]$WordText,
         [bool]$StrandedAt = $false
     )
 
     if ((ConvertFrom-PsShutdownTypedWord -Value $CurrentWord).StartsWith('@')) {
-        return @(Get-PsShutdownAtFileCompletions -CurrentWord $CurrentWord -SpanText $SpanText -StrandedAt $StrandedAt)
+        return @(Get-PsShutdownAtFileCompletions -CurrentWord $CurrentWord -SpanText $SpanText -WordText $WordText -StrandedAt $StrandedAt)
     }
 
     $typedValue = if ($null -eq $CurrentWord) { '' } else { Remove-PsShutdownOuterQuotes -Value $CurrentWord }
@@ -375,9 +427,10 @@ function Get-PsShutdownRemoteTargetCompletions {
             continue
         }
 
+        # Each target is inserted as one literal argument ('@file' quoted, so it is not a splat).
         [void]$results.Add((
             New-PsShutdownCompletionResult `
-                -CompletionText $candidate.CompletionText `
+                -CompletionText (ConvertTo-PsShutdownQuotedValue -Value $candidate.CompletionText) `
                 -ListItemText $candidate.CompletionText `
                 -ResultType 'ParameterValue' `
                 -ToolTip $candidate.ToolTip
@@ -552,7 +605,7 @@ function Get-PsShutdownValueCompletions {
             return @(Get-PsShutdownSampleValueResults -CurrentValue $CurrentWord -Placeholder '[u|p]:xx:yy' -PlaceholderToolTip 'Shutdown reason code in planned/unplanned major:minor form.' -Samples @(Get-PsShutdownReasonCodeList))
         }
         '-m' {
-            return @(New-PsShutdownLiteralValueResults -CurrentValue $CurrentWord -Placeholder '"<message>"' -ToolTip 'Message text shown to logged on users.')
+            return @(New-PsShutdownLiteralValueResults -CurrentValue $CurrentWord -Placeholder '<message>' -ToolTip 'Message text shown to logged on users.')
         }
         '-u' {
             return @(Get-PsShutdownSampleValueResults -CurrentValue $CurrentWord -Placeholder '<username>' -PlaceholderToolTip 'Remote credentials user name.' -Samples @(
@@ -562,7 +615,9 @@ function Get-PsShutdownValueCompletions {
                 ))
         }
         '-p' {
-            return @(New-PsShutdownLiteralValueResults -CurrentValue $CurrentWord -Placeholder '<password>' -ToolTip 'Remote credentials password.')
+            # A password is never offered, inserted or echoed, typed or not; $null is a handled
+            # answer with no completions, so PowerShell's file fallback does not run either.
+            return $null
         }
         '-n' {
             return @(Get-PsShutdownSampleValueResults -CurrentValue $CurrentWord -Placeholder '<seconds>' -PlaceholderToolTip 'Connection timeout in seconds for remote computers.' -Samples @(
@@ -589,10 +644,12 @@ function Complete-PsShutdown {
     # The typed word is read from the parser, not from $wordToComplete (a registered
     # completer receives it with '$name' expanded): the element that contains the cursor,
     # cut at the cursor. An unterminated quote is one element. SpanText is the whole
-    # element, which is what PowerShell's replacement span covers.
+    # element, which is what PowerShell's replacement span covers. WordText is the whole
+    # word, a glued '@' included, whatever the cursor cuts off.
     $elements = @($commandAst.CommandElements | Select-Object -Skip 1)
     $typedWord = ''
     $spanText = ''
+    $wordText = ''
     $strandedAt = $false
     $currentStart = $cursorPosition
     for ($i = 0; $i -lt $elements.Count; $i++) {
@@ -616,10 +673,13 @@ function Complete-PsShutdown {
 
             $typedWord = $wordExtent.Text.Substring(0, $cursorPosition - $wordExtent.StartOffset)
             $spanText = $wordExtent.Text
+            $wordText = $wordExtent.Text
 
             # A bare '@' is an unrecognized token, so the parser splits '@.\hosts.txt' into
             # '@' and '.\hosts.txt'. Tab right after such an '@' keeps the line as it is;
-            # Tab in the path after it completes the glued word, and the span is the path.
+            # Tab in the path after it completes the glued word, and the span is the path,
+            # unless the word PowerShell hands over keeps the '@' ('@\\host\x', '@C:\x'):
+            # then the span is the whole glued word.
             $next = if ($i + 1 -lt $elements.Count) { $elements[$i + 1].Extent } else { $null }
             if ($spanText -eq '@' -and $next -and $next.StartOffset -eq $extent.EndOffset) {
                 return @(New-PsShutdownCompletionResult -CompletionText '@' -ResultType 'ParameterValue' -ToolTip 'Path to a file containing remote computer names.')
@@ -628,8 +688,13 @@ function Complete-PsShutdown {
             $previous = if ($i -gt 0) { $elements[$i - 1].Extent } else { $null }
             if ($previous -and $previous.Text -eq '@' -and $previous.EndOffset -eq $extent.StartOffset) {
                 $typedWord = '@' + $typedWord
-                $strandedAt = $true
+                $wordText = '@' + $wordText
                 $currentStart = $previous.StartOffset
+                if ([string]$wordToComplete -like '@*') {
+                    $spanText = '@' + $spanText
+                } else {
+                    $strandedAt = $true
+                }
             }
             break
         }
@@ -658,7 +723,7 @@ function Complete-PsShutdown {
         }
 
         if ($typedWord -match '^[''"\u2018-\u201E]?@') {
-            return @(Get-PsShutdownRemoteTargetCompletions -CurrentWord $typedWord -SpanText $spanText -StrandedAt $strandedAt)
+            return @(Get-PsShutdownRemoteTargetCompletions -CurrentWord $typedWord -SpanText $spanText -WordText $wordText -StrandedAt $strandedAt)
         }
 
         if ($currentWord.StartsWith('\')) {
@@ -689,5 +754,13 @@ function Complete-PsShutdown {
 
 Register-ArgumentCompleter -Native -CommandName 'psshutdown', 'psshutdown.exe' -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    Complete-PsShutdown -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition
+    $results = @(Complete-PsShutdown -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition)
+    # An empty answer hands the word to PowerShell's file completion, which enumerates a UNC word
+    # (\\host\share or //host/share, bare or FileSystem::-qualified) on the network; $null is a
+    # handled answer that stops it.
+    if ($results.Count -eq 0 -and [string]$wordToComplete -match '^[''"]?@?((Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+        return $null
+    }
+
+    $results
 }

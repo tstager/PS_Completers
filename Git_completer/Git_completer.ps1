@@ -6,7 +6,9 @@
 function Complete-GitNative {
     param($wordToComplete, $commandAst, $cursorPosition)
 
-    if (-not (Get-Command git -ErrorAction Ignore)) {
+    # Only the resolved git Application starts, never a same-named function, alias or script.
+    $gitPath = @(Get-Command -Name git -CommandType Application -ErrorAction Ignore | Select-Object -First 1 | ForEach-Object Source)[0]
+    if (-not $gitPath) {
         return
     }
 
@@ -219,17 +221,17 @@ function Complete-GitNative {
 
     $getRefs = {
         @(
-            git @gitRepoArgs for-each-ref --format='%(refname:short)' refs/heads refs/remotes refs/tags 2>$null
-            git @gitRepoArgs rev-parse --short HEAD 2>$null
+            & $gitPath @gitRepoArgs for-each-ref --format='%(refname:short)' refs/heads refs/remotes refs/tags 2>$null
+            & $gitPath @gitRepoArgs rev-parse --short HEAD 2>$null
         ) | Where-Object { $_ }
     }
 
     $getLocalBranches = {
-        @(git @gitRepoArgs for-each-ref --format='%(refname:short)' refs/heads 2>$null) | Where-Object { $_ }
+        @(& $gitPath @gitRepoArgs for-each-ref --format='%(refname:short)' refs/heads 2>$null) | Where-Object { $_ }
     }
 
     $getTags = {
-        @(git @gitRepoArgs for-each-ref --format='%(refname:short)' refs/tags 2>$null) | Where-Object { $_ }
+        @(& $gitPath @gitRepoArgs for-each-ref --format='%(refname:short)' refs/tags 2>$null) | Where-Object { $_ }
     }
 
     # Branch names on one remote, without the '<remote>/' prefix, as fetch/pull refspecs name them.
@@ -237,18 +239,18 @@ function Complete-GitNative {
         param([string]$remoteName)
 
         $prefix = "$remoteName/"
-        @(git @gitRepoArgs for-each-ref --format='%(refname:short)' "refs/remotes/$remoteName" 2>$null) |
+        @(& $gitPath @gitRepoArgs for-each-ref --format='%(refname:short)' "refs/remotes/$remoteName" 2>$null) |
             Where-Object { $_ -and $_.StartsWith($prefix) } |
             ForEach-Object { $_.Substring($prefix.Length) } |
             Where-Object { $_ -ne 'HEAD' }
     }
 
     $getStashEntries = {
-        @(git @gitRepoArgs stash list --format='%gd' 2>$null) | Where-Object { $_ }
+        @(& $gitPath @gitRepoArgs stash list --format='%gd' 2>$null) | Where-Object { $_ }
     }
 
     $getRemotes = {
-        @(git @gitRepoArgs remote 2>$null)
+        @(& $gitPath @gitRepoArgs remote 2>$null)
     }
 
     # git C-quotes a path that holds non-ASCII or control bytes ("it\342\200\231s.txt"). Decoding
@@ -274,14 +276,14 @@ function Complete-GitNative {
 
     $getFiles = {
         @(
-            git @gitRepoArgs ls-files 2>$null
-            git @gitRepoArgs ls-files --others --exclude-standard 2>$null
+            & $gitPath @gitRepoArgs ls-files 2>$null
+            & $gitPath @gitRepoArgs ls-files --others --exclude-standard 2>$null
         ) | Where-Object { $_ } | ForEach-Object { & $readGitPath $_ }
     }
 
     $getWorktreePaths = {
         @(
-            git @gitRepoArgs worktree list --porcelain 2>$null |
+            & $gitPath @gitRepoArgs worktree list --porcelain 2>$null |
                 Where-Object { $_ -like 'worktree *' } |
                 ForEach-Object { $_.Substring(9) }
         ) | Where-Object { $_ }
@@ -340,7 +342,7 @@ function Complete-GitNative {
         }
 
         $aliases = @{}
-        foreach ($configLine in @(git config --get-regexp '^alias\.' 2>$null)) {
+        foreach ($configLine in @(& $gitPath config --get-regexp '^alias\.' 2>$null)) {
             if ($configLine -match '^alias\.(?<name>\S+)\s+(?<body>.*)$') {
                 $aliases[$matches['name']] = $matches['body']
             }
@@ -348,6 +350,32 @@ function Complete-GitNative {
 
         $metadataCache['<aliases>'] = $aliases
         $aliases
+    }
+
+    # Commands that answer '-h' with usage and nothing else: those compiled into git, and the
+    # scripts git ships whose leading '-h' reaches git-sh-setup or 'rev-parse --parseopt' before
+    # any other work. A script counts only while git's exec-path holds it ('--list-cmds=main');
+    # otherwise git would run a 'git-<name>' found on PATH. Every other listed command is an
+    # external program or a script that acts first ('gui' starts wish, 'update' runs the
+    # updater, 'filter-branch' sleeps 10 seconds), so it is never run for help.
+    $getGitHelpCommands = {
+        if ($metadataCache.ContainsKey('<help-commands>')) {
+            return $metadataCache['<help-commands>']
+        }
+
+        $listCommands = {
+            param([string]$kind)
+            @(& $gitPath "--list-cmds=$kind" 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
+        }
+
+        $execPathCommands = & $listCommands 'main'
+        $scriptedHelpCommands = @(
+            'mergetool', 'quiltimport', 'request-pull', 'send-email', 'submodule', 'subtree'
+        ) | Where-Object { $execPathCommands -ccontains $_ }
+
+        $helpCommands = @(& $listCommands 'builtins') + @($scriptedHelpCommands)
+        $metadataCache['<help-commands>'] = $helpCommands
+        $helpCommands
     }
 
     # A non-shell alias whose body names a real git command completes as that command. Shell
@@ -384,7 +412,7 @@ function Complete-GitNative {
 
         $flags = [System.Collections.Generic.List[string]]::new()
         $inUsage = $false
-        foreach ($helpLine in @($null | git --help 2>$null | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' })) {
+        foreach ($helpLine in @($null | & $gitPath --help 2>$null | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' })) {
             if ($helpLine -match '^usage:\s+git\b') {
                 $inUsage = $true
             }
@@ -417,8 +445,7 @@ function Complete-GitNative {
         }
         $metadataCache['<completion-script>'] = $data
 
-        $gitCommand = Get-Command git -ErrorAction Ignore | Select-Object -First 1
-        if (-not $gitCommand -or [string]::IsNullOrWhiteSpace($gitCommand.Source)) {
+        if ([string]::IsNullOrWhiteSpace($gitPath)) {
             return $data
         }
 
@@ -427,8 +454,8 @@ function Complete-GitNative {
         # from 'git --exec-path' (<root>\mingw64\libexec\git-core), probing the completion script
         # at each level; the first hit wins.
         $startDirectories = [System.Collections.Generic.List[string]]::new()
-        $startDirectories.Add((Split-Path -Path $gitCommand.Source -Parent))
-        $execPath = [string](@($null | git --exec-path 2>$null) | Select-Object -First 1)
+        $startDirectories.Add((Split-Path -Path $gitPath -Parent))
+        $execPath = [string](@($null | & $gitPath --exec-path 2>$null) | Select-Object -First 1)
         if (-not [string]::IsNullOrWhiteSpace($execPath)) {
             $startDirectories.Add($execPath.Replace('/', '\'))
         }
@@ -617,7 +644,7 @@ function Complete-GitNative {
         }
 
         $subcommands = @(
-            git --list-cmds=main,others,alias,nohelpers 2>$null
+            & $gitPath --list-cmds=main,others,alias,nohelpers 2>$null
         )
 
         if (-not $subcommands -or $subcommands.Count -eq 0) {
@@ -684,17 +711,31 @@ function Complete-GitNative {
                 $metadataCache[$cacheKey] = $aliasMetadata
                 return $aliasMetadata
             }
+
+            # Other commands are offered by name but never run for help.
+            if (@(& $getGitHelpCommands) -cnotcontains $commandPath[0]) {
+                $externalMetadata = [pscustomobject]@{
+                    Flags              = @()
+                    Subcommands        = @()
+                    OptionSpecs        = @{}
+                    OptionDescriptions = @{}
+                }
+
+                $metadataCache[$cacheKey] = $externalMetadata
+                return $externalMetadata
+            }
         }
 
         $helpLines = @(
-            & git @commandPath -h 2>&1 |
+            & $gitPath @commandPath -h 2>&1 |
                 ForEach-Object { $_.ToString() -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' }
         )
 
         $optionPattern = '(?<!\w)(--\[(?:no-)\][A-Za-z0-9][A-Za-z0-9-]*|--[A-Za-z0-9][A-Za-z0-9-]*|-[A-Za-z])'
         $flags = [System.Collections.Generic.List[string]]::new()
-        $optionSpecs = @{}
-        $optionDescriptions = @{}
+        # git's short options are case-distinct ('-u' takes no value, '-U <n>' does).
+        $optionSpecs = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+        $optionDescriptions = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
         $describedOptions = @()
         foreach ($line in $helpLines) {
             foreach ($match in [regex]::Matches($line, $optionPattern)) {
@@ -1006,13 +1047,14 @@ function Complete-GitNative {
                 continue
             }
 
-            if ($argument -eq '--') {
-                $afterDoubleDash = $true
+            # A pending option takes the next word as its value, even '--' ('checkout -b -- x').
+            if ($pendingValueOption) {
+                $pendingValueOption = $null
                 continue
             }
 
-            if ($pendingValueOption) {
-                $pendingValueOption = $null
+            if ($argument -eq '--') {
+                $afterDoubleDash = $true
                 continue
             }
 
@@ -1079,7 +1121,7 @@ function Complete-GitNative {
 
         if (-not $metadataCache.ContainsKey('<config-keys>')) {
             $configKeys = @(
-                $null | git help --config-for-completion 2>$null |
+                $null | & $gitPath help --config-for-completion 2>$null |
                     ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' } |
                     Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
             )
@@ -1096,7 +1138,7 @@ function Complete-GitNative {
     }
 
     $getCurrentBranch = {
-        git @gitRepoArgs symbolic-ref --short HEAD 2>$null
+        & $gitPath @gitRepoArgs symbolic-ref --short HEAD 2>$null
     }
 
     $getHookNames = {
@@ -1128,7 +1170,7 @@ function Complete-GitNative {
 
         $repoHookNames = @()
         # An absolute path, because a relative one is relative to the '-C' directory, not ours.
-        $hooksPath = git @gitRepoArgs rev-parse --path-format=absolute --git-path hooks 2>$null
+        $hooksPath = & $gitPath @gitRepoArgs rev-parse --path-format=absolute --git-path hooks 2>$null
         if (-not [string]::IsNullOrWhiteSpace($hooksPath)) {
             $repoHookNames = @(
                 Get-ChildItem -LiteralPath $hooksPath -File -ErrorAction Ignore |
@@ -1165,7 +1207,7 @@ function Complete-GitNative {
     }
 
     $getInitBranchSuggestions = {
-        $configuredBranch = git config --get init.defaultBranch 2>$null
+        $configuredBranch = & $gitPath config --get init.defaultBranch 2>$null
         @(
             $configuredBranch
             'main'
@@ -1203,7 +1245,7 @@ function Complete-GitNative {
     }
 
     $getHelpGuides = {
-        @(git --list-cmds=list-guide 2>$null) | Where-Object { $_ }
+        @(& $gitPath --list-cmds=list-guide 2>$null) | Where-Object { $_ }
     }
 
     $completeOptionSpecValue = {
@@ -1429,6 +1471,70 @@ function Complete-GitNative {
         default { @() }
     }
 
+    # 'git config -h' shows only '[<file-option>]', so its value options never reach OptionSpecs.
+    $configValueOptions = @('-f', '--file', '--blob', '--type', '--default', '--comment')
+    $unlistedValueOptions = if ($subcommand -eq 'config') { $configValueOptions } else { @() }
+
+    # A settled '--' that is not the value of an option before it ends option parsing. Each word
+    # is read as the value git receives, so a quoted or escaped '--' is a terminator too; quotes
+    # and escapes are decoded, nothing is evaluated.
+    $terminatorConsumed = $false
+    $optionValuePending = $false
+    foreach ($argument in $argsAfterPath) {
+        if ($optionValuePending) {
+            $optionValuePending = $false
+            continue
+        }
+
+        $argumentValue = $argument
+        $parsedCommand = [System.Management.Automation.Language.Parser]::ParseInput("git $argument", [ref]$null, [ref]$null).Find(
+            { $args[0] -is [System.Management.Automation.Language.CommandAst] }, $false)
+        if ($parsedCommand -and $parsedCommand.CommandElements.Count -eq 2 -and $parsedCommand.CommandElements[1].Extent.Text -ceq $argument) {
+            $element = $parsedCommand.CommandElements[1]
+            if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+                ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and @($element.NestedExpressions).Count -eq 0)) {
+                $argumentValue = $element.Value
+            }
+        }
+
+        if ($argumentValue -ceq '--') {
+            $terminatorConsumed = $true
+            break
+        }
+
+        # A long option or a short cluster leaves the next word as its value when its last
+        # option takes a required one ('-m', '-am'). A value-taking short option inside a
+        # cluster takes the rest of the cluster instead ('-U5', '-uno').
+        if ($argumentValue -cmatch '^--[^=]+$') {
+            $optionValuePending = $unlistedValueOptions -ccontains $argumentValue -or
+                ($optionSpecs.ContainsKey($argumentValue) -and -not $optionSpecs[$argumentValue].StartsWith('['))
+        }
+        elseif ($argumentValue -cmatch '^-[^-]') {
+            for ($clusterIndex = 1; $clusterIndex -lt $argumentValue.Length; $clusterIndex++) {
+                $shortOption = '-' + $argumentValue[$clusterIndex]
+                if ($unlistedValueOptions -ccontains $shortOption -or $optionSpecs.ContainsKey($shortOption)) {
+                    $optionValuePending = $clusterIndex -eq $argumentValue.Length - 1 -and
+                        ($unlistedValueOptions -ccontains $shortOption -or -not $optionSpecs[$shortOption].StartsWith('['))
+                    break
+                }
+            }
+        }
+    }
+
+    # After '--' every remaining argument is a pathspec, whatever the command: tracked and
+    # untracked files for the index-editing commands, the filesystem for everything else.
+    # No option name or attached option value is offered there.
+    if ($terminatorConsumed) {
+        if ($subcommand -in @('add', 'restore', 'rm', 'mv')) {
+            & $completePathList (& $getFiles)
+        }
+        else {
+            & $completeFileSystemPaths $currentWordText
+        }
+
+        return
+    }
+
     if ($commandText -eq 'init') {
         $attachedInitValueMatch = [regex]::Match(
             $wordToComplete,
@@ -1520,26 +1626,13 @@ function Complete-GitNative {
         }
     }
 
-    # After '--' every remaining argument is a pathspec, whatever the command: tracked and
-    # untracked files for the index-editing commands, the filesystem for everything else.
-    if ($argsAfterPath -contains '--') {
-        if ($subcommand -in @('add', 'restore', 'rm', 'mv')) {
-            & $completePathList (& $getFiles)
-        }
-        else {
-            & $completeFileSystemPaths $currentWordText
-        }
-
-        return
-    }
-
     if ($commandText -eq 'help' -and $positionalsAfterPath.Count -eq 0) {
         & $completeOrderedList $wordToComplete @(@(& $getTopLevelSubcommands) + @(& $getHelpGuides))
         return
     }
 
     if ($subcommand -eq 'config') {
-        $configAnalysis = & $analyzeArguments $argsAfterPath @('-f', '--file', '--blob', '--type', '--default', '--comment')
+        $configAnalysis = & $analyzeArguments $argsAfterPath $configValueOptions
 
         if ($configAnalysis.PendingValueOption -in @('-f', '--file')) {
             & $completeFileSystemPaths $currentWordText

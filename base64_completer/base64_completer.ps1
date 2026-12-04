@@ -12,7 +12,7 @@ function Get-Base64CompletionOptions {
     $fallbackOptions = @('-d', '--decode', '-i', '--ignore-garbage', '-w', '--wrap', '--help', '--version')
     $commandCandidates = @('base64.exe', 'base64')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -87,17 +87,22 @@ function New-Base64CompletionResult {
 }
 
 function ConvertFrom-Base64TypedWord {
-    # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
-    # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes.
+    # The value of a typed word. A word opened with a quote (ASCII or typographic) or holding a
+    # backtick is read by the PowerShell tokenizer, which drops the quotes and undoes the
+    # escapes, so `\\host\share reads as the UNC path PowerShell passes on.
     param([string]$Value)
 
-    if ($Value -notmatch '^[''"\u2018-\u201E]') {
+    if ($Value -notmatch '^[''"\u2018-\u201E]|`') {
         return $Value
     }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens[0] -isnot [System.Management.Automation.Language.StringToken]) {
+        return $Value
+    }
+
     $tokens[0].Value
 }
 
@@ -146,8 +151,137 @@ function Get-Base64CurrentToken {
     ''
 }
 
+function Get-Base64PendingValueOption {
+    # The value-taking option a settled word leaves waiting for a separate value: -w, --wrap,
+    # or a cluster of known short flags ending in w ('-diw'). Anything else returns $null.
+    # Settled words never start discovery: the flags come from the cache when help was
+    # already read, otherwise from the static short flags.
+    param([string]$Text)
+
+    if ($Text -cin @('-w', '--wrap')) {
+        return $Text
+    }
+
+    if ($Text -cnotmatch '^-[A-Za-z]+w$') {
+        return $null
+    }
+
+    $cache = Get-Variable -Name 'Base64CompletionOptions' -Scope Script -ErrorAction Ignore
+    $knownOptions = if ($null -ne $cache -and $null -ne $cache.Value) { $cache.Value } else { @('-d', '-i', '-w') }
+    $shortFlags = @($knownOptions | Where-Object { $_ -cmatch '^-[A-Za-z]$' })
+    foreach ($letter in $Text.Substring(1, $Text.Length - 2).ToCharArray()) {
+        if ($letter -ceq 'w' -or ('-' + $letter) -cnotin $shortFlags) {
+            return $null
+        }
+    }
+
+    '-w'
+}
+
+function Get-Base64ElementValue {
+    # The argument base64 receives for a settled element: a quoted or escaped constant by its
+    # value ('--' is --), anything else by its source text. Nothing is evaluated.
+    param([System.Management.Automation.Language.Ast]$Element)
+
+    if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $Element.Value
+    }
+
+    $Element.Extent.Text
+}
+
+function Test-Base64OptionsEnded {
+    # True when a '--' left of the active word ends option parsing. A '--' given as the
+    # separate value of a pending -w is that option's argument, not the terminator.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $pendingValue = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = Get-Base64ElementValue -Element $element
+        if ($pendingValue) {
+            $pendingValue = $false
+            continue
+        }
+
+        if ($text -ceq '--') {
+            return $true
+        }
+
+        $pendingValue = $null -ne (Get-Base64PendingValueOption -Text $text)
+    }
+
+    $false
+}
+
+function Get-Base64CurrentTokenTail {
+    # The part of the word under the cursor that lies right of it. PowerShell replaces the whole
+    # word with a completion, so an echo that leaves the line unchanged ends with this text.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-Base64LocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    # Two leading separators make a UNC path on Windows only; elsewhere //usr is the path /usr.
+    if ($IsWindows -and $Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or ($IsWindows -and $resolved -match '^[\\/]{2}')) {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-Base64PathCompletions {
-    param([string]$InputPath)
+    # $Tail is the part of the word right of the cursor, kept in the echo of a nonlocal word.
+    param(
+        [string]$InputPath,
+        [string]$Tail = ''
+    )
 
     $cleanInput = ConvertFrom-Base64TypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
@@ -157,6 +291,18 @@ function Get-Base64PathCompletions {
     $typedDirectory = $cleanInput.Substring(0, $separatorIndex + 1)
     $leaf = $cleanInput.Substring($separatorIndex + 1)
     $parent = if ($typedDirectory) { $typedDirectory } else { '.' }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-Base64LocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        # PowerShell replaces the whole word, so the echo keeps the text right of the cursor.
+        $echo = $InputPath + $Tail
+        return New-Base64CompletionResult -CompletionText $echo -ListItemText $echo -ResultType 'ParameterValue' -ToolTip $echo
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -202,9 +348,9 @@ function Get-Base64OptionValueCompletions {
     } elseif (-not $CurrentWord.StartsWith('-')) {
         # The option owning the slot is the word that ends before the cursor, not the line's
         # last word, so a value slot followed by a later operand still completes its values.
-        $before = @($commandAst.CommandElements | Where-Object { $_.Extent.EndOffset -lt $CursorPosition } | ForEach-Object { $_.Extent.Text })
+        $before = @($commandAst.CommandElements | Where-Object { $_.Extent.EndOffset -lt $CursorPosition } | ForEach-Object { Get-Base64ElementValue -Element $_ })
         if ($before.Count -gt 1) {
-            $option = $before[-1]
+            $option = Get-Base64PendingValueOption -Text $before[-1]
         }
     }
 
@@ -296,15 +442,25 @@ function Complete-Base64 {
     )
 
     $currentWord = Get-Base64CurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $tail = Get-Base64CurrentTokenTail -CommandAst $commandAst -CursorPosition $cursorPosition
+
+    # 'With no FILE, or when FILE is -, read standard input': the documented '-' operand leads
+    # the empty slot and the bare '-' word, ahead of the paths and options.
+    $stdinResult = New-Base64CompletionResult -CompletionText '-' -ListItemText '-' -ResultType 'ParameterValue' -ToolTip 'Read standard input instead of a FILE.'
+
+    if (Test-Base64OptionsEnded -CommandAst $commandAst -CursorPosition $cursorPosition) {
+        return @(
+            if ($currentWord -ceq '' -or $currentWord -ceq '-') {
+                $stdinResult
+            }
+            Get-Base64PathCompletions -InputPath $currentWord -Tail $tail
+        )
+    }
 
     $optionValues = @(Get-Base64OptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -CursorPosition $cursorPosition)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
-
-    # 'With no FILE, or when FILE is -, read standard input': the documented '-' operand leads
-    # the empty slot and the bare '-' word, ahead of the paths and options.
-    $stdinResult = New-Base64CompletionResult -CompletionText '-' -ListItemText '-' -ResultType 'ParameterValue' -ToolTip 'Read standard input instead of a FILE.'
 
     if ([string]::IsNullOrEmpty($currentWord)) {
         return @(
@@ -331,7 +487,7 @@ function Complete-Base64 {
         return Complete-Base64ShortFlagCluster -CurrentWord $currentWord
     }
 
-    Get-Base64PathCompletions -InputPath $currentWord
+    Get-Base64PathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'base64', 'base64.exe' -ScriptBlock {

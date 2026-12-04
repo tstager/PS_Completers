@@ -6,7 +6,7 @@
 
 It is a **help-driven** completer with a small amount of safe local discovery:
 
-- parses the installed `rustc -h` surface for documented switches
+- offers documented switches from a static table taken from `rustc --help -v` (no process starts for a flag)
 - reads local `rustc -W help` output for lint names
 - reads local `rustc -C help` output for codegen option names and descriptions
 - reads `-C` option values lazily, one option at a time (see below)
@@ -189,7 +189,8 @@ value slot is completed, and caches them for the session:
   Nothing is compiled or written: with no input file rustc stops after option
   parsing.
 - options with free-form or numeric values (`codegen-units`, `dwarf-version`,
-  `linker`, `link-arg`, ...) keep the `name=<value>` placeholder; `opt-level`,
+  `linker`, `link-arg`, ...) get a `name=<value>` menu entry that inserts only
+  `name=` and any value already typed; `opt-level`,
   whose error has a different shape, uses the static list.
 
 The values are the set rustc's parser accepts. Some of them are gated further
@@ -214,9 +215,19 @@ The completer uses local-only filesystem enumeration for:
 
 - the INPUT operand, filtered to directories and `.rs` files, and reachable from
   a bare TAB alongside the switch list
-- `-L` library search paths
+- `-L` library search paths, bare or after the `KIND=` prefix that `rustc --help`
+  documents (`dependency`, `crate`, `native`, `framework`, `all`): `-L native=sr<TAB>`
+  completes `native=src\`
 - `-o` output file paths
 - `--out-dir` and `--sysroot` directories
+
+A typed path in a UNC location (`\\server\share\` or `//server/share/`), on a
+mapped network drive or under another provider is echoed back as typed and never
+listed, so neither the completer nor PowerShell's own file completion touches it.
+A UNC word is echoed in every slot, not only the path slots: `--target` also takes
+a target-spec file, an `@` argument file can name one, and `-L KIND=` keeps its
+prefix. The echo is the whole word, text after the cursor included, since
+PowerShell replaces the whole word.
 
 Paths are split on the last separator rather than with `Split-Path`. `Split-Path`
 throws on an empty string, which aborted the whole completion scriptblock and
@@ -231,15 +242,17 @@ quote, as they do for PowerShell.
 
 ### Placeholder-only slots
 
-Some `rustc` value grammars are free-form or too noisy for reliable live enumeration. For those, the completer intentionally returns placeholder-style hints instead of trying to discover data:
+Some `rustc` value grammars are free-form or too noisy for reliable live enumeration. For those, the completer intentionally returns example values instead of trying to discover data:
 
-- `--cfg`
-- `--check-cfg`
-- `-l`
-- `--crate-name`
-- `--explain`
+- `--cfg`: `test`, `debug_assertions`, and `feature="<name>"`, which inserts `'feature=""'`
+- `--check-cfg`: `cfg(<name>)` and `cfg(<name>, values("<value>"))`, which insert `'cfg()'` and `'cfg(name, values("value"))'`
+- `-l`: `static=<name>`, `dylib=<name>`, `framework=<name>` and `static:+bundle=<name>`, which insert the kind and `=`
+- `--crate-name`: `my_crate`
+- `--explain`: a few common error codes
+- `--diagnostic-width`: `<width>`, which inserts `80`
+- `--remap-path-prefix` and `--extern`: `<from>=<to>` and `<name>=<path>`, which insert an empty `''` to fill in
 
-That avoids falling back to unrelated filesystem completions in non-path slots.
+Metasyntax such as `<name>` is menu text only and never reaches the command line. That avoids falling back to unrelated filesystem completions in non-path slots.
 
 ## Usage examples
 
@@ -258,8 +271,13 @@ rustc.exe --print <TAB>
 ## Runtime notes
 
 - The completer registers both `rustc` and `rustc.exe` because both names resolve locally on this machine.
-- Help/output harvesting is lazy and cached in script scope, and reads
-  `rustc --help -v` so the verbose-only options are covered.
+- Help/output harvesting is lazy and cached in script scope. Switch names and
+  their tooltips come from a static table that also covers the options only
+  `rustc --help -v` documents, so completing a flag starts no process.
+- Each discovered list is read only by the slot that needs it: lint values
+  `rustc -W help`, `-C` names `rustc -C help`,
+  `--target` values `rustc --print target-list` and `target-cpu=` values
+  `rustc --print target-cpus`, each once per session.
 - Help text is treated as authoritative even though native tools do not always use conventional exit codes for help paths.
 - `$cursorPosition` is rebased by `$commandAst.Extent.StartOffset` before it is
   applied to the command-relative extent text.
@@ -275,7 +293,7 @@ Clean `pwsh -NoProfile` `TabExpansion2` runs:
 
 - `rustc -` 31 -> 42 spellings, gaining the eight verbose-only options plus
   `-L`, `-O` and `-V`
-- `rustc --extern ` 31 switch names -> `<name>=<path>`
+- `rustc --extern ` 31 switch names -> `<name>=<path>` (inserts `''`)
 - `rustc --color ` 31 switch names -> `auto always never`
 - `rustc --error-format ` 31 switch names -> `human json short`
 - `rustc --remap-path-scope ` 31 switch names -> the six scopes

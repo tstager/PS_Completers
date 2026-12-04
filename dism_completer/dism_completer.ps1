@@ -356,8 +356,9 @@ function Get-DismOptionKey {
         return $null
     }
 
+    # The name must end the token or meet its ':' value separator: '/Mount-Image$x' names no option.
     $clean = $Token.Trim('"')
-    if ($clean -match '^(/[A-Za-z?][A-Za-z0-9\-]*:?)') {
+    if ($clean -match '^(/[A-Za-z?][A-Za-z0-9\-]*(?::|$))') {
         return $matches[1].ToLowerInvariant()
     }
 
@@ -474,7 +475,7 @@ function Initialize-DismCompletionCatalog {
 
     # DISM only prints help from an elevated shell; on any other shell the static catalog is the whole surface.
     if (Test-DismElevated) {
-        $topHelp = Invoke-DismHelpText
+        $topHelp = @(Invoke-DismHelpText)
         if ($topHelp.Count -gt 0) {
             $section = ''
             $liveCommands = New-Object System.Collections.Generic.List[object]
@@ -520,7 +521,7 @@ function Update-DismCommandCatalog {
     $arguments = @()
     if ($Online) { $arguments += '/Online' }
     $arguments += $Command.Token.TrimEnd(':')
-    $help = Invoke-DismHelpText -Arguments $arguments
+    $help = @(Invoke-DismHelpText -Arguments $arguments)
     if ($help.Count -gt 0) {
         Add-DismLiveSwitchSet -Key $key -HelpLines $help
     }
@@ -751,14 +752,16 @@ function Complete-Dism {
 
     Initialize-DismCompletionCatalog
 
-    # Tokens that end before the cursor form the context; the element under the cursor is the current word, cut at
-    # the cursor; anything to the right is ignored.
+    # Tokens that end before the cursor form the context, read by value: a constant string (either quote style,
+    # backtick escapes) is decoded, anything that would need evaluating keeps its source text. The element under
+    # the cursor is the current word, cut at the cursor; anything to the right is ignored.
     $tokensBefore = New-Object System.Collections.Generic.List[string]
     $currentWord = ''
     foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
         $extent = $element.Extent
         if ($extent.EndOffset -lt $CursorPosition) {
-            [void]$tokensBefore.Add($extent.Text)
+            $value = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $extent.Text }
+            [void]$tokensBefore.Add($value)
             continue
         }
         if ($extent.StartOffset -le $CursorPosition) {

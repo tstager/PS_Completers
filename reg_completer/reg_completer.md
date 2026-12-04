@@ -28,7 +28,7 @@ The script is self-contained and follows the repository's help-driven completer 
   - restricted `HKLM\Software\...` targets for `reg flags`
 - local registry value names for `/v` when the selected key can be resolved through the PowerShell registry provider
 - registry type hints for `/t`
-- separator hints for `/se` and `/s` when those slots take a separator character
+- separator hints for `/se` and `/s` when those slots take a separator character; separators that are PowerShell syntax (`#`, `;`, `,`, `|`) are inserted double-quoted so they reach `reg` as one literal argument
 - file paths for:
   - `reg import` (`.reg`)
   - `reg export` (`.reg`)

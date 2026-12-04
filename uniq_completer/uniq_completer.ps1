@@ -12,7 +12,7 @@ function Get-UniqCompletionOptions {
     $fallbackOptions = @('-D', '--all-repeated', '-m', '--group', '-w', '--check-chars', '-c', '--count', '-i', '--ignore-case', '-d', '--repeated', '-s', '--skip-chars', '-f', '--skip-fields', '-u', '--unique', '-z', '--zero-terminated', '-h', '--help', '-V', '--version')
     $commandCandidates = @('uniq.exe', 'uniq')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -27,24 +27,30 @@ function Get-UniqCompletionOptions {
             continue
         }
 
+        # Options come only from declaration rows: an indented line that starts with the option
+        # spellings ('-c, --no-create', '-d, --date=STRING', '-t STAMP') followed by two spaces
+        # and the description, or by nothing. Prose, notes and diagnostics that merely mention
+        # an option are not rows.
         $options = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $descriptions = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+        $spelling = '-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:\[?=[^\s,\]]+\]?|\s<[^>]+>|\s[A-Z][A-Z_]*)?'
         foreach ($line in ([regex]::Split($helpOutput, '\r?\n'))) {
-            foreach ($match in [regex]::Matches($line, '(?<!\S)(--?[A-Za-z0-9][A-Za-z0-9-]*)(?=(\s|,|=|\[|$))')) {
-                $rawOption = $match.Groups[1].Value
-                $normalized = $rawOption.Trim()
-                if ($normalized.StartsWith('--')) {
-                    $normalized = $normalized -replace '\[.*$', ''
-                    $normalized = $normalized -replace '=.*$', ''
-                }
-                if ($normalized -match '^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$') {
-                    [void]$options.Add($normalized)
-                if (-not $descriptions.ContainsKey($normalized)) {
-                    $description = ($line -replace '^\s*(?:-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:[=\[]\S*)?[,\s]+)+', '').Trim()
-                    if ($description -and $description -ne $line.Trim()) {
-                        $descriptions[$normalized] = $description
-                    }
-                }
+            $row = [regex]::Match($line, "^\s{1,8}(?<decl>$spelling(?:,\s*$spelling)*)(?:\s{2,}(?<desc>\S.*?))?\s*$")
+            if (-not $row.Success) {
+                continue
+            }
+
+            # The spellings are the declaration's comma-separated names plus any marked alias
+            # field in the description ('[alias: -C]').
+            $names = @([regex]::Matches($row.Groups['decl'].Value, '(?:^|,\s*)(?<name>-{1,2}[A-Za-z0-9][A-Za-z0-9-]*)') | ForEach-Object { $_.Groups['name'].Value })
+            foreach ($aliasField in [regex]::Matches($row.Groups['desc'].Value, '\[(?:short )?alias(?:es)?: (?<list>[^\]]+)\]')) {
+                $names += @([regex]::Matches($aliasField.Groups['list'].Value, '(?<![\w-])-{1,2}[A-Za-z0-9][A-Za-z0-9-]*') | ForEach-Object { $_.Value })
+            }
+
+            foreach ($normalized in $names) {
+                [void]$options.Add($normalized)
+                if ($row.Groups['desc'].Success -and -not $descriptions.ContainsKey($normalized)) {
+                    $descriptions[$normalized] = $row.Groups['desc'].Value
                 }
             }
         }
@@ -86,17 +92,23 @@ function New-UniqCompletionResult {
 }
 
 function ConvertFrom-UniqTypedWord {
-    # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
-    # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes.
+    # The value of a typed word. A word opened with a quote (ASCII or typographic), or a bare
+    # word with backtick escapes ('a` b'), is read by the PowerShell tokenizer, which drops the
+    # quotes and undoes the escapes without evaluating anything. A word that does not read as
+    # one string (a variable such as $x`y) is kept as typed.
     param([string]$Value)
 
-    if ($Value -notmatch '^[''"\u2018-\u201E]') {
+    if ($Value -notmatch '^[''"\u2018-\u201E]' -and -not ($Value.Contains('`') -and $Value -notmatch '^[-\u2013-\u2015]')) {
         return $Value
     }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens[0] -isnot [System.Management.Automation.Language.StringToken]) {
+        return $Value
+    }
+
     $tokens[0].Value
 }
 
@@ -144,11 +156,60 @@ function Get-UniqCurrentToken {
     ''
 }
 
+function Test-UniqLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-UniqPathCompletions {
-    param([string]$InputPath)
+    # InputPath is the word cut at the cursor; WholeWord is the whole element, which the
+    # engine replaces.
+    param(
+        [string]$InputPath,
+        [string]$WholeWord
+    )
 
     $cleanInput = ConvertFrom-UniqTypedWord -Value $InputPath
     $quote = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
+
+    # A UNC path in any spelling (\\host, //host, /\host\share), a bare host included, gets the
+    # whole typed word back before Split-Path sees it (Split-Path turns //host into \), so
+    # neither this completer nor PowerShell's own file completion reaches the share.
+    if ($cleanInput -match '^[\\/]{2}') {
+        return New-UniqCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
+    }
 
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
         $parent = '.'
@@ -163,6 +224,16 @@ function Get-UniqPathCompletions {
         }
 
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-UniqLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($WholeWord)) {
+            return @()
+        }
+
+        return New-UniqCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
@@ -195,37 +266,115 @@ function Get-UniqPathCompletions {
     }
 }
 
-function Get-UniqOptionValueCompletions {
+function Get-UniqPendingValueOption {
+    # The value option an option word leaves waiting for a separate number, or $null. A short
+    # cluster ends in f, s or w after flag letters only (-cf); a value letter earlier in the
+    # cluster takes the rest as its value (-fc). getopt accepts any unambiguous prefix of a
+    # long option (--skip-f), and '=' attaches the value.
+    param([string]$Text)
+
+    if ($Text -cmatch '^-[cdDiuz]*(?<letter>[fsw])$') {
+        return '-' + $Matches['letter']
+    }
+
+    if (-not $Text.StartsWith('--') -or $Text.Contains('=')) {
+        return $null
+    }
+
+    $longOptions = @('--all-repeated', '--check-chars', '--count', '--group', '--help', '--ignore-case', '--repeated', '--skip-chars', '--skip-fields', '--unique', '--version', '--zero-terminated')
+    $hits = @($longOptions | Where-Object { $_.StartsWith($Text, [System.StringComparison]::Ordinal) })
+    if ($hits.Count -eq 1 -and $hits[0] -cin @('--check-chars', '--skip-chars', '--skip-fields')) {
+        return $hits[0]
+    }
+
+    $null
+}
+
+function Get-UniqWordState {
+    # Reads the elements that end before the active word: a separate -f/-s/-w (or long form,
+    # cluster or abbreviation) leaves its numeric value pending, a '--' that is not such a
+    # value ends option parsing, and every other non-option word is an operand (getopt
+    # permutes, so options may follow INPUT). A quoted or escaped element counts by the
+    # argument uniq receives. Text right of the cursor is never read.
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
     )
 
-    $option = $null
-    $prefix = $CurrentWord
-    $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
-        $option = $Matches['option']
-        $prefix = $Matches['value']
-        $attached = $option + '='
-    } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
+    $pendingOption = $null
+    $optionsEnded = $false
+    $operandCount = 0
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($null -ne $pendingOption) {
+            $pendingOption = $null
+        } elseif ($optionsEnded -or -not $text.StartsWith('-') -or $text -eq '-') {
+            $operandCount++
+        } elseif ($text -ceq '--') {
+            $optionsEnded = $true
+        } else {
+            $pendingOption = Get-UniqPendingValueOption -Text $text
         }
     }
 
-    if ([string]::IsNullOrEmpty($option)) {
-        return @()
+    [pscustomobject]@{
+        PendingOption = $pendingOption
+        OptionsEnded  = $optionsEnded
+        OperandCount  = $operandCount
+    }
+}
+
+function Get-UniqNoCompletion {
+    # PowerShell 7.7+ reads a null result as "no completions" and skips its filename fallback.
+    # Older versions cannot be stopped at an empty position without inserting text there.
+    if ($PSVersionTable.PSVersion -ge [version]'7.7') {
+        return $null
     }
 
-    # --group and --all-repeated take an optional METHOD that uniq accepts only attached (--group=both);
-    # after a space the word is the INPUT operand, so no value is pending.
-    if ([string]::IsNullOrEmpty($attached) -and ($option -ceq '--group' -or $option -ceq '--all-repeated')) {
+    @()
+}
+
+function Get-UniqTypedEcho {
+    # The whole element under the cursor, offered back unchanged so PowerShell's filename
+    # fallback cannot fill a slot the completer owns.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition,
+        [string]$ToolTip
+    )
+
+    foreach ($element in $CommandAst.CommandElements) {
+        if ($element.Extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $element.Extent.EndOffset) {
+            return New-UniqCompletionResult -CompletionText $element.Extent.Text -ResultType 'ParameterValue' -ToolTip $ToolTip
+        }
+    }
+}
+
+function Get-UniqOptionValueCompletions {
+    param(
+        [System.Management.Automation.Language.CommandAst]$commandAst,
+        [string]$CurrentWord,
+        [int]$CursorPosition,
+        [AllowNull()][string]$PendingOption
+    )
+
+    $option = $PendingOption
+    $prefix = $CurrentWord
+    $attached = ''
+    if ([string]::IsNullOrEmpty($option) -and $CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+        $option = $Matches['option']
+        $prefix = $Matches['value']
+        $attached = $option + '='
+    }
+
+    # --group and --all-repeated take an optional METHOD that uniq accepts only attached
+    # (--group=both); after a space the word is the INPUT operand, so they never leave a
+    # value pending.
+    if ([string]::IsNullOrEmpty($option)) {
         return @()
     }
 
@@ -241,38 +390,25 @@ function Get-UniqOptionValueCompletions {
         @{ Text = 'append'; Tip = 'Separator after each group.' }
         @{ Text = 'both'; Tip = 'Separator before and after each group.' }
     )
-    $table['-f'] = @(
-        @{ Text = '<number>'; Tip = 'Numeric value.' }
-    )
-    $table['--skip-fields'] = @(
-        @{ Text = '<number>'; Tip = 'Numeric value.' }
-    )
-    $table['-s'] = @(
-        @{ Text = '<number>'; Tip = 'Numeric value.' }
-    )
-    $table['--skip-chars'] = @(
-        @{ Text = '<number>'; Tip = 'Numeric value.' }
-    )
-    $table['-w'] = @(
-        @{ Text = '<number>'; Tip = 'Numeric value.' }
-    )
-    $table['--check-chars'] = @(
-        @{ Text = '<number>'; Tip = 'Numeric value.' }
-    )
+    foreach ($numericOption in @('-f', '--skip-fields', '-s', '--skip-chars', '-w', '--check-chars')) {
+        $table[$numericOption] = 'number'
+    }
     if (-not $table.ContainsKey($option)) {
         return @()
     }
 
     $spec = $table[$option]
-    if ($spec -is [string] -and $spec -eq 'path') {
-        return @(
-            foreach ($result in Get-UniqPathCompletions -InputPath $prefix) {
-                New-UniqCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType 'ProviderItem' -ToolTip $result.ToolTip
-            }
-        )
+    if ($spec -is [string] -and $spec -eq 'number') {
+        # An empty slot gets an editable example; '<number>' is only the list text. A typed
+        # value is kept as it is, so PowerShell's filename fallback cannot offer a file.
+        if ([string]::IsNullOrEmpty($prefix)) {
+            return @(New-UniqCompletionResult -CompletionText ($attached + '1') -ListItemText '<number>' -ResultType 'ParameterValue' -ToolTip 'Numeric value, for example 1.')
+        }
+
+        return @(Get-UniqTypedEcho -CommandAst $commandAst -CursorPosition $CursorPosition -ToolTip 'Numeric value.')
     }
 
-    $values = if ($spec -is [scriptblock]) { @(& $spec) } else { @($spec) }
+    $values = @($spec)
     @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
@@ -302,14 +438,33 @@ function Complete-Uniq {
     )
 
     $currentWord = Get-UniqCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $wordState = Get-UniqWordState -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-UniqOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
-    if ($optionValues.Count -gt 0) {
-        return $optionValues
+    if (-not $wordState.OptionsEnded) {
+        $optionValues = @(Get-UniqOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -CursorPosition $cursorPosition -PendingOption $wordState.PendingOption)
+        if ($optionValues.Count -gt 0) {
+            return $optionValues
+        }
+    }
+
+    # uniq takes at most INPUT and OUTPUT: once both are given no further path is offered and
+    # a typed word is kept as it is.
+    $operandSlot = $wordState.OptionsEnded -or -not $currentWord.StartsWith('-') -or $currentWord -eq '-'
+    if ($operandSlot -and $wordState.OperandCount -ge 2) {
+        if ([string]::IsNullOrEmpty($currentWord)) {
+            return Get-UniqNoCompletion
+        }
+
+        return @(Get-UniqTypedEcho -CommandAst $commandAst -CursorPosition $cursorPosition -ToolTip 'uniq takes at most INPUT and OUTPUT.')
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
         return @()
+    }
+
+    $wholeWord = @($commandAst.CommandElements | Where-Object { $_.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $_.Extent.EndOffset })[0].Extent.Text
+    if ($wordState.OptionsEnded) {
+        return Get-UniqPathCompletions -InputPath $currentWord -WholeWord $wholeWord
     }
 
     if ($currentWord.StartsWith('-')) {
@@ -322,7 +477,7 @@ function Complete-Uniq {
         )
     }
 
-    Get-UniqPathCompletions -InputPath $currentWord
+    Get-UniqPathCompletions -InputPath $currentWord -WholeWord $wholeWord
 }
 
 Register-ArgumentCompleter -Native -CommandName 'uniq', 'uniq.exe' -ScriptBlock {

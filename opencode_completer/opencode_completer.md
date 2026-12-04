@@ -13,7 +13,9 @@ This PowerShell argument completer provides tab completion for the `opencode` co
   - Providers: usable ones for `models [provider]`, every catalog provider for `providers login -p`, and the names stored in `auth.json` for `providers logout` (names only, credential values are never read into the cache)
   - Agents for `--agent` and `debug agent <name>`: the built-ins plus `{agent,agents}/**/*.md`, `{mode,modes}/*.md` and the `agent`/`mode` config blocks from the global config directory and the project's `.opencode` directories (`disable: true` honoured)
   - MCP servers for `mcp auth|debug [name]` from the merged `mcp` config blocks, and for `mcp logout [name]` from `mcp-auth.json` (names only)
-  - Values with spaces or metacharacters are quoted; a typed opening quote is kept
+  - Values with spaces or metacharacters are quoted; a typed opening quote is kept, for enum values too (`run --format "j` completes to `"json"`)
+  - Config files are reduced to the names and flags above (agent/mode names and `disable`, provider ids, names, model lists, `whitelist`/`blacklist`, whether an `apiKey` is present, `enabled_providers`/`disabled_providers`, MCP names and types) as they are read; the parsed document, which can hold provider API keys, is not kept in the cache
+- A `--` ends option parsing as it does for yargs (it is never taken as an option value): later words get no option names or `--opt=` values
 - Operands: `import <file>` completes paths, `attach <url>`, `pr <number>`, `plugin <module>` and `upgrade [target]` offer placeholders, `run [message..]` is free text
 - Tokens right of the cursor are ignored and the word under the cursor is taken from the AST, so mid-line editing works
 - Works with both `opencode` and `opencode.exe` (for Windows execution aliases)

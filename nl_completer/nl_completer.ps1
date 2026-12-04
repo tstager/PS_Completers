@@ -12,7 +12,7 @@ function Get-NlCompletionOptions {
     $fallbackOptions = @('-b', '--body-numbering', '-d', '--section-delimiter', '-f', '--footer-numbering', '-h', '--header-numbering', '-i', '--line-increment', '-l', '--join-blank-lines', '-n', '--number-format', '-p', '--no-renumber', '-s', '--number-separator', '-v', '--starting-line-number', '-w', '--number-width', '--help', '--version')
     $commandCandidates = @('nl.exe', 'nl')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -144,8 +144,100 @@ function Get-NlCurrentToken {
     ''
 }
 
+function Get-NlCommandState {
+    # Walks the arguments that end before the cursor, so text right of the cursor never changes
+    # the slot. A value option consumes the next argument, so `-s --` keeps options open.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition,
+        [string[]]$ValueOptions
+    )
+
+    $pending = $null
+    $endOfOptions = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $word = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($null -ne $pending) {
+            $pending = $null
+        } elseif ($endOfOptions) {
+            continue
+        } elseif ($word -ceq '--') {
+            $endOfOptions = $true
+        } elseif ($ValueOptions -ccontains $word) {
+            $pending = $word
+        }
+    }
+
+    [pscustomobject]@{
+        PendingOption = $pending
+        EndOfOptions  = $endOfOptions
+    }
+}
+
+function Get-NlWordTail {
+    # The text of the word under the cursor that lies right of the cursor. PowerShell replaces
+    # the whole word with the accepted result, so an echo of the typed word carries it too.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -lt $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-NlLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-NlPathCompletions {
-    param([string]$InputPath)
+    param(
+        [string]$InputPath,
+        [string]$Tail = ''
+    )
 
     $cleanInput = ConvertFrom-NlTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
@@ -167,6 +259,19 @@ function Get-NlPathCompletions {
         $leaf = Split-Path -Path $cleanInput -Leaf
         # The directory part exactly as typed, so a typed .\ or ./ prefix and separator style survive.
         $typedDir = if ($cleanInput -match '^(.*[\\/])') { $Matches[1] } else { '' }
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the whole typed word
+    # (Tail is the text right of the cursor, which PowerShell replaces too), so PowerShell's own
+    # file completion does not retry the same location.
+    # Split-Path reads a host-only '//server' as the drive root '\', so the typed word is checked too.
+    if ($cleanInput -match '^[\\/]{2}' -or -not (Test-NlLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        $typedWord = $InputPath + $Tail
+        return New-NlCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
@@ -196,34 +301,7 @@ function Get-NlPathCompletions {
     }
 }
 
-function Get-NlOptionValueCompletions {
-    param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
-    )
-
-    $option = $null
-    $prefix = $CurrentWord
-    $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
-        $option = $Matches['option']
-        $prefix = $Matches['value']
-        $attached = $option + '='
-    } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
-    }
-
-    if ([string]::IsNullOrEmpty($option)) {
-        return @()
-    }
-
+function Get-NlOptionValueTable {
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
     $table['-b'] = @(
         @{ Text = 'a'; Tip = 'Number all lines.' }
@@ -307,6 +385,32 @@ function Get-NlOptionValueCompletions {
     $table['--number-separator'] = @(
         @{ Text = '<string>'; Tip = 'Text after the line number.' }
     )
+    $table
+}
+
+function Get-NlOptionValueCompletions {
+    param(
+        [System.Collections.Hashtable]$Table,
+        [string]$PendingOption,
+        [string]$CurrentWord
+    )
+
+    $option = $null
+    $prefix = $CurrentWord
+    $attached = ''
+    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+        $option = $Matches['option']
+        $prefix = $Matches['value']
+        $attached = $option + '='
+    } elseif (-not $CurrentWord.StartsWith('-')) {
+        $option = $PendingOption
+    }
+
+    if ([string]::IsNullOrEmpty($option)) {
+        return @()
+    }
+
+    $table = $Table
     if (-not $table.ContainsKey($option)) {
         return @()
     }
@@ -326,7 +430,8 @@ function Get-NlOptionValueCompletions {
     @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                $valueText = if ($valueQuote) { ConvertTo-NlQuotedValue -Value $entry.Text -QuoteChar $valueQuote } else { $entry.Text }
+                # A placeholder such as <number> or p<regex> goes in as one quoted literal, never as redirection.
+                $valueText = ConvertTo-NlQuotedValue -Value $entry.Text -QuoteChar $valueQuote
                 New-NlCompletionResult -CompletionText ($attached + $valueText) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
@@ -353,8 +458,15 @@ function Complete-Nl {
     )
 
     $currentWord = Get-NlCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $tail = Get-NlWordTail -CommandAst $commandAst -CursorPosition $cursorPosition
+    $valueTable = Get-NlOptionValueTable
+    $state = Get-NlCommandState -CommandAst $commandAst -CursorPosition $cursorPosition -ValueOptions @($valueTable.Keys)
 
-    $optionValues = @(Get-NlOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    if ($state.EndOfOptions) {
+        return @(Get-NlPathCompletions -InputPath $currentWord -Tail $tail)
+    }
+
+    $optionValues = @(Get-NlOptionValueCompletions -Table $valueTable -PendingOption $state.PendingOption -CurrentWord $currentWord)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
@@ -373,7 +485,7 @@ function Complete-Nl {
         )
     }
 
-    Get-NlPathCompletions -InputPath $currentWord
+    Get-NlPathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'nl', 'nl.exe' -ScriptBlock {

@@ -51,7 +51,7 @@ There are no top-level assignments, loops, external command calls, or registrati
 - global options `--help`, `--json`, `--raw`, `--version`, and `-s=`
 - small enum tables for browsers, install channels, SameSite values, network state, video sizes, screenshot image formats, the `video-show-actions` position/cursor values, and the `set-color-scheme`, `set-reduced-motion`, `set-forced-colors`, `set-contrast` and `set-media` emulation values
 
-`Get-PlaywrightCliHelpCatalog` resolves `playwright-cli` with `Get-Command`, walks from the launcher to `node_modules/@playwright/cli/node_modules/playwright-core/lib/tools/cli-client/help.json` (or the hoisted `node_modules/playwright-core/...` location), and parses it with `ConvertFrom-Json`. `Merge-PlaywrightCliHelpCatalog` then takes the catalog's command list and per-command flag map as the surface, keeps the static value kinds and wording for entries it knows, types unknown string flags as generic values and unknown boolean flags as switches, and omits static commands the catalog no longer lists. When the tool or the file is absent the static table serves on its own.
+`Get-PlaywrightCliHelpCatalog` resolves `playwright-cli` with `Get-Command`, walks from the launcher to `node_modules/@playwright/cli/node_modules/playwright-core/lib/tools/cli-client/help.json` (or the hoisted `node_modules/playwright-core/...` location), and parses it with `ConvertFrom-Json`. `Merge-PlaywrightCliHelpCatalog` then takes the catalog's command list and per-command flag map as the surface, keeps the static value kinds and wording only for flags present in that map, types unknown string flags as generic values and unknown boolean flags as switches, and omits static commands and static flags the catalog no longer lists. When the tool or the file is absent the static table serves on its own.
 
 ### 2. Command-context parsing
 
@@ -61,6 +61,8 @@ There are no top-level assignments, loops, external command calls, or registrati
 - how many positional arguments were already consumed
 - whether the previous option is waiting for a value
 - whether the current token is using inline `--flag=value` syntax
+
+Settled options are looked up in the same merged global-plus-command set used for listing, so a global value option such as `-s` keeps its value slot after a command (`open -s <TAB>` offers the `<session>` hint). `--help` is a boolean to playwright-cli: at the root the next word is the command it describes (`--help <TAB>` lists commands), but after a command it takes no value, so `open --help --browser <TAB>` still lists browsers. With the cursor inside a word, candidates match the part left of the cursor and replace the whole word (`--browser fir^zz` -> `firefox`).
 
 That lets the completer switch between:
 
@@ -89,14 +91,17 @@ This is used for:
 
 ### 4. Placeholder and enum values
 
-For free-form non-path slots, the script returns explicit placeholders so PowerShell does not fall back to noisy filesystem completion.
+For free-form non-path slots, the script returns an explicit placeholder so PowerShell does not fall back to noisy filesystem completion. The placeholder (`<target>`, `<session>`, `<file>:<line>`, ...) is menu text and tooltip only: accepting it in an empty slot inserts an empty quoted argument `''` to edit, and with a typed value it keeps that value unchanged. Metasyntax is never inserted as command text.
+
+Every real value is inserted as one literal PowerShell argument: bare when safe, otherwise in the quote the user typed (single quotes by default), while the menu shows the raw text. A quoted typed prefix is matched on its decoded text (`eval '(` offers both templates; `--modifiers='Shift,Con` offers `--modifiers='Shift,Control'` and `--modifiers='Shift,ControlOrMeta'`).
 
 Examples:
 
 - `goto <TAB>` -> `https://`, `http://`
-- `click <TAB>` -> `<target>`
-- `attach -s=<TAB>` -> `<session>`
-- `pause-at <TAB>` -> `<file>:<line>`
+- `click <TAB>` -> menu `<target>`, inserts `''`
+- `open -s <TAB>` -> menu `<session>`, inserts `''`
+- `pause-at <TAB>` -> menu `<file>:<line>`, inserts `''`
+- `eval <TAB>` -> `'() => { }'`, `'(element) => { }'`
 
 It also supplies concrete enums where the CLI help exposed useful fixed values, including:
 

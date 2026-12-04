@@ -9,10 +9,12 @@ function Get-PtxCompletionOptions {
         return $cache.Value
     }
 
-    $fallbackOptions = @('--format', '--gnu', '--output', '--width', '--indent', '--no-indent', '--ignore-case', '--references', '--break-file', '--file-prefix', '--output-file', '--silent', '--help', '--version', '-F', '-G', '-M', '-R', '-S', '-T', '-b', '-f', '-g', '-i', '-m', '-o', '-r', '-s', '-t', '-w')
+    # The options documented in the companion guide: the installed build's --help list plus the
+    # --format long form it also accepts.
+    $fallbackOptions = @('-A', '--auto-reference', '-G', '--traditional', '-F', '--flag-truncation', '-M', '--macro-name', '-O', '--format', '-R', '--right-side-refs', '-S', '--sentence-regexp', '-T', '-W', '--word-regexp', '-b', '--break-file', '-f', '--ignore-case', '-g', '--gap-size', '-i', '--ignore-file', '-o', '--only-file', '-r', '--references', '-t', '--typeset-mode', '-w', '--width', '-h', '--help', '-V', '--version')
     $commandCandidates = @('ptx.exe', 'ptx')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -144,10 +146,66 @@ function Get-PtxCurrentToken {
     ''
 }
 
+function Get-PtxWordTail {
+    # The text of the word under the cursor that lies right of the cursor. PowerShell replaces
+    # the whole word with the accepted result, so an echo of the typed word carries it too.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -lt $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-PtxLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-PtxPathCompletions {
     param(
         [string]$InputPath,
-        [switch]$Attached
+        [switch]$Attached,
+        [string]$Tail = ''
     )
 
     $cleanInput = ConvertFrom-PtxTypedWord -Value $InputPath
@@ -158,6 +216,18 @@ function Get-PtxPathCompletions {
     $typedDir = [string]$Matches['dir']
     $leaf = $Matches['leaf']
     $parent = if ($typedDir) { $typedDir } else { '.' }
+
+    # Only a local file system directory is looked up. Anything else echoes the whole typed word
+    # (Tail is the text right of the cursor, which PowerShell replaces too), so PowerShell's own
+    # file completion does not retry the same location.
+    if (-not (Test-PtxLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        $typedWord = $InputPath + $Tail
+        return New-PtxCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -189,7 +259,9 @@ function Get-PtxPathCompletions {
 function Get-PtxOptionValueCompletions {
     param(
         [System.Management.Automation.Language.CommandAst]$commandAst,
+        [int]$CursorPosition,
         [string]$CurrentWord,
+        [string]$Tail = '',
         [ref]$IsValueSlot
     )
 
@@ -201,13 +273,11 @@ function Get-PtxOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
+        # The option owning this slot is the last argument that ends before the active word;
+        # text right of the cursor ('--width 8^0 tail') does not move the slot.
+        $settled = @($commandAst.CommandElements | Select-Object -Skip 1 | Where-Object { $_.Extent.EndOffset -lt $CursorPosition })
+        if ($settled.Count -gt 0) {
+            $option = $settled[-1].Extent.Text
         }
     }
 
@@ -270,7 +340,7 @@ function Get-PtxOptionValueCompletions {
     $spec = $table[$option]
     if ($spec -is [string] -and $spec -eq 'path') {
         return @(
-            foreach ($result in Get-PtxPathCompletions -InputPath $prefix -Attached:([bool]$attached)) {
+            foreach ($result in Get-PtxPathCompletions -InputPath $prefix -Attached:([bool]$attached) -Tail $Tail) {
                 New-PtxCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType 'ProviderItem' -ToolTip $result.ToolTip
             }
         )
@@ -280,7 +350,8 @@ function Get-PtxOptionValueCompletions {
     @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-PtxCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                # A placeholder such as <regexp> goes in as one quoted literal, never as redirection.
+                New-PtxCompletionResult -CompletionText ($attached + (ConvertTo-PtxQuotedValue -Value $entry.Text)) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
@@ -306,9 +377,10 @@ function Complete-Ptx {
     )
 
     $currentWord = Get-PtxCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $tail = Get-PtxWordTail -CommandAst $commandAst -CursorPosition $cursorPosition
 
     $isValueSlot = $false
-    $optionValues = @(Get-PtxOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -IsValueSlot ([ref]$isValueSlot))
+    $optionValues = @(Get-PtxOptionValueCompletions -commandAst $commandAst -CursorPosition $cursorPosition -CurrentWord $currentWord -Tail $tail -IsValueSlot ([ref]$isValueSlot))
     if ($isValueSlot) {
         return $optionValues
     }
@@ -327,7 +399,7 @@ function Complete-Ptx {
         )
     }
 
-    Get-PtxPathCompletions -InputPath $currentWord
+    Get-PtxPathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'ptx', 'ptx.exe' -ScriptBlock {

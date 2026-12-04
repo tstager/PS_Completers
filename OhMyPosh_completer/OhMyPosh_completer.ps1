@@ -190,15 +190,47 @@ function Get-OhMyPoshCurrentWord {
     )
 
     # PowerShell hands a quoted word over re-quoted and drops the quote inside an attached
-    # "--config='a", so the word is the whole element under the cursor as typed (the span PowerShell replaces).
+    # "--config='a", so the word is the element under the cursor as typed, cut at the cursor:
+    # candidates are matched on the text left of it and still replace the whole word.
     foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
         $extent = $element.Extent
         if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
-            return $extent.Text
+            return $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
         }
     }
 
     ''
+}
+
+function Test-OhMyPoshLocalPath {
+    # True only when a path resolves, without touching it, to a local FileSystem location:
+    # UNC in either spelling, a drive whose root is a share, a network drive letter and
+    # non-filesystem providers are all nonlocal.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    try {
+        $provider = $null
+        $drive = $null
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    # The path root, not a drive letter, names the volume, so a Linux or macOS path qualifies too.
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
 }
 
 function Get-OhMyPoshPathCompletions {
@@ -212,8 +244,9 @@ function Get-OhMyPoshPathCompletions {
     $quoteChar = if ($TypedPrefix -match '^[''"\u2018-\u201E]') { $TypedPrefix.Substring(0, 1) } else { '' }
 
     $results = @()
+    # The configured theme root is only read when it is local; a share is never touched on Tab.
     $themeRoot = $env:POSH_THEMES_PATH
-    if ($themeRoot -and $Prefix -notmatch '[\\/]' -and (Test-Path -LiteralPath $themeRoot)) {
+    if ($themeRoot -and $Prefix -notmatch '[\\/]' -and (Test-OhMyPoshLocalPath -Path $themeRoot) -and (Test-Path -LiteralPath $themeRoot)) {
         foreach ($theme in (Get-ChildItem -LiteralPath $themeRoot -File -Filter '*.omp.*' -ErrorAction Ignore | Sort-Object -Property Name)) {
             if ($theme.Name.StartsWith($Prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
                 $text = ConvertTo-OhMyPoshQuotedValue -Value $theme.FullName -QuoteChar $quoteChar
@@ -227,6 +260,17 @@ function Get-OhMyPoshPathCompletions {
     $leaf = $Prefix.Substring($directory.Length)
     $parent = if ($directory) { $directory } else { '.' }
     $separator = if ($directory.EndsWith('/')) { '/' } else { '\' }
+
+    # A typed share (\\host\share\, //host/share/) or other nonlocal folder is never listed. With
+    # nothing else to offer the result is $null, a handled no-result, so PowerShell's own file
+    # completion does not list it either.
+    if (-not (Test-OhMyPoshLocalPath -Path $parent)) {
+        if ($results.Count -eq 0) {
+            return $null
+        }
+
+        return $results
+    }
 
     foreach ($item in (Get-ChildItem -LiteralPath $parent -ErrorAction Ignore | Where-Object { $_.Name -like ([System.Management.Automation.WildcardPattern]::Escape($leaf) + '*') } | Sort-Object -Property Name)) {
         $text = $directory + $item.Name
@@ -246,20 +290,18 @@ function Get-OhMyPoshPathCompletions {
 }
 
 function Complete-OhMyPosh {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'wordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; wordToComplete spans past the cursor and re-quotes quoted words.')]
     param(
         [string]$wordToComplete,
         [System.Management.Automation.Language.CommandAst]$commandAst,
         [int]$cursorPosition
     )
 
-    if ($null -eq $wordToComplete) {
-        $wordToComplete = ''
-    }
-
+    # Settled words are classified by their constant value, so 'init' and "init" route like init.
     $tokens = @()
     foreach ($element in ($commandAst.CommandElements | Select-Object -Skip 1)) {
         if ($element.Extent.EndOffset -lt $cursorPosition) {
-            $tokens += $element.Extent.Text
+            $tokens += if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
         }
     }
 
@@ -342,13 +384,14 @@ function Complete-OhMyPosh {
         }
     }
 
-    if ($wordToComplete.StartsWith('-')) {
+    $word = ConvertFrom-OhMyPoshTypedWord -Value $currentWord
+    if ($word.StartsWith('-')) {
         foreach ($flag in $help.Flags) {
             # Long names match case-insensitively; short flags stay ordinal so a case-distinct pair never cross-matches.
-            if ($flag.Long.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase)) {
+            if ($flag.Long.StartsWith($word, [System.StringComparison]::OrdinalIgnoreCase)) {
                 & $add $flag.Long 'ParameterName' $flag.Tip
             }
-            if (-not [string]::IsNullOrEmpty($flag.Short) -and $flag.Short.StartsWith($wordToComplete, [System.StringComparison]::Ordinal)) {
+            if (-not [string]::IsNullOrEmpty($flag.Short) -and $flag.Short.StartsWith($word, [System.StringComparison]::Ordinal)) {
                 & $add $flag.Short 'ParameterName' $flag.Tip
             }
         }
@@ -361,13 +404,13 @@ function Complete-OhMyPosh {
     }
 
     foreach ($command in $help.Commands) {
-        if ($command.Text.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ($command.Text.StartsWith($word, [System.StringComparison]::OrdinalIgnoreCase)) {
             & $add $command.Text 'ParameterValue' $command.Tip
         }
     }
 
     foreach ($value in $help.Positionals) {
-        if ($value.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ($value.StartsWith($word, [System.StringComparison]::OrdinalIgnoreCase)) {
             $tip = if ($help.PositionalTips.ContainsKey($value)) { $help.PositionalTips[$value] } else { "oh-my-posh " + ($commandPath -join ' ') + " " + $value }
             & $add $value 'ParameterValue' $tip
         }

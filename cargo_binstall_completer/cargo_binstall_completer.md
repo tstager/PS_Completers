@@ -61,6 +61,7 @@ The script:
 - Placeholder-only slots:
   - free-form values such as `--version`, `--git`, `--registry`, `--github-token`, and the positional `crate[@version]` operand use placeholders instead of filesystem fallback; the placeholder is offered only while the slot is empty (or matches the typed prefix), never echoing typed text back
 - Attached `--opt=value` form: the value completes with the `--opt=` prefix kept (`--pkg-fmt=t`, `--install-path=C:\Win`)
+- Comma lists (`--strategies`, `--disable-strategies`, `--targets`): already selected entries are not offered again. In a bare list (`crate-meta-data,qu`, also attached) PowerShell replaces only the comma segment under the cursor: past the first segment only that entry is inserted, while in the first segment the `--opt=` prefix is kept (`--strategies=cr^,compile` gives `--strategies=crate-meta-data`). Directly after a comma with the segment's text to its right PowerShell would insert without replacing, so nothing is offered there. A quoted list is replaced whole
 - After `--` every token is a crate operand and option names are no longer offered
 - Path values are quoted once as a literal argument: names with spaces or PowerShell metacharacters (`$`, `&`, `;`, `` ` ``, quotes, typographic quotes) are wrapped in the quote you typed (single quotes by default), and the attached form keeps the prefix outside the quotes (`--root='.\sub dir&x'`); a name starting with a dash keeps the `.\` prefix (`.\-dash.txt`) so it is not read as an option, and a typed `./` or `../` prefix is kept as typed
 

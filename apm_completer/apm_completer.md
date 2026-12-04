@@ -17,6 +17,8 @@ The completer covers:
 - the full apm 0.33.0 `--target` / `--runtime` harness list (21 values, listed under "Key value surfaces" below)
 - comma-separated value lists (`--target claude,cursor`, `pack -m claude,codex`): the segment after the last comma completes, values already in the list are not offered again
 - placeholders for freeform package, marketplace, script, and server slots so PowerShell does not fall back to filesystem completion in the wrong place
+- a committed `--` (bare or quoted, since apm receives `--` either way) ends option parsing: later words, dash-leading or not, complete only as the command's operands, never as option names or attached option values; a `--` that is the value of a required-value option (`--target --`) is that option's argument, as in Click
+- state is read only from the words that end before the cursor, so editing mid-line (`apm init --format j --yes`) or after a preceding statement (`1; apm init --format j`) completes the same values as at the end of a fresh line
 - local path completion for documented path-bearing slots such as:
   - `apm unpack BUNDLE_PATH`
   - `--output`

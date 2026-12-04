@@ -69,12 +69,7 @@ function Get-PslistStaticPositionalCatalog {
 }
 
 function Get-PslistCommandPath {
-    $command = Get-Command -Name pslist.exe -ErrorAction Ignore
-    if ($command) {
-        return $command.Source
-    }
-
-    $command = Get-Command -Name pslist -ErrorAction Ignore
+    $command = Get-Command -Name 'pslist.exe', 'pslist' -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($command) {
         return $command.Source
     }
@@ -83,16 +78,46 @@ function Get-PslistCommandPath {
 }
 
 function Invoke-PslistHelpText {
+    # Help is read once per session with stdin closed and one deadline: a child that hangs
+    # or keeps writing is killed and the static catalog is kept.
+    param([int]$TimeoutMilliseconds = 2000)
+
     $commandPath = Get-PslistCommandPath
     if (-not $commandPath) {
         return @()
     }
 
     try {
-        @(
-            $null | & $commandPath '/?' 2>&1 |
-                ForEach-Object { $_.ToString() -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' }
-        )
+        $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+        $startInfo.FileName = $commandPath
+        $startInfo.UseShellExecute = $false
+        $startInfo.RedirectStandardInput = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $startInfo.CreateNoWindow = $true
+        [void]$startInfo.ArgumentList.Add('/?')
+
+        $process = [System.Diagnostics.Process]::new()
+        $process.StartInfo = $startInfo
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        [void]$process.Start()
+        $process.StandardInput.Close()
+        $outputTask = $process.StandardOutput.ReadToEndAsync()
+        $errorTask = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit($TimeoutMilliseconds)) {
+            try { $process.Kill($true) } catch { Write-Debug -Message $_.Exception.Message }
+            return @()
+        }
+
+        # A child can exit while a process it started still holds the output pipes open, so
+        # the reads share the same deadline and are abandoned when it passes.
+        $remaining = [Math]::Max(0, $TimeoutMilliseconds - [int]$clock.ElapsedMilliseconds)
+        if (-not [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($outputTask, $errorTask), $remaining)) {
+            return @()
+        }
+
+        $text = ($outputTask.Result + "`n" + $errorTask.Result) -replace '\e\[[0-9;?]*[ -/]*[@-~]', ''
+        @($text -split '\r?\n')
     } catch {
         @()
     }
@@ -250,6 +275,23 @@ function Test-PslistSwitchLikeToken {
     $Value.StartsWith('-')
 }
 
+function Get-PslistElementValue {
+    # The value pslist receives for a settled element: a quoted or backtick-escaped constant
+    # reads like the bare word. Anything that would need evaluating keeps its source text and
+    # is never run.
+    param([System.Management.Automation.Language.Ast]$Element)
+
+    if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $Element.Value
+    }
+
+    if ($Element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $Element.NestedExpressions.Count -eq 0) {
+        return $Element.Value
+    }
+
+    $Element.Extent.Text
+}
+
 function Get-PslistCommandState {
     param([object[]]$TokensBeforeCurrent)
 
@@ -266,8 +308,9 @@ function Get-PslistCommandState {
             continue
         }
 
-        if (Test-PslistSwitchLikeToken -Value $token) {
-            $switchKey = $token.ToLowerInvariant()
+        # pslist reads '/u' like '-u'; '//host' is a computer, not a switch.
+        if ((Test-PslistSwitchLikeToken -Value $token) -or $token -match '^/[A-Za-z]') {
+            $switchKey = $token.ToLowerInvariant() -replace '^/(?=[a-z])', '-'
             $usedSwitchLookup[$switchKey] = $true
 
             switch ($switchKey) {
@@ -304,7 +347,7 @@ function Get-PslistCommandState {
             continue
         }
 
-        if ($token.StartsWith('\\')) {
+        if ($token -match '^[\\/]{2}') {
             if (-not $remoteTarget) {
                 $remoteTarget = $token
             }
@@ -320,8 +363,8 @@ function Get-PslistCommandState {
     $valueContext = $null
     if ($TokensBeforeCurrent.Count -gt 0) {
         $lastToken = $TokensBeforeCurrent[-1]
-        if (Test-PslistSwitchLikeToken -Value $lastToken) {
-            $lastKey = $lastToken.ToLowerInvariant()
+        if ((Test-PslistSwitchLikeToken -Value $lastToken) -or $lastToken -match '^/[A-Za-z]') {
+            $lastKey = $lastToken.ToLowerInvariant() -replace '^/(?=[a-z])', '-'
             if ($lastKey -in @('-s', '-r', '-u', '-p')) {
                 $valueContext = $lastKey
             }
@@ -351,6 +394,7 @@ function Get-PslistCommandState {
 function Get-PslistPlaceholderValueCompletions {
     param(
         [string]$CurrentWord,
+        [string]$SpanText,
         [string[]]$Candidates,
         [string]$GenericToolTip
     )
@@ -364,11 +408,15 @@ function Get-PslistPlaceholderValueCompletions {
             continue
         }
 
-        $results.Add((New-PslistCompletionResult -CompletionText $candidate -ResultType 'ParameterValue' -ToolTip $GenericToolTip))
+        # A '<name>' candidate is menu text only: '<' is a redirection, so an empty quoted
+        # value is inserted for the user to fill in.
+        $candidateText = if ($candidate.StartsWith('<')) { "''" } else { $candidate }
+        $results.Add((New-PslistCompletionResult -CompletionText $candidateText -ListItemText $candidate -ResultType 'ParameterValue' -ToolTip $GenericToolTip))
     }
 
-    if ($results.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($CurrentWord)) {
-        $results.Add((New-PslistCompletionResult -CompletionText $CurrentWord -ResultType 'ParameterValue' -ToolTip $GenericToolTip))
+    # The no-op echo is the whole word the engine replaces, so text right of the cursor stays.
+    if ($results.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($SpanText)) {
+        $results.Add((New-PslistCompletionResult -CompletionText $SpanText -ResultType 'ParameterValue' -ToolTip $GenericToolTip))
     }
 
     @($results.ToArray())
@@ -473,16 +521,17 @@ function Get-PslistLocalProcessTargetCompletions {
 }
 
 function Get-PslistRemoteProcessTargetCompletions {
-    param([string]$CurrentWord)
+    param([string]$CurrentWord, [string]$SpanText)
 
     Get-PslistPlaceholderValueCompletions `
         -CurrentWord $CurrentWord `
-        -Candidates @('<process-name>', '<pid>') `
+        -SpanText $SpanText `
+        -Candidates @('<process-name-or-pid>') `
         -GenericToolTip 'Remote process target. pslist completion does not enumerate remote process names or PIDs.'
 }
 
 function Get-PslistRemoteComputerCompletions {
-    param([string]$CurrentWord)
+    param([string]$CurrentWord, [string]$SpanText)
 
     if (-not [string]::IsNullOrWhiteSpace($CurrentWord) -and -not $CurrentWord.StartsWith('\')) {
         return @()
@@ -490,6 +539,7 @@ function Get-PslistRemoteComputerCompletions {
 
     Get-PslistPlaceholderValueCompletions `
         -CurrentWord $CurrentWord `
+        -SpanText $SpanText `
         -Candidates @('\\computer') `
         -GenericToolTip $script:PslistCompletionCatalog.PositionalInfo['\\computer']
 }
@@ -564,18 +614,6 @@ function Get-PslistSwitchCompletions {
     @($results.ToArray())
 }
 
-function Get-PslistTerminalCompletions {
-    param([string]$CurrentWord)
-
-    $completionText = if ([string]::IsNullOrEmpty($CurrentWord)) { ' ' } else { $CurrentWord }
-    @(
-        New-PslistCompletionResult `
-            -CompletionText $completionText `
-            -ResultType 'ParameterValue' `
-            -ToolTip 'No further arguments are valid after pslist help.'
-    )
-}
-
 function Complete-Pslist {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'wordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; wordToComplete closes an open quote and spans past the cursor.')]
     param(
@@ -599,17 +637,23 @@ function Complete-Pslist {
     } else {
         ''
     }
+    # The whole element the engine replaces; an echo of it leaves a mid-word value intact.
+    $spanText = if ($currentElement) { $currentElement.Extent.Text } else { '' }
 
+    # Settled words are read by the value pslist receives, so a quoted '\\host' or "-u"
+    # counts like the bare word.
     [object[]]$tokensBeforeCurrent = @(
         $commandAst.CommandElements |
             Select-Object -Skip 1 |
             Where-Object { $_.Extent.EndOffset -lt $cursorPosition } |
-            ForEach-Object { $_.Extent.Text }
+            ForEach-Object { Get-PslistElementValue -Element $_ }
     )
 
     $state = Get-PslistCommandState -TokensBeforeCurrent $tokensBeforeCurrent
+    # Help ends the command line: pslist prints usage and ignores the rest. $null is a handled
+    # answer with no completions, so PowerShell's file fallback does not run either.
     if ($state.HasHelp) {
-        return @(Get-PslistTerminalCompletions -CurrentWord $currentWord)
+        return $null
     }
 
     switch ($state.ValueContext) {
@@ -626,7 +670,11 @@ function Complete-Pslist {
                 )
             }
 
-            return $numericResults
+            # The interval is optional: a word that cannot be a number is the process or
+            # computer operand, completed below.
+            if ((ConvertFrom-PslistTypedWord -Text $currentWord).Value -match '^\d*$') {
+                return $numericResults
+            }
         }
         '-r' {
             if (Test-PslistSwitchLikeToken -Value $currentWord) {
@@ -640,14 +688,13 @@ function Complete-Pslist {
                 return @(Get-PslistSwitchCompletions -CurrentWord $currentWord -State $state)
             }
 
-            return @(Get-PslistPlaceholderValueCompletions -CurrentWord $currentWord -Candidates @('<username>') -GenericToolTip 'Remote user name.')
+            return @(Get-PslistPlaceholderValueCompletions -CurrentWord $currentWord -SpanText $spanText -Candidates @('<username>') -GenericToolTip 'Remote user name.')
         }
         '-p' {
-            if (Test-PslistSwitchLikeToken -Value $currentWord) {
-                return @(Get-PslistSwitchCompletions -CurrentWord $currentWord -State $state)
-            }
-
-            return @(Get-PslistPlaceholderValueCompletions -CurrentWord $currentWord -Candidates @('<password>') -GenericToolTip 'Remote password. If omitted, pslist may prompt interactively.')
+            # A password is never offered, inserted or echoed, typed or not, even one that starts
+            # with '-'; $null is a handled answer with no completions, so PowerShell's file
+            # fallback does not run either.
+            return $null
         }
     }
 
@@ -662,15 +709,15 @@ function Complete-Pslist {
 
     if (-not $state.ProcessTarget) {
         if ($state.RemoteTarget) {
-            foreach ($completion in @(Get-PslistRemoteProcessTargetCompletions -CurrentWord $currentWord)) {
+            foreach ($completion in @(Get-PslistRemoteProcessTargetCompletions -CurrentWord $currentWord -SpanText $spanText)) {
                 $results.Add($completion)
             }
         } else {
-            foreach ($completion in @(Get-PslistRemoteComputerCompletions -CurrentWord $currentWord)) {
+            foreach ($completion in @(Get-PslistRemoteComputerCompletions -CurrentWord $currentWord -SpanText $spanText)) {
                 $results.Add($completion)
             }
 
-            if (-not [string]::IsNullOrWhiteSpace($currentWord) -and $currentWord.StartsWith('\')) {
+            if (-not [string]::IsNullOrWhiteSpace($currentWord) -and ($currentWord.StartsWith('\') -or $currentWord -match '^[\\/]{2}')) {
                 return @($results.ToArray())
             }
 
@@ -686,5 +733,13 @@ function Complete-Pslist {
 
 Register-ArgumentCompleter -Native -CommandName @('pslist', 'pslist.exe') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    Complete-Pslist -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition
+    $results = @(Complete-Pslist -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition)
+    # An empty answer hands the word to PowerShell's file completion, which enumerates a UNC word
+    # (\\host\share or //host/share, bare or FileSystem::-qualified) on the network; $null is a
+    # handled answer that stops it.
+    if ($results.Count -eq 0 -and [string]$wordToComplete -match '^[''"]?@?((Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+        return $null
+    }
+
+    $results
 }

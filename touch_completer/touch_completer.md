@@ -61,19 +61,21 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 ## How completion works
 
 - Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
+- Help is asked only of the first `touch` application on the PATH (functions and aliases are never run), with standard input closed, one 3-second deadline over output and exit, and a 256 KB output cap; a child that hangs or floods is killed with its process tree. Standard error is discarded and a non-zero exit is a failure, so a diagnostic such as `error: cannot interpret --x` never replaces the fallback. Only option declaration rows (an indented line starting with the option spellings) are read, so prose or a note that mentions another option does not add it.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
 - Value-bearing options complete their documented values in the separate form (`--opt value`), the attached form (`--opt=value`) and for a partially typed value. Path-valued options use the script's own path completion. See the table below.
-- Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
+- The option that owns a separate value is read from the words before the cursor, so `touch --date to<TAB> file` completes the value, not a file. A value slot that matches no listed value keeps the whole typed word, so PowerShell's filename fallback cannot put a file in it.
+- Operand slots use filesystem path completion, with wildcard characters in the typed text escaped. After a `--` (quoted or not) every word is an operand, so `touch -- -` completes `.\-flag` instead of options.
 - The current word is the parser's command element that contains the cursor, cut at the cursor, so completion works when the command is not the first statement on the line. An unterminated quote is one element, so `touch "C:\Program F` completes `C:\Program Files\` instead of splitting at the space.
 - The typed word is read through the PowerShell parser (an open quote is closed first), so its quotes and that quote style's escapes are undone before the path is matched: `'it’’` matches `it’s smart.txt`.
 - A path typed with an opening quote, typographic quotes (U+2018 to U+201E) included, is completed in that same quote character. A single-quoted completion doubles every single-quote character (`'` and U+2018 to U+201B); a double-quoted completion backtick-escapes `` ` ``, `"`, `$` and U+201C to U+201E. An unquoted path is single-quoted when it contains whitespace, any of `{ } ( ) ; , | & < > ' " `` ` `` $` or a typographic quote, or starts with `@` or `#`.
-- The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
+- The cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Option values
 
 - `-d`, `--date`: `now`, `today`, `yesterday`, `tomorrow`
 - `-r`, `--reference`: filesystem paths
-- `-t`: `<stamp>`
+- `-t`: an empty slot inserts the current time as an editable `CCYYMMDDhhmm` example (listed as `<stamp>`); a typed stamp is kept as it is
 - `--time`: `access`, `atime`, `use`, `modify`, `mtime`
 
 ## Representative validation scenarios

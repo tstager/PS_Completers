@@ -16,7 +16,6 @@ The completer covers:
 Representative options include (parsed from the installed build's `--help`):
 
 - `--pages`
-- `-COLUMN`
 - `--columns`
 - `-a`
 - `--across`
@@ -94,12 +93,17 @@ The top level stays compatible with `CompleterActions` `Import-CompleterScript` 
 
 ## How completion works
 
-- Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
+- Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. Only the declaration column is read: a line indented by at most eight spaces that is a comma-separated list of switches, each with an optional value placeholder (`--header <STRING>`, `--separator[=CHAR]`), followed by a run of two spaces or the end of the line. Switch-shaped words in descriptions, examples, continuation lines and single-spaced prose never become options, and a multi-letter single-dash placeholder such as `-COLUMN` is not an option. The description text after the declaration becomes the completion tooltip.
+- The static fallback list is used when the tool is not installed, when `--help` exits with a nonzero status (its output is a diagnostic, not the option table), or when no declaration is found.
+- Words are read only to the left of the cursor, so editing a value mid-line (`pr --width 7| note.txt`) completes that value (`72`) exactly as at the end of the line.
+- After a committed `--`, bare or quoted (`'--'`, `"--"`), every word is a FILE operand: no option names or option values are offered, and a dash-leading file completes (`pr -- -` gives `.\-dash.txt`). This follows the installed uutils `pr`, which ends its options at any `--`, even right after an option that needs a value (`pr -h -- note.txt` reports the missing header value). Checking for `--` never starts `pr`.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
 - Value-bearing options complete their documented values in the separate form (`--opt value`), the attached form (`--opt=value`) and for a partially typed value. Path-valued options use the script's own path completion. See the table below.
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
-- The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
+- Only a local file system directory is enumerated: a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server`, `//server/share` or `/\server\share`), a mapped network drive or another provider is echoed back as typed, so neither the completer nor PowerShell's own file completion touches it. The echo is the whole word, text right of the cursor included, because PowerShell replaces all of it.
+- A `<placeholder>` value is inserted as a quoted literal to edit (`'<cols>'`, or in the quote you typed), never as bare `<` redirection; the menu still shows it unquoted.
+- Help is read only from an installed `pr` application, so a `pr.ps1` script, function or alias of that name is never run on Tab. The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Option values
 

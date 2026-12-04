@@ -15,7 +15,7 @@ if (-not (Get-Variable -Name ListdllsCompletionCatalog -Scope Script -ErrorActio
         DllEntries              = @()
         DllCacheUpdated         = $null
         DllCacheTtlSeconds      = 300
-        QuotePattern            = '[\s{}();,|&<>''"`$]|^[@#]'
+        QuotePattern            = '[\s{}();,|&<>''"`$\u2018-\u201E]|^[@#\u2013-\u2015-]'
     }
 }
 
@@ -23,62 +23,69 @@ function New-ListdllsCompletionResult {
     param(
         [string]$CompletionText,
         [string]$ResultType,
-        [string]$ToolTip
+        [string]$ToolTip,
+        [string]$ListItemText
     )
 
     if ([string]::IsNullOrWhiteSpace($ToolTip)) {
         $ToolTip = $CompletionText
     }
 
+    if ([string]::IsNullOrEmpty($ListItemText)) {
+        $ListItemText = $CompletionText
+    }
+
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
-        $CompletionText,
+        $ListItemText,
         $ResultType,
         $ToolTip
     )
 }
 
-function Get-ListdllsCurrentToken {
-    param(
-        [string]$Line,
-        [int]$CursorPosition,
-        [string]$Fallback
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Line)) {
-        return $Fallback
-    }
-
-    if ($CursorPosition -gt $Line.Length) {
-        return ''
-    }
-
-    $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
-    $prefix = $Line.Substring(0, $safeCursor)
-    if ($prefix -match '\s$') {
-        return ''
-    }
-
-    $parts = @([regex]::Matches($prefix, '"[^"]*"|\S+') | ForEach-Object { $_.Value })
-    if ($parts.Count -gt 0) {
-        return $parts[-1]
-    }
-
-    $Fallback
-}
-
 function Remove-ListdllsOuterQuotes {
+    # The value of a typed word: the tokenizer drops either quote style, an unterminated
+    # opening quote included, and undoes backtick escapes, without evaluating anything.
     param([string]$Value)
 
     if ([string]::IsNullOrEmpty($Value)) {
         return ''
     }
 
-    if ($Value.Length -ge 2 -and $Value.StartsWith('"') -and $Value.EndsWith('"')) {
-        return $Value.Substring(1, $Value.Length - 2)
+    $tokens = $null
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens.Count -gt 0 -and $tokens[0] -is [System.Management.Automation.Language.StringToken]) {
+        return $tokens[0].Value
     }
 
-    $Value.TrimStart('"')
+    $Value
+}
+
+function Get-ListdllsTypedQuote {
+    # The ASCII quote of the style a typed word opens with; PowerShell reads the typographic
+    # single and double quotes as ' and ".
+    param([string]$Word)
+
+    if ($Word -match "^['$([char]0x2018)-$([char]0x201B)]") {
+        return "'"
+    }
+
+    if ($Word -match "^[`"$([char]0x201C)-$([char]0x201E)]") {
+        return '"'
+    }
+
+    ''
+}
+
+function Get-ListdllsElementValue {
+    param([System.Management.Automation.Language.Ast]$Element)
+
+    if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $Element.Value
+    }
+
+    $Element.Extent.Text
 }
 
 function Get-ListdllsStaticSwitchCatalog {
@@ -95,99 +102,10 @@ function Get-ListdllsStaticSwitchCatalog {
     }
 }
 
-function Get-ListdllsCommandPath {
-    foreach ($candidate in @('Listdlls.exe', 'Listdlls', 'listdlls.exe', 'listdlls')) {
-        $command = Get-Command -Name $candidate -ErrorAction SilentlyContinue
-        if ($command) {
-            if ($command.Path) {
-                return $command.Path
-            }
-
-            if ($command.Source) {
-                return $command.Source
-            }
-
-            return $command.Name
-        }
-    }
-
-    $null
-}
-
-function Invoke-ListdllsHelpText {
-    $commandPath = Get-ListdllsCommandPath
-    if ([string]::IsNullOrWhiteSpace($commandPath)) {
-        return @()
-    }
-
-    try {
-        $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-        $startInfo.FileName = $commandPath
-        foreach ($argument in @('-accepteula', '-nobanner', '/?')) {
-            $startInfo.ArgumentList.Add($argument)
-        }
-        $startInfo.UseShellExecute = $false
-        $startInfo.CreateNoWindow = $true
-        $startInfo.RedirectStandardInput = $true
-        $startInfo.RedirectStandardOutput = $true
-        $startInfo.RedirectStandardError = $true
-
-        $process = [System.Diagnostics.Process]::Start($startInfo)
-        try {
-            $process.StandardInput.Close()
-            $outputTask = $process.StandardOutput.ReadToEndAsync()
-            $errorTask = $process.StandardError.ReadToEndAsync()
-            if (-not $process.WaitForExit(5000)) {
-                $process.Kill()
-                return @()
-            }
-
-            $text = ($outputTask.Result -replace '\e\[[0-9;?]*[ -/]*[@-~]', '') + ($errorTask.Result -replace '\e\[[0-9;?]*[ -/]*[@-~]', '')
-            return @($text -split '\r?\n')
-        } finally {
-            $process.Dispose()
-        }
-    } catch {
-        Write-Debug "listdlls help unavailable: $($_.Exception.Message)"
-        @()
-    }
-}
-
-function Get-ListdllsHelpEntryMap {
-    param([string[]]$Lines)
-
-    $result = @{}
-    $currentKey = $null
-
-    foreach ($line in $Lines) {
-        if ($line -match '^\s*(processname|pid|dllname|-r|-u|-v)\s{2,}(.*)$') {
-            $currentKey = $matches[1].ToLowerInvariant()
-            $result[$currentKey] = [System.Collections.Generic.List[string]]::new()
-
-            if (-not [string]::IsNullOrWhiteSpace($matches[2])) {
-                $result[$currentKey].Add($matches[2].Trim())
-            }
-
-            continue
-        }
-
-        if ($currentKey -and $line -match '^\s{12,}(\S.*)$') {
-            $result[$currentKey].Add($matches[1].Trim())
-            continue
-        }
-
-        $currentKey = $null
-    }
-
-    $map = @{}
-    foreach ($entry in $result.GetEnumerator()) {
-        $map[$entry.Key] = ($entry.Value -join ' ')
-    }
-
-    $map
-}
-
 function Initialize-ListdllsCompletionCatalog {
+    # The catalog is static: running listdlls for its help means either passing -accepteula,
+    # which accepts the Sysinternals EULA on the user's behalf, or meeting the first-run EULA
+    # prompt, so completion never starts it.
     if ($script:ListdllsCompletionCatalog.Initialized) {
         return
     }
@@ -195,13 +113,6 @@ function Initialize-ListdllsCompletionCatalog {
     $script:ListdllsCompletionCatalog.SwitchInfo = @{}
     foreach ($entry in (Get-ListdllsStaticSwitchCatalog).GetEnumerator()) {
         $script:ListdllsCompletionCatalog.SwitchInfo[$entry.Key] = $entry.Value
-    }
-
-    $helpEntryMap = Get-ListdllsHelpEntryMap -Lines (Invoke-ListdllsHelpText)
-    foreach ($entry in $helpEntryMap.GetEnumerator()) {
-        if ($script:ListdllsCompletionCatalog.SwitchInfo.ContainsKey($entry.Key)) {
-            $script:ListdllsCompletionCatalog.SwitchInfo[$entry.Key] = $entry.Value
-        }
     }
 
     $script:ListdllsCompletionCatalog.Initialized = $true
@@ -295,12 +206,14 @@ function ConvertTo-ListdllsQuotedValue {
         [string]$Quote
     )
 
+    # Inside double quotes backtick, $ and every double-quote character are escaped; inside
+    # single quotes ' and the typographic single quotes are doubled.
     if ($Quote -eq '"') {
-        return '"' + ($Value -replace '([`"$])', '`$1') + '"'
+        return '"' + ($Value -replace "([``$`"$([char]0x201C)-$([char]0x201E)])", '`$1') + '"'
     }
 
     if ($Quote -eq "'" -or $Value -match $script:ListdllsCompletionCatalog.QuotePattern) {
-        return "'" + $Value.Replace("'", "''") + "'"
+        return "'" + ($Value -replace "(['$([char]0x2018)-$([char]0x201B)])", '$1$1') + "'"
     }
 
     $Value
@@ -311,15 +224,8 @@ function Get-ListdllsDllCompletions {
 
     Update-ListdllsDllCache
 
-    $quote = ''
-    $typedValue = $CurrentWord
-    if ($typedValue.Length -gt 0 -and ($typedValue[0] -eq [char]"'" -or $typedValue[0] -eq [char]'"')) {
-        $quote = [string]$typedValue[0]
-        $typedValue = $typedValue.Substring(1)
-        if ($typedValue.EndsWith($quote)) {
-            $typedValue = $typedValue.Substring(0, $typedValue.Length - 1)
-        }
-    }
+    $quote = Get-ListdllsTypedQuote -Word $CurrentWord
+    $typedValue = Remove-ListdllsOuterQuotes -Value $CurrentWord
 
     $results = [System.Collections.Generic.List[object]]::new()
     foreach ($entry in $script:ListdllsCompletionCatalog.DllEntries) {
@@ -370,6 +276,7 @@ function Get-ListdllsProcessCompletions {
     Update-ListdllsProcessCache
 
     $typedValue = Remove-ListdllsOuterQuotes -Value $CurrentWord
+    $quote = Get-ListdllsTypedQuote -Word $CurrentWord
     # PIDs are only useful once the user starts typing digits; otherwise they bury the process names.
     $wantsPids = $typedValue -match '^\d+$'
     $results = $script:ListdllsCompletionCatalog.ProcessEntries |
@@ -378,7 +285,8 @@ function Get-ListdllsProcessCompletions {
             ([string]::IsNullOrWhiteSpace($typedValue) -or $_.CompletionText.StartsWith($typedValue, [System.StringComparison]::OrdinalIgnoreCase))
         } |
         ForEach-Object {
-            New-ListdllsCompletionResult -CompletionText $_.CompletionText -ResultType 'ParameterValue' -ToolTip $_.ToolTip
+            # A process name is inserted as one literal argument; the menu shows the raw name.
+            New-ListdllsCompletionResult -CompletionText (ConvertTo-ListdllsQuotedValue -Value $_.CompletionText -Quote $quote) -ListItemText $_.CompletionText -ResultType 'ParameterValue' -ToolTip $_.ToolTip
         }
 
     if (@($results).Count -gt 0) {
@@ -502,29 +410,18 @@ function Complete-Listdlls {
 
     Initialize-ListdllsCompletionCatalog
 
-    $line = $commandAst.ToString()
-    $safeCursor = [Math]::Min([Math]::Max($cursorPosition - $commandAst.Extent.StartOffset, 0), $line.Length)
-    $linePrefix = $line.Substring(0, $safeCursor)
-    $commandTokens = @([regex]::Matches($linePrefix, '"[^"]*"|\S+') | ForEach-Object { $_.Value })
-    # Assign only in the non-empty branches: an empty @() flowing through an if-expression
-    # collapses to $null, and @($null) is a one-element array.
-    $argumentTokens = [object[]]@()
-    if ($commandTokens.Count -gt 1) {
-        $argumentTokens = [object[]]@($commandTokens | Select-Object -Skip 1)
-    }
-
-    $currentWord = if ([string]::IsNullOrEmpty($wordToComplete)) {
-        Get-ListdllsCurrentToken -Line $line -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
-    } else {
-        $wordToComplete
-    }
-
-    $hasTrailingSpace = [string]::IsNullOrEmpty($currentWord) -and (($linePrefix -match '\s$') -or (($cursorPosition - $commandAst.Extent.StartOffset) -gt $line.Length))
-    $tokensBeforeCurrent = [object[]]@()
-    if ($hasTrailingSpace) {
-        $tokensBeforeCurrent = [object[]]@($argumentTokens)
-    } elseif ($argumentTokens.Count -gt 1) {
-        $tokensBeforeCurrent = [object[]]@($argumentTokens | Select-Object -First ($argumentTokens.Count - 1))
+    # Settled arguments are the parser's elements that end before the cursor, read by their
+    # literal value; the element under the cursor, cut at the cursor, is the current word, so
+    # a space inside an open quote ('-d "paper a') stays part of it.
+    $tokensBeforeCurrent = [System.Collections.Generic.List[string]]::new()
+    $currentWord = ''
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.EndOffset -lt $cursorPosition) {
+            $tokensBeforeCurrent.Add((Get-ListdllsElementValue -Element $element))
+        } elseif ($extent.StartOffset -lt $cursorPosition) {
+            $currentWord = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset)
+        }
     }
 
     $state = Get-ListdllsCommandState -TokensBeforeCurrent $tokensBeforeCurrent

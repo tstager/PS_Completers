@@ -123,7 +123,14 @@ both short and long aliases complete without any hand-maintained maps:
 Typing a single dash offers any matching alias (short or long) together with
 the canonical long names, so `--help` and `--version` are reachable from `-`;
 typing two dashes offers the canonical long option names, with aliases noted in the
-tooltip.
+tooltip. A word opened with `/` offers the schema's matching slash aliases (`/?`,
+`/h`) and is still completed by the slot it is in, so a file or directory slot
+lists `/` paths alongside the aliases.
+
+Only the words that end before the cursor move the walk. Text to the right of
+the cursor is ignored (`winapp r<Tab> new` still offers `run`), and a flag being
+typed stays a flag until its separator: `winapp run --arch<Tab>` completes the
+option name, and `winapp run --arch <Tab>` its values.
 
 ### Enum value choices (static overlay)
 
@@ -158,7 +165,7 @@ value type. Trailing array arguments repeat for additional slots.
 | --- | --- |
 | `cert info` / `cert install <cert-path>` | file |
 | `create-debug-identity [entrypoint]` | file |
-| `create-external-catalog <input-folder>` | `<input-folder>` placeholder (typed `String`, semicolon-separated list) |
+| `create-external-catalog <input-folder>` | directory (path overlay; the schema types it `String`, a semicolon-separated list) |
 | `init` / `restore [base-directory]` | directory |
 | `manifest generate [directory]` | directory |
 | `manifest update-assets <image-path>` | file |

@@ -89,7 +89,7 @@ All global flags from the CLI surface are offered at the root command only. Comm
 | `auth login` | `--claudeai` · `--console` · `--email` · `--sso` |
 | `auth status` | `--json` · `--text` |
 | `auto-mode critique` | `--model` |
-| `gateway` | `--config` |
+| `gateway` | `--check` · `--config` |
 | `import` | `--dry-run` · `--yes` |
 | `mcp add` | `--callback-port` · `--client-id` · `--client-secret` · `--env` (`-e`) · `--header` (`-H`) · `--scope` (`-s`, local\|user\|project) · `--transport` (`-t`, stdio\|sse\|http) |
 | `mcp add-json` | `--client-secret` · `--scope` (`-s`) |
@@ -101,7 +101,7 @@ All global flags from the CLI surface are offered at the root command only. Comm
 | `plugin configure` | `--json` · `--values-stdin` |
 | `plugin disable` | `--all` (`-a`) · `--json` · `--scope` (`-s`, user\|project\|local) |
 | `plugin enable` | `--json` · `--scope` (`-s`) |
-| `plugin eval` | `--ablation` (none\|with-without) · `--allow-real-servers` · `--allow-tools` · `--case` · `--concurrency` (`-j`) · `--eval-dir` · `--json` · `--judge-model` · `--keep-temp` · `--max-cost-usd` · `--mocks` (record\|off) · `--model` · `--no-publish` · `--no-scaffold` · `--output-dir` · `--publish-report` · `--report` · `--runs` · `--scaffold` · `--tag` · `--threshold` · `--trust-plugin` · `--verbose` |
+| `plugin eval` | `--ablation` (none\|with-without) · `--allow-real-servers` · `--allow-tools` · `--case` · `--concurrency` (`-j`) · `--disallow-tools` · `--eval-dir` · `--json [path]` · `--judge-model` · `--keep-temp` · `--max-cost-usd` · `--mocks` (record\|off) · `--model` · `--no-publish` · `--no-scaffold` · `--output-dir` · `--publish-report` · `--report` · `--runs` · `--scaffold` · `--tag` · `--threshold` · `--trust-plugin` · `--verbose` |
 | `plugin init` | `--author` · `--author-email` · `--description` · `--force` (`-f`) · `--with` |
 | `plugin install` | `--accept-command` · `--config` · `--json` · `--marketplace` · `--registry` · `--scope` (`-s`) · `--yes` (`-y`) |
 | `plugin list` | `--available` · `--data-size` (optional value, never consumes the next word) · `--json` |
@@ -109,7 +109,7 @@ All global flags from the CLI surface are offered at the root command only. Comm
 | `plugin tag` | `--dry-run` · `--force` (`-f`) · `--message` (`-m`) · `--push` · `--remote` |
 | `plugin uninstall` | `--json` · `--keep-data` · `--prune` · `--scope` (`-s`, user\|project\|local) · `--yes` (`-y`) |
 | `plugin update` | `--accept-command` · `--json` · `--scope` (`-s`, user\|project\|local\|managed) · `--yes` (`-y`) |
-| `plugin validate` | `--json` · `--strict` |
+| `plugin validate` | `--json` · `--profile` · `--strict` |
 | `plugin marketplace add` | `--claudeai` · `--json` · `--scope` (user\|project\|local) · `--sparse` |
 | `plugin marketplace list` | `--json` |
 | `plugin marketplace remove` | `--json` · `--scope` (user\|project\|local) |
@@ -128,15 +128,15 @@ All global flags from the CLI surface are offered at the root command only. Comm
 | `--setting-sources` | Offers `user`, `project`, `local`; comma-separated, free-form |
 | Path flags (`--debug-file` · `--mcp-config` · `--settings`) | `CompleteFilename` |
 | Dir flags (`--add-dir` · `--plugin-dir`) | `CompleteFilename` filtered to directories (`--plugin-dir` also accepts `.zip` files) |
-| Number flags (`--max-budget-usd` · `--callback-port` · `--timeout`) | `<n>` placeholder to suppress filesystem fallback |
-| String / array flags | `<value>` placeholder to suppress filesystem fallback |
+| Number flags (`--max-budget-usd` · `--callback-port` · `--timeout`) | `<n>` menu label that inserts `''` (or keeps an inline `--flag=`), which also suppresses filesystem fallback |
+| String / array flags | `<value>` menu label that inserts `''` (or keeps an inline `--flag=`), which also suppresses filesystem fallback |
 
 ### Positional completion
 
 | Context | Positional behaviour |
 | --- | --- |
 | `install [target]` | `stable` · `latest` enum plus `<target>` placeholder |
-| `import [source]` | `codex` · `gemini` · `cursor` enum |
+| `import [source]` | `codex` · `gemini` · `cursor` enum, for the single source only |
 | `attach` / `logs` / `respawn` / `rm` / `stop <id>` | `<id>` placeholder (background session id) |
 | `ultrareview [target]` | `<target>` placeholder (PR number / base branch) |
 | `mcp add <name> <commandOrUrl> [args...]` | `<name>` · `<commandOrUrl>` · `<arg>` placeholders |
@@ -149,11 +149,24 @@ All global flags from the CLI surface are offered at the root command only. Comm
 | `plugin marketplace add <source>` | `<source>` placeholder |
 | `plugin marketplace remove/update <name>` | `<name>` placeholder |
 
+A positional placeholder is menu text only: accepting it in an empty slot
+inserts `''` to fill in, because `<` would parse as a redirection.
+
+Each positional slot is offered once. Only the variadic `[args...]` of
+`mcp add` repeats its placeholder, so `claude install stable ` and
+`claude attach abc ` offer options only.
+
 ## Inline `--flag=value` syntax
 
 All enum, model, hint, and path/dir flags support the `--flag=value` inline
 syntax.  Typing `claude --effort=` followed by Tab offers `low`, `medium`,
-`high`, `xhigh`, `max`.
+`high`, `xhigh`, `max`.  Number and string flags keep the typed prefix on their
+placeholder (`--max-budget-usd=<n>`, `--name=<value>`).
+
+An inline value is offered only for an option the current command level
+accepts and that takes a value there, required or optional: `claude --version=`
+(a boolean) and `claude plugin list --effort=` (a root-only option) offer
+nothing.
 
 ## Design decisions
 

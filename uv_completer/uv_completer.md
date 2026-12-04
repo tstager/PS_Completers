@@ -66,6 +66,8 @@ Important details:
 - a non-option token that is not a known subcommand switches the completer into operand mode: no further subcommands are offered, only options and positional values,
 - at the root, an unknown token is probed once with `uv <token> --help` (safe because uv rejects unknown subcommands) so hidden commands such as `generate-shell-completion` still resolve,
 - trailing whitespace is judged against the last element before the cursor, so editing mid-line keeps the command path (`uv pip | --no-cache`),
+- with the cursor inside a word, only the text left of the cursor is the prefix (`uv --off|bad` offers `--offline`),
+- `uv run`, `uv tool run` and `uvx` pass everything after their first operand to the child command or script, so once that operand is settled uv's own options and values are no longer offered (`uv run child --off` offers nothing from uv),
 - `uv help ...` is treated specially through a help mode,
 - `uvx` is given a synthetic root path of `tool run`, so its completion model is based on the `uv tool run` branch.
 
@@ -83,7 +85,7 @@ and parse the returned help text.
 
 - subcommands from `Commands:` sections,
 - options from `Options:`-style sections,
-- possible values from inline help such as `[possible values: ...]`,
+- possible values from inline help such as `[possible values: ...]`, shared by every name on the option's row (`-m, --mode <MODE>` gives `-m` the same values as `--mode`),
 - possible values from indented `Possible values:` lists,
 - the metavariable of every option (`--cache-dir <CACHE_DIR>`; for a suffixed one such as `--bump <BUMP[=VALUE]>` the leading name counts), which decides whether the option is a switch, a path-typed option, or a free/enum value,
 - the closed value set of the first positional in `Arguments:` (`uv generate-shell-completion <SHELL>`).
@@ -94,7 +96,7 @@ The completer then decides what to offer based on context:
 
 - subcommands,
 - options,
-- values for the previous option when it takes one (switches such as `--frozen` fall through to the normal option/command list; path-typed options such as `--cache-dir` deliberately return nothing so PowerShell's filesystem completion applies; free values with no published set get a `<metavar>` placeholder),
+- values for the previous option when it takes one (switches such as `--frozen` fall through to the normal option/command list; path-typed options such as `--cache-dir` deliberately return nothing so PowerShell's filesystem completion applies; free values with no published set show a `<metavar>` menu label whose accepted text is the typed word unchanged, or an empty `''` argument to edit, never the bare `<metavar>`, which PowerShell would parse as a redirection),
 - positional values such as the shell names for `uv generate-shell-completion`,
 - values for `--option=value` assignments,
 - help-topic subcommands when `uv help ...` is being completed,
@@ -222,7 +224,7 @@ uvx <TAB>
 
 ## Limitations / notes
 
-- Option values come from help output plus the live sources above; other free-form values get a `<metavar>` placeholder.
+- Option values come from help output plus the live sources above; other free-form values show a `<metavar>` menu label that inserts the typed word or `''`.
 - `--project` / `--directory` are not honoured when locating `pyproject.toml`; the current location is used.
 - The `pyproject.toml` reader is line-based and covers only the tables listed above (not their dotted-key or inline-table spellings).
 - The help parser depends on the general shape of `uv --help` output. Major format changes in the CLI could reduce completion quality.

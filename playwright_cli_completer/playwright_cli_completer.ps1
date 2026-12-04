@@ -148,19 +148,17 @@ function Merge-PlaywrightCliHelpCatalog {
             }
         }
 
+        # Only flags in the catalog's list exist; a static spec lends its value kind and wording
+        # to the flag it names, and static flags absent from the list are dropped.
         $static = if ($staticLookup.ContainsKey($name)) { $staticLookup[$name] } else { $null }
         $options = [System.Collections.Generic.List[object]]::new()
-        if ($static) {
-            foreach ($option in @($static.Options)) {
-                [void]$options.Add($option)
-            }
-        }
-
         $flags = $entry['flags']
         if ($flags -is [System.Collections.IDictionary]) {
             foreach ($flag in @($flags.Keys)) {
                 $token = "--$flag"
-                if (Find-PlaywrightCliOptionSpec -Token $token -Options $options.ToArray()) {
+                $staticOption = if ($static) { Find-PlaywrightCliOptionSpec -Token $token -Options $static.Options } else { $null }
+                if ($staticOption) {
+                    [void]$options.Add($staticOption)
                     continue
                 }
 
@@ -635,6 +633,11 @@ function Get-PlaywrightCliValueCompletions {
     $metadata = Get-PlaywrightCliMetadata
     $results = New-Object System.Collections.Generic.List[System.Management.Automation.CompletionResult]
 
+    # Each value is inserted as one literal argument in the quote the user typed (single when
+    # needed and none was typed); a quoted typed value is matched on its decoded text.
+    $quoteChar = if ($TypedValue -match '^[''"\u2018-\u201E]') { $TypedValue.Substring(0, 1) } else { '' }
+    $matchPrefix = if ($quoteChar) { ConvertFrom-PlaywrightCliTypedWord -Value $TypedValue } else { $WordToComplete }
+
     $addResult = {
         param(
             [string]$completionText,
@@ -647,15 +650,19 @@ function Get-PlaywrightCliValueCompletions {
             return
         }
 
-        if ($completionText -notlike ([System.Management.Automation.WildcardPattern]::Escape($WordToComplete) + '*')) {
+        if ($completionText -notlike ([System.Management.Automation.WildcardPattern]::Escape($matchPrefix) + '*')) {
             return
         }
 
-        $finalCompletion = if ([string]::IsNullOrEmpty($InlinePrefix)) {
-            $completionText
+        # Metasyntax such as <target> is menu text only: accepting it keeps the typed value, or
+        # inserts an empty quoted argument to edit.
+        $insertText = if ($completionText -match '<[^<>]+>') {
+            if ([string]::IsNullOrEmpty($TypedValue)) { "''" } else { $TypedValue }
         } else {
-            "$InlinePrefix$completionText"
+            ConvertTo-PlaywrightCliQuotedValue -Value $completionText -QuoteChar $quoteChar
         }
+
+        $finalCompletion = "$InlinePrefix$insertText"
 
         $finalListItemText = if ([string]::IsNullOrEmpty($InlinePrefix)) {
             $listItemText
@@ -690,12 +697,13 @@ function Get-PlaywrightCliValueCompletions {
             }
         }
         'ModifierKeys' {
+            # The list is split on the decoded value, so a typed quote is not part of a key.
             $prefix = ''
-            $valuePrefix = $WordToComplete
-            if ($WordToComplete -like '*,*') {
-                $lastComma = $WordToComplete.LastIndexOf(',')
-                $prefix = $WordToComplete.Substring(0, $lastComma + 1)
-                $valuePrefix = $WordToComplete.Substring($lastComma + 1)
+            $valuePrefix = $matchPrefix
+            if ($matchPrefix -like '*,*') {
+                $lastComma = $matchPrefix.LastIndexOf(',')
+                $prefix = $matchPrefix.Substring(0, $lastComma + 1)
+                $valuePrefix = $matchPrefix.Substring($lastComma + 1)
             }
 
             foreach ($value in $metadata.ModifierKeys) {
@@ -951,8 +959,11 @@ function Complete-PlaywrightCli {
     $cursorElement = $CommandAst.CommandElements | Select-Object -Skip 1 |
         Where-Object { $_.Extent.StartOffset -lt $CursorPosition -and $_.Extent.EndOffset -ge $CursorPosition } |
         Select-Object -First 1
+    # The engine hands over the whole word even with the cursor inside it; candidates match
+    # the part left of the cursor and replace the whole word.
     if ($cursorElement -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
         $typedWord = $cursorElement.Extent.Text.Substring(0, $CursorPosition - $cursorElement.Extent.StartOffset)
+        $WordToComplete = $typedWord
     }
     $commandSpec = $null
     $positionalsConsumed = 0
@@ -998,10 +1009,13 @@ function Complete-PlaywrightCli {
             continue
         }
 
+        # Global options stay valid after the command, from the same merged set used for listing.
+        # --help is a boolean to playwright-cli: only at the root does the next word (the command
+        # it describes) follow it, so after a command it takes no value.
         if ($token.StartsWith('-')) {
-            $commandOption = Find-PlaywrightCliOptionSpec -Token $token -Options $commandSpec.Options
+            $commandOption = Find-PlaywrightCliOptionSpec -Token $token -Options @($metadata.GlobalOptions + $commandSpec.Options)
             if ($commandOption) {
-                if (-not $token.Contains('=') -and $commandOption.ValueKind) {
+                if (-not $token.Contains('=') -and $commandOption.ValueKind -and $commandOption.ValueKind -ne 'CommandName') {
                     $expectingValue = $commandOption
                 }
 

@@ -222,7 +222,7 @@ function Initialize-ClaudeCompleterData {
         'plugin.disable'              = @('--all', '--json', '--scope')
         'plugin.enable'               = @('--json', '--scope')
         'plugin.eval'                 = @('--ablation', '--allow-real-servers', '--allow-tools', '--case',
-                                           '--concurrency', '--eval-dir', '--json', '--judge-model',
+                                           '--concurrency', '--disallow-tools', '--eval-dir', '--json', '--judge-model',
                                            '--keep-temp', '--max-cost-usd', '--mocks', '--model',
                                            '--no-publish', '--no-scaffold', '--output-dir',
                                            '--publish-report', '--report', '--runs', '--scaffold',
@@ -235,7 +235,7 @@ function Initialize-ClaudeCompleterData {
         'plugin.tag'                  = @('--dry-run', '--force', '--message', '--push', '--remote')
         'plugin.uninstall'            = @('--json', '--keep-data', '--prune', '--scope', '--yes')
         'plugin.update'               = @('--accept-command', '--json', '--scope', '--yes')
-        'plugin.validate'             = @('--json', '--strict')
+        'plugin.validate'             = @('--json', '--profile', '--strict')
         'plugin.marketplace.add'      = @('--claudeai', '--json', '--scope', '--sparse')
         'plugin.marketplace.list'     = @('--json')
         'plugin.marketplace.remove'   = @('--json', '--scope')
@@ -248,7 +248,7 @@ function Initialize-ClaudeCompleterData {
                            '--cwd', '--dangerously-skip-permissions', '--effort', '--json',
                            '--mcp-config', '--model', '--permission-mode', '--plugin-dir',
                            '--restricted', '--setting-sources', '--settings', '--strict-mcp-config')
-        'gateway'     = @('--config')
+        'gateway'     = @('--check', '--config')
         'import'      = @('--dry-run', '--yes')
         'install'     = @('--force')
         'purge'       = @('--all', '--dry-run', '--interactive', '--yes')
@@ -300,8 +300,16 @@ function Initialize-ClaudeCompleterData {
       '--max-cost-usd', '--output-dir', '--report', '--runs', '--tag',
       '--threshold', '--author', '--author-email', '--description', '--with',
       '--accept-command', '--marketplace', '--registry', '--sparse',
-      '--env', '--header') |
+      '--env', '--header', '--cwd', '--check', '--disallow-tools', '--profile') |
         ForEach-Object { $null = $script:ClaudeContextValueFlagSet.Add($_) }
+
+    # Flags that take an optional value at one command level only: "cmd.subcmd.--flag".
+    # Like every optional value, it is never read from the next word.
+    $script:ClaudeContextOptionalValueFlagSet = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    @('plugin.eval.--json') |
+        ForEach-Object { $null = $script:ClaudeContextOptionalValueFlagSet.Add($_) }
 
     # Context-specific numeric flags.
     $script:ClaudeContextNumberFlagSet = [System.Collections.Generic.HashSet[string]]::new(
@@ -363,6 +371,7 @@ function Initialize-ClaudeCompleterData {
     }
 
     # Placeholder values for free-form positional slots.
+    # Menu text only: '<' is a redirection, so an empty positional slot inserts '' to fill in.
     $script:ClaudePositionalPlaceholders = @{
         'attach'                        = @('<id>')
         'install'                       = @('<target>')
@@ -390,6 +399,11 @@ function Initialize-ClaudeCompleterData {
         'plugin.marketplace.remove'     = @('<name>')
         'plugin.marketplace.update'     = @('<name>')
     }
+
+    # Contexts whose last placeholder is variadic ('mcp add <name> <commandOrUrl> [args...]').
+    $script:ClaudeVariadicPositionals = [System.Collections.Generic.HashSet[string]]::new(
+        [string[]]@('mcp.add'), [System.StringComparer]::Ordinal
+    )
 
     # ---- Global short alias maps ---------------------------------------------------------------
 
@@ -584,6 +598,9 @@ function Initialize-ClaudeCompleterData {
         '--strict'                                   = '[boolean] Strict validation'
         '--interactive'                              = '[boolean] Interactive mode'
         '--cwd'                                      = '[string]  Working directory'
+        '--check'                                    = '[array]   Checks to run without starting: config'
+        '--disallow-tools'                           = '[array]   Built-in tools to keep from Claude in every case'
+        '--profile'                                  = '[string]  Also fail when the plugin directory would refuse a submission'
         '--timeout'                                  = '[number]  Timeout in minutes'
         '--no-browser'                               = '[boolean] Print the authorization URL instead of opening a browser'
         '--post'                                     = '[boolean] Post the findings to the PR'
@@ -871,7 +888,11 @@ function Get-ClaudePositionalPlaceholder {
     if ($PositionIndex -lt $placeholders.Count) {
         return $placeholders[$PositionIndex]
     }
-    return $placeholders[-1]
+    # Only a variadic last operand repeats; elsewhere the arity is met.
+    if ($script:ClaudeVariadicPositionals.Contains($ContextKey)) {
+        return $placeholders[-1]
+    }
+    return $null
 }
 
 function Write-ClaudeLongFlagResults {
@@ -947,18 +968,22 @@ function Write-ClaudeFlagValue {
         return
     }
 
+    # A '<n>' or '<value>' placeholder is menu text only: '<' is a redirection, so an empty slot
+    # inserts '' to fill in, and an inline '--flag=' (the whole word PowerShell replaces) is kept.
+    $emptyValueText = if ($InlinePrefix) { $InlinePrefix } else { "''" }
+
     # Number placeholder.
     if ($script:ClaudeNumberFlags -contains $Flag -or
         $script:ClaudeContextNumberFlagSet.Contains($Flag)) {
         if ('' -like ([System.Management.Automation.WildcardPattern]::Escape($WordToComplete) + '*')) {
-            New-ClaudeCompletion '<n>' -Tooltip "Numeric value for $Flag"
+            New-ClaudeCompletion $emptyValueText -ListItemText '<n>' -Tooltip "Numeric value for $Flag"
         }
         return
     }
 
-    # Generic placeholder — suppresses filesystem fallback for string/array flags.
+    # Generic placeholder; it also suppresses filesystem fallback for string/array flags.
     if ('' -like ([System.Management.Automation.WildcardPattern]::Escape($WordToComplete) + '*')) {
-        New-ClaudeCompletion '<value>' -Tooltip "Value for $Flag"
+        New-ClaudeCompletion $emptyValueText -ListItemText '<value>' -Tooltip "Value for $Flag"
     }
 }
 
@@ -1156,6 +1181,18 @@ function Complete-ClaudeNative {
         $valPfx   = $WordToComplete.Substring($eqIdx + 1)
         $resolved = Resolve-ClaudeFlagName -FlagName $flagPart -Sub $sub -SubSub $subsub
 
+        # Only an option this command level accepts, and one that takes a value here
+        # (required or optional), has an inline value.
+        $flagSet    = Get-ClaudeFlagSet -Sub $sub -SubSub $subsub -Sub3 $sub3
+        $ctxKey     = @($sub, $subsub, $sub3).Where({ $_ }) -join '.'
+        $isOptional = (([string]$script:ClaudeFlagDesc[$resolved]).StartsWith('[optional]') -and
+                       -not ($sub -and $script:ClaudeContextBoolFlagSet.Contains($resolved))) -or
+                      $script:ClaudeContextOptionalValueFlagSet.Contains("$ctxKey.$resolved")
+        if (-not $flagSet.Contains($resolved) -or
+            -not ($isOptional -or (Test-ClaudeFlagTakesValue -FlagName $flagPart -Sub $sub -SubSub $subsub -Sub3 $sub3))) {
+            return
+        }
+
         Write-ClaudeFlagValue -Flag $resolved -WordToComplete $valPfx `
             -Sub $sub -SubSub $subsub -Sub3 $sub3 -InlinePrefix "$flagPart="
         return
@@ -1228,8 +1265,8 @@ function Complete-ClaudeNative {
         }
 
         $placeholder = Get-ClaudePositionalPlaceholder -ContextKey $l3k -PositionIndex $positionalCount
-        if ($placeholder -and $placeholder -like ([System.Management.Automation.WildcardPattern]::Escape($WordToComplete) + '*')) {
-            New-ClaudeCompletion $placeholder -Tooltip "Positional value for $l3k"
+        if ($placeholder -and [string]::IsNullOrEmpty($WordToComplete)) {
+            New-ClaudeCompletion "''" -ListItemText $placeholder -Tooltip "Positional value for $l3k"
             $emitted = $true
         }
 
@@ -1256,8 +1293,8 @@ function Complete-ClaudeNative {
             }
         }
         $placeholder = Get-ClaudePositionalPlaceholder -ContextKey $posKey -PositionIndex $positionalCount
-        if ($placeholder -and $placeholder -like ([System.Management.Automation.WildcardPattern]::Escape($WordToComplete) + '*')) {
-            New-ClaudeCompletion $placeholder -Tooltip "Positional value for $posKey"
+        if ($placeholder -and [string]::IsNullOrEmpty($WordToComplete)) {
+            New-ClaudeCompletion "''" -ListItemText $placeholder -Tooltip "Positional value for $posKey"
             $emitted = $true
         }
         if ([string]::IsNullOrEmpty($WordToComplete)) {
@@ -1282,9 +1319,10 @@ function Complete-ClaudeNative {
         }
 
         # Command with no L2 subcommands → positional enum / path / placeholder.
+        # A positional enum is the command's single first operand.
         $emitted = $false
         $posVals = $script:ClaudePositionalEnums[$sub]
-        if ($posVals) {
+        if ($posVals -and $positionalCount -eq 0) {
             $posVals | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($WordToComplete) + '*') } | ForEach-Object {
                 New-ClaudeCompletion $_ -Tooltip "Positional: $_"
                 $emitted = $true
@@ -1296,8 +1334,8 @@ function Complete-ClaudeNative {
             $emitted = $true
         }
         $placeholder = Get-ClaudePositionalPlaceholder -ContextKey $sub -PositionIndex $positionalCount
-        if ($placeholder -and $placeholder -like ([System.Management.Automation.WildcardPattern]::Escape($WordToComplete) + '*')) {
-            New-ClaudeCompletion $placeholder -Tooltip "Positional value for $sub"
+        if ($placeholder -and [string]::IsNullOrEmpty($WordToComplete)) {
+            New-ClaudeCompletion "''" -ListItemText $placeholder -Tooltip "Positional value for $sub"
             $emitted = $true
         }
 

@@ -19,9 +19,10 @@ function Resolve-ZipCommandName {
         return $script:ZipCompletionCatalog.CommandName
     }
 
-    $command = Get-Command -Name zip.exe, zip -ErrorAction Ignore | Select-Object -First 1
+    # Only a native application qualifies; a function or alias named zip is never run.
+    $command = Get-Command -Name zip.exe, zip -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($command) {
-        $script:ZipCompletionCatalog.CommandName = if ($command.Source) { $command.Source } else { $command.Name }
+        $script:ZipCompletionCatalog.CommandName = $command.Source
     }
 
     $script:ZipCompletionCatalog.CommandName
@@ -31,21 +32,82 @@ function Test-ZipCommandAvailable {
     [bool](Resolve-ZipCommandName)
 }
 
+function Invoke-ZipProcessText {
+    # Runs the resolved zip application with one help argument: stdin closed, at most 256 KB
+    # of standard output kept, and the process killed once the shared deadline passes.
+    # Returns the output lines, or nothing when the probe did not finish in time.
+    param(
+        [string]$CommandPath,
+        [string]$Argument,
+        [System.Diagnostics.Stopwatch]$Deadline,
+        [int]$BudgetMilliseconds
+    )
+
+    $limit = 262144
+    try {
+        $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+        $startInfo.FileName = $CommandPath
+        [void]$startInfo.ArgumentList.Add($Argument)
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardInput = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+
+        $process = [System.Diagnostics.Process]::Start($startInfo)
+        try {
+            $process.StandardInput.Close()
+            # Standard error is discarded as it arrives, never accumulated.
+            [void]$process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+            $buffer = [char[]]::new(4096)
+            $output = [System.Text.StringBuilder]::new()
+            $complete = $false
+            while ($output.Length -lt $limit) {
+                $remaining = $BudgetMilliseconds - $Deadline.ElapsedMilliseconds
+                $read = $process.StandardOutput.ReadAsync($buffer, 0, $buffer.Length)
+                if ($remaining -le 0 -or -not $read.Wait([int][Math]::Max($remaining, 0))) {
+                    break
+                }
+
+                if ($read.Result -eq 0) {
+                    $complete = $true
+                    break
+                }
+
+                [void]$output.Append($buffer, 0, $read.Result)
+            }
+
+            $remaining = $BudgetMilliseconds - $Deadline.ElapsedMilliseconds
+            if (-not $complete -or $remaining -le 0 -or -not $process.WaitForExit([int]$remaining)) {
+                try { $process.Kill($true) } catch { Write-Debug -Message $_.Exception.Message }
+                return @()
+            }
+
+            return @($output.ToString() -split '\r?\n')
+        } finally {
+            $process.Dispose()
+        }
+    } catch {
+        Write-Debug -Message "zip $Argument probe failed: $($_.Exception.Message)"
+    }
+
+    @()
+}
+
 function Invoke-ZipHelpText {
     $commandName = Resolve-ZipCommandName
     if (-not $commandName) {
         return @()
     }
 
-    try {
-        @(
-            & $commandName -h 2>$null | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' }
-            & $commandName -h2 2>$null | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' }
-            & $commandName -so 2>$null | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' }
-        )
-    } catch {
-        @()
-    }
+    # The three help probes share one 5-second deadline.
+    $deadline = [System.Diagnostics.Stopwatch]::StartNew()
+    @(
+        foreach ($argument in '-h', '-h2', '-so') {
+            Invoke-ZipProcessText -CommandPath $commandName -Argument $argument -Deadline $deadline -BudgetMilliseconds 5000 |
+                ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' }
+        }
+    )
 }
 
 function New-ZipCompletionResult {
@@ -904,12 +966,12 @@ function Get-ZipCompletionContext {
 
             $cluster = Resolve-ZipShortCluster -Token $cleanArgument
             if ($cluster) {
-                if ($cluster.ValueOptionKey -and [string]::IsNullOrEmpty($cluster.AttachedValue)) {
-                    if ($script:ZipCompletionCatalog.PatternListOptionKeys -contains $cluster.ValueOptionKey) {
-                        $patternListOption = $cluster.ValueOptionKey
-                    } else {
-                        $expectingValueOption = $cluster.ValueOptionKey
-                    }
+                # A pattern list stays open whether or not its first pattern is glued to the
+                # cluster (-drx or -drxalpha); another value option only waits for a separate value.
+                if ($cluster.ValueOptionKey -and $script:ZipCompletionCatalog.PatternListOptionKeys -contains $cluster.ValueOptionKey) {
+                    $patternListOption = $cluster.ValueOptionKey
+                } elseif ($cluster.ValueOptionKey -and [string]::IsNullOrEmpty($cluster.AttachedValue)) {
+                    $expectingValueOption = $cluster.ValueOptionKey
                 }
 
                 break
@@ -948,15 +1010,53 @@ function Get-ZipUniqueCompletions {
     $unique
 }
 
+function Test-ZipLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-ZipPathCompletions {
     # InputPath is the typed value with its quotes already removed; QuoteChar is the quote the
     # user opened the word with. An attached prefix (--temp-path=, -b) is quoted with the path
-    # so the whole word stays one constant argument.
+    # so the whole word stays one constant argument. EchoText is the whole typed element.
     param(
         [string]$InputPath,
         [string]$Kind = 'Any',
         [string]$CompletionPrefix = '',
-        [string]$QuoteChar = ''
+        [string]$QuoteChar = '',
+        [string]$EchoText = ''
     )
 
     $cleanInput = if ([string]::IsNullOrWhiteSpace($InputPath)) { '' } else { $InputPath }
@@ -966,6 +1066,17 @@ function Get-ZipPathCompletions {
     $typedDirectory = $cleanInput.Substring(0, $separatorIndex + 1)
     $leaf = $cleanInput.Substring($separatorIndex + 1)
     $parent = if ($typedDirectory) { $typedDirectory } else { '.' }
+
+    # Only a local file system directory is enumerated. A typed nonlocal parent gets the whole
+    # typed element back unchanged as the one candidate (unless the caller passed no EchoText),
+    # so PowerShell's own file completion does not retry it and text after the cursor survives.
+    if (-not (Test-ZipLocalDirectory -Path $parent)) {
+        if ($EchoText) {
+            New-ZipCompletionResult -CompletionText $EchoText -ListItemText $EchoText -ResultType 'ParameterValue' -ToolTip $EchoText
+        }
+
+        return
+    }
 
     # A whole-word name starting with a dash would parse as a PowerShell parameter: give it the
     # current-directory prefix, as PowerShell's own file completion does.
@@ -1006,11 +1117,12 @@ function Get-ZipArchivePathCompletions {
     param(
         [string]$InputPath,
         [string]$CompletionPrefix = '',
-        [string]$QuoteChar = ''
+        [string]$QuoteChar = '',
+        [string]$EchoText = ''
     )
 
     $results = New-Object System.Collections.Generic.List[System.Management.Automation.CompletionResult]
-    foreach ($result in @(Get-ZipPathCompletions -InputPath $InputPath -Kind 'Any' -CompletionPrefix $CompletionPrefix -QuoteChar $QuoteChar)) {
+    foreach ($result in @(Get-ZipPathCompletions -InputPath $InputPath -Kind 'Any' -CompletionPrefix $CompletionPrefix -QuoteChar $QuoteChar -EchoText $EchoText)) {
         $results.Add($result)
     }
 
@@ -1081,11 +1193,12 @@ function Get-ZipPatternCompletions {
     param(
         [string]$CurrentValue,
         [string]$CompletionPrefix = '',
-        [string]$QuoteChar = ''
+        [string]$QuoteChar = '',
+        [string]$EchoText = ''
     )
 
     $results = New-Object System.Collections.Generic.List[System.Management.Automation.CompletionResult]
-    foreach ($result in @(Get-ZipPathCompletions -InputPath $CurrentValue -Kind 'Any' -CompletionPrefix $CompletionPrefix -QuoteChar $QuoteChar)) {
+    foreach ($result in @(Get-ZipPathCompletions -InputPath $CurrentValue -Kind 'Any' -CompletionPrefix $CompletionPrefix -QuoteChar $QuoteChar -EchoText $EchoText)) {
         $results.Add($result)
     }
 
@@ -1124,7 +1237,8 @@ function Get-ZipValueCompletions {
         [string]$OptionKey,
         [string]$CurrentValue,
         [string]$CompletionPrefix = '',
-        [string]$QuoteChar = ''
+        [string]$QuoteChar = '',
+        [string]$EchoText = ''
     )
 
     $optionInfo = $script:ZipCompletionCatalog.OptionInfoByKey[$OptionKey]
@@ -1136,13 +1250,13 @@ function Get-ZipValueCompletions {
 
     switch ([string]$optionInfo.ValueKind) {
         'Directory' {
-            return @(Get-ZipPathCompletions -InputPath $CurrentValue -Kind 'Directory' -CompletionPrefix $CompletionPrefix -QuoteChar $QuoteChar)
+            return @(Get-ZipPathCompletions -InputPath $CurrentValue -Kind 'Directory' -CompletionPrefix $CompletionPrefix -QuoteChar $QuoteChar -EchoText $EchoText)
         }
         'ArchivePath' {
-            return @(Get-ZipArchivePathCompletions -InputPath $CurrentValue -CompletionPrefix $CompletionPrefix -QuoteChar $QuoteChar)
+            return @(Get-ZipArchivePathCompletions -InputPath $CurrentValue -CompletionPrefix $CompletionPrefix -QuoteChar $QuoteChar -EchoText $EchoText)
         }
         'Path' {
-            return @(Get-ZipPathCompletions -InputPath $CurrentValue -Kind 'Any' -CompletionPrefix $CompletionPrefix -QuoteChar $QuoteChar)
+            return @(Get-ZipPathCompletions -InputPath $CurrentValue -Kind 'Any' -CompletionPrefix $CompletionPrefix -QuoteChar $QuoteChar -EchoText $EchoText)
         }
         'Date' {
             return @(Get-ZipPrefixedSuggestions -Prefix $CompletionPrefix -CurrentValue $CurrentValue -Suggestions $suggestions -ToolTip $optionInfo.Description -QuoteChar $QuoteChar)
@@ -1154,7 +1268,7 @@ function Get-ZipValueCompletions {
             return @(Get-ZipPrefixedSuggestions -Prefix $CompletionPrefix -CurrentValue $CurrentValue -Suggestions $suggestions -ToolTip $optionInfo.Description -QuoteChar $QuoteChar)
         }
         'PatternList' {
-            return @(Get-ZipPatternCompletions -CurrentValue $CurrentValue -CompletionPrefix $CompletionPrefix -QuoteChar $QuoteChar)
+            return @(Get-ZipPatternCompletions -CurrentValue $CurrentValue -CompletionPrefix $CompletionPrefix -QuoteChar $QuoteChar -EchoText $EchoText)
         }
         'Text' {
             # Free-form value: echo what was typed, or a placeholder taken from the display text.
@@ -1163,8 +1277,11 @@ function Get-ZipValueCompletions {
                 return @(New-ZipCompletionResult -CompletionText (ConvertTo-ZipQuotedValue -Value $typedText -QuoteChar $QuoteChar) -ListItemText $typedText -ResultType 'ParameterValue' -ToolTip $optionInfo.Description)
             }
 
+            # The <placeholder> is menu text only. Accepting it keeps an attached prefix as typed
+            # (-P stays -P) and fills a separate slot with an empty quoted string to edit.
             $placeholder = if ([string]$optionInfo.Display -match '[ =](?<word>[a-z]+)$') { '<' + $matches['word'] + '>' } else { '<value>' }
-            return @(New-ZipCompletionResult -CompletionText ($CompletionPrefix + $placeholder) -ListItemText $placeholder -ResultType 'ParameterValue' -ToolTip $optionInfo.Description)
+            $insertText = if ($CompletionPrefix) { $CompletionPrefix } else { "''" }
+            return @(New-ZipCompletionResult -CompletionText $insertText -ListItemText $placeholder -ResultType 'ParameterValue' -ToolTip $optionInfo.Description)
         }
     }
 
@@ -1220,10 +1337,13 @@ function Complete-Zip {
 
     # The word as typed, read from the AST: the engine hands a quoted word over re-rendered
     # ("tick``x" arrives as "tick`x", 'it''s as 'it's'), which would lose escapes.
+    # The whole element (echoText) is what a nonlocal path echo hands back unchanged.
     $currentWord = ''
+    $echoText = ''
     foreach ($element in $commandAst.CommandElements | Select-Object -Skip 1) {
         if ($element.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $element.Extent.EndOffset) {
             $currentWord = $element.Extent.Text.Substring(0, $cursorPosition - $element.Extent.StartOffset)
+            $echoText = $element.Extent.Text
         }
     }
 
@@ -1235,9 +1355,24 @@ function Complete-Zip {
     $context = Get-ZipCompletionContext -Arguments $completedArguments
 
     if (-not $context.LiteralMode) {
+        # A value the previous option still requires comes first: in 'zip -Z -s' the -s is the
+        # compression method, not a new split-size option.
+        if ($null -ne $context.ExpectingValueOption) {
+            return @(Get-ZipValueCompletions -OptionKey $context.ExpectingValueOption -CurrentValue $typedValue -QuoteChar $typedQuote -EchoText $echoText)
+        }
+
         $inlineValueMatch = Get-ZipInlineValueMatch -Token $typedValue -TreatExactShortValueOptionAsInline $true
         if ($inlineValueMatch) {
-            $inlineCompletions = @(Get-ZipValueCompletions -OptionKey $inlineValueMatch.OptionKey -CurrentValue $inlineValueMatch.Value -CompletionPrefix $inlineValueMatch.Prefix -QuoteChar $typedQuote)
+            # A quote opened after the option ('--out="al') belongs to the value: decode it for
+            # the lookup, and quote the whole option-and-value word once, in that quote.
+            $inlineValue = $inlineValueMatch.Value
+            $inlineQuote = $typedQuote
+            if (-not $inlineQuote -and $inlineValue -match '^[''"\u2018-\u201E]') {
+                $inlineQuote = Get-ZipTypedQuote -Value $inlineValue
+                $inlineValue = ConvertFrom-ZipTypedWord -Value $inlineValue
+            }
+
+            $inlineCompletions = @(Get-ZipValueCompletions -OptionKey $inlineValueMatch.OptionKey -CurrentValue $inlineValue -CompletionPrefix $inlineValueMatch.Prefix -QuoteChar $inlineQuote -EchoText $echoText)
             $exactOptionTyped = [string]::IsNullOrEmpty($inlineValueMatch.Value) -and -not $inlineValueMatch.Prefix.EndsWith('=')
             if ($exactOptionTyped) {
                 # '-t' is one keystroke away from -tt, -T and -TT: offer the sibling options first,
@@ -1257,16 +1392,12 @@ function Complete-Zip {
             return $inlineCompletions
         }
 
-        if ($null -ne $context.ExpectingValueOption) {
-            return @(Get-ZipValueCompletions -OptionKey $context.ExpectingValueOption -CurrentValue $typedValue -QuoteChar $typedQuote)
-        }
-
         if ($null -ne $context.PatternListOption) {
             if (-not [string]::IsNullOrEmpty($currentWord) -and (Test-ZipLooksLikeOption -Token $currentWord)) {
                 return @(Get-ZipOptionCompletions -WordToComplete $currentWord)
             }
 
-            return @(Get-ZipPatternCompletions -CurrentValue $typedValue -QuoteChar $typedQuote)
+            return @(Get-ZipPatternCompletions -CurrentValue $typedValue -QuoteChar $typedQuote -EchoText $echoText)
         }
 
         if (-not [string]::IsNullOrEmpty($currentWord) -and (Test-ZipShouldCompleteOptions -Token $currentWord)) {
@@ -1278,11 +1409,11 @@ function Complete-Zip {
     $positionalCount = $context.Positionals.Count
 
     if ($positionalCount -eq 0) {
-        foreach ($result in @(Get-ZipArchivePathCompletions -InputPath $typedValue -QuoteChar $typedQuote)) {
+        foreach ($result in @(Get-ZipArchivePathCompletions -InputPath $typedValue -QuoteChar $typedQuote -EchoText $echoText)) {
             $results.Add($result)
         }
     } else {
-        foreach ($result in @(Get-ZipPathCompletions -InputPath $typedValue -Kind 'Any' -QuoteChar $typedQuote)) {
+        foreach ($result in @(Get-ZipPathCompletions -InputPath $typedValue -Kind 'Any' -QuoteChar $typedQuote -EchoText $echoText)) {
             $results.Add($result)
         }
     }

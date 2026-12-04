@@ -963,7 +963,7 @@ function Get-FsutilLiteralCompletions {
         [string]$DefaultToolTip = 'fsutil value'
     )
 
-    $cleanCurrent = Remove-FsutilOuterQuotes -Value $CurrentValue
+    $cleanCurrent = ConvertFrom-FsutilTypedWord -Value $CurrentValue
     foreach ($item in @($Items)) {
         $completionText = $null
         $listItemText = $null
@@ -988,7 +988,7 @@ function Get-FsutilLiteralCompletions {
             continue
         }
 
-        if ([string]::IsNullOrWhiteSpace($cleanCurrent) -or $completionText.StartsWith($cleanCurrent, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ([string]::IsNullOrWhiteSpace($cleanCurrent) -or $listItemText.StartsWith($cleanCurrent, [System.StringComparison]::OrdinalIgnoreCase)) {
             New-FsutilCompletionResult -CompletionText $completionText -ListItemText $listItemText -ResultType $resultType -ToolTip $toolTip
         }
     }
@@ -1152,11 +1152,8 @@ function Get-FsutilArgumentState {
             continue
         }
 
+        # An option's value belongs to the option and does not fill an operand slot.
         if ($state.PendingValueKind) {
-            $state.Positionals += [pscustomobject]@{
-                Kind  = $state.PendingValueKind
-                Value = $cleanToken
-            }
             $state.PendingValueKind = $null
             continue
         }
@@ -1467,9 +1464,15 @@ function Get-FsutilValueKindCompletions {
                 ) -DefaultToolTip 'Repair flags')
         }
         'RepairLogName' {
+            # The names start with '$': insert them quoted (in the typed quote) so they stay literal.
+            $quoteChar = if ($CurrentValue -match '^[''"\u2018-\u201E]') { $CurrentValue.Substring(0, 1) } else { '' }
             return @(Get-FsutilLiteralCompletions -CurrentValue $CurrentValue -Items @(
-                    @{ CompletionText = '$corrupt'; ToolTip = 'Corruption log' }
-                    @{ CompletionText = '$verify';  ToolTip = 'Verify log' }
+                    foreach ($log in @(
+                            @{ Name = '$corrupt'; ToolTip = 'Corruption log' }
+                            @{ Name = '$verify';  ToolTip = 'Verify log' }
+                        )) {
+                        [pscustomobject]@{ CompletionText = ConvertTo-FsutilQuotedValue -Value $log.Name -QuoteChar $quoteChar; ListItemText = $log.Name; ToolTip = $log.ToolTip }
+                    }
                 ) -DefaultToolTip 'Repair log name')
         }
         'WaitType' {

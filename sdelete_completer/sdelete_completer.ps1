@@ -141,7 +141,8 @@ function Get-SDeleteTokenState {
         [void]$builder.Append($character)
     }
 
-    $hasTrailingSpace = $prefix -match '\s$'
+    # Whitespace inside a still-open quote is part of the current word, not a boundary.
+    $hasTrailingSpace = $quoteChar -eq [char]0 -and $prefix -match '\s$'
     if ($builder.Length -gt 0) {
         $tokens.Add($builder.ToString())
     }
@@ -267,8 +268,9 @@ function Get-SDeleteDeletePathCompletions {
 
     foreach ($item in ($items | Sort-Object -Property @{ Expression = 'PSIsContainer'; Descending = $true }, Name)) {
         $pathText = $directoryText + $item.Name
-        if (-not $directoryText -and $pathText -match '^[-\u2013-\u2015]') {
-            # A bare word starting with a dash parses as a parameter; anchor it to the current directory.
+        if (-not $directoryText -and ($pathText -match '^[-\u2013-\u2015]' -or $pathText -match '^[A-Za-z]$')) {
+            # A bare word starting with a dash parses as a parameter, and SDelete reads a bare
+            # letter as a disk; anchor both to the current directory.
             $pathText = '.' + [System.IO.Path]::DirectorySeparatorChar + $pathText
         }
 
@@ -330,18 +332,15 @@ function Get-SDeleteFreeSpaceTargetCompletions {
         }
     }
 
-    foreach ($diskNumber in @('0', '1', '2')) {
-        if ($diskNumber.StartsWith($cleanCurrent, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $results.Add((New-SDeleteCompletionResult -CompletionText $diskNumber -ListItemText $diskNumber -ResultType 'ParameterValue' -ToolTip 'Sample physical disk number target.'))
-        }
-    }
-
-    if ([string]::IsNullOrWhiteSpace($cleanCurrent) -or '<drive:>'.StartsWith($cleanCurrent, [System.StringComparison]::OrdinalIgnoreCase)) {
-        $results.Add((New-SDeleteCompletionResult -CompletionText '<drive:>' -ListItemText '<drive:>' -ResultType 'ParameterValue' -ToolTip 'Drive letter target for -c or -z mode.'))
-    }
-
-    if ([string]::IsNullOrWhiteSpace($cleanCurrent) -or '<physical-disk-number>'.StartsWith($cleanCurrent, [System.StringComparison]::OrdinalIgnoreCase)) {
-        $results.Add((New-SDeleteCompletionResult -CompletionText '<physical-disk-number>' -ListItemText '<physical-disk-number>' -ResultType 'ParameterValue' -ToolTip 'Physical disk number target for -c or -z mode.'))
+    # A physical disk number is never guessed for a destructive command: the hints below are
+    # menu labels that keep the typed text (an open quote included), or insert one space when
+    # nothing is typed, and a typed target is kept as typed.
+    if ([string]::IsNullOrWhiteSpace($cleanCurrent)) {
+        $labelText = if ([string]::IsNullOrEmpty($CurrentWord)) { ' ' } else { $CurrentWord }
+        $results.Add((New-SDeleteCompletionResult -CompletionText $labelText -ListItemText '<drive:>' -ResultType 'ParameterValue' -ToolTip 'Drive letter target for -c or -z mode.'))
+        $results.Add((New-SDeleteCompletionResult -CompletionText $labelText -ListItemText '<physical-disk-number>' -ResultType 'ParameterValue' -ToolTip 'Physical disk number target for -c or -z mode; type the disk number.'))
+    } elseif ($results.Count -eq 0) {
+        $results.Add((New-SDeleteCompletionResult -CompletionText $CurrentWord -ListItemText $CurrentWord -ResultType 'ParameterValue' -ToolTip 'Drive letter or physical disk number target for -c or -z mode.'))
     }
 
     @($results.ToArray())
@@ -409,14 +408,17 @@ function Complete-SDelete {
         return @($results.ToArray())
     }
 
-    if (-not $state.UsedSwitches.ContainsKey('-f') -and (ConvertFrom-SDeleteTypedWord -Value $currentWord) -match '^[A-Za-z]$') {
+    $pathResults = @(Get-SDeleteDeletePathCompletions -InputPath $currentWord)
+    foreach ($item in $pathResults) {
+        $results.Add($item)
+    }
+
+    # A bare letter that names no local file keeps the typed text and carries the warning;
+    # a verified file is offered anchored (.\A) instead.
+    if ($pathResults.Count -eq 0 -and -not $state.UsedSwitches.ContainsKey('-f') -and (ConvertFrom-SDeleteTypedWord -Value $currentWord) -match '^[A-Za-z]$') {
         foreach ($item in @(Get-SDeleteAmbiguousLetterResults -CurrentWord $currentWord)) {
             $results.Add($item)
         }
-    }
-
-    foreach ($item in @(Get-SDeleteDeletePathCompletions -InputPath $currentWord)) {
-        $results.Add($item)
     }
 
     @($results.ToArray())

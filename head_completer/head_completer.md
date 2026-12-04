@@ -64,11 +64,14 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped. The typed directory part (including a leading `.\` or `./`) is kept exactly as typed, and a name starting with a dash (`-`, U+2013-U+2015) is offered as `.\-name` so PowerShell does not read it as a parameter.
 - The current word is the PowerShell parser's command element under the cursor, cut at the cursor, so completion works when the command is not the first statement on the line and an unterminated quote with a space (`head "my f`) stays one word.
 - Path completions keep the quote character the user typed. PowerShell reads `'` and the typographic quotes U+2018-U+201B as single quotes and `"` and U+201C-U+201E as double quotes, so a typed word that opens with any of them is read by the PowerShell tokenizer. Inside single quotes every single-quote character, typographic ones included, is doubled; inside double quotes `` ` ``, `"`, `$` and U+201C-U+201E are backtick-escaped. Unquoted names are single-quoted when they contain whitespace, an argument-mode metacharacter (`{ } ( ) ; , | & < > ' " `` ` `` $ @ #`) or a typographic quote.
-- The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
+- Only a local file system directory is enumerated: a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server`, `//server/share` or `/\server\share`), a mapped network drive or another provider is echoed back as typed, so neither the completer nor PowerShell's own file completion touches it. The echo is the whole word, text right of the cursor included, because PowerShell replaces all of it.
+- Help is read only from an installed `head` application, so a `head.ps1` script, function or alias of that name is never run on Tab. The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Option values
 
-- `-c`, `--bytes`, `-n`, `--lines`: `<num>`, `-<num>` while the value is empty.
+- `-c`, `--bytes`, `-n`, `--lines`: listed as `<num>` and `-<num>` while the value is empty; accepting them inserts the editable counts `10` and `-10`.
+- The option waiting for a value is read from the arguments that end before the cursor, so `head -n 1^ later` keeps the numeric ladder.
+- A committed `--` (not itself the value of `-n` or `-c`) ends option parsing: later words complete only as files, and a dash-leading file is offered as `.\-name`.
 - Once a number is typed (`head -n 1`, `head -n -1`, `head --bytes=1`), the typed number is kept and a short ladder follows (`1`, `10`, `100`). For `-c`/`--bytes` the multiplier suffixes head accepts are offered too (`b`, `K`, `KiB`, `kB`, `M`, `MiB`, `MB`, `G`, `GiB`, `GB`); for `-n`/`--lines` they appear once a suffix letter is typed (`head -n 3M`).
 - The value may be glued to the short option, as head accepts it: `head -n5` and `head -c1K` complete the value and keep the `-n`/`-c` prefix.
 

@@ -12,7 +12,7 @@ The completer covers:
 - operand completion for file or path-like arguments
 - a simple import-safe registration shape that can be loaded directly in PowerShell
 
-Representative options include (parsed from the installed build's `--help`):
+Representative options include (parsed from the installed build's `--help`; `--format` is accepted by that build but not listed there):
 
 - `-G`
 - `-A`
@@ -47,7 +47,9 @@ Representative options include (parsed from the installed build's `--help`):
 - `-t`
 - `--typeset-mode`
 - `--width`
+- `-h`
 - `--help`
+- `-V`
 - `--version`
 
 ## Registration and command names
@@ -80,12 +82,14 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 
 ## How completion works
 
-- Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
+- Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list holding the options listed above is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
-- Value-bearing options complete their documented values in the separate form (`--opt value`), the attached form (`--opt=value`) and for a partially typed value. Path-valued options use the script's own path completion. See the table below.
+- Value-bearing options complete their documented values in the separate form (`--opt value`), the attached form (`--opt=value`) and for a partially typed value. Path-valued options use the script's own path completion. See the table below. The option that owns a value slot is the last argument ending before the word being completed, so later arguments do not change it (`ptx --width 80 tail` with the cursor inside `80` still offers widths).
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
-- The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
+- Only a local file system directory is enumerated: a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server`, `//server/share` or `/\server\share`), a mapped network drive or another provider is echoed back as typed, so neither the completer nor PowerShell's own file completion touches it. The echo is the whole word, text right of the cursor included, because PowerShell replaces all of it.
+- A `<placeholder>` value is inserted as a quoted literal to edit (`'<regexp>'`, or in the quote you typed), never as bare `<` redirection; the menu still shows it unquoted.
+- Help is read only from an installed `ptx` application, so a `ptx.ps1` script, function or alias of that name is never run on Tab. The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Option values
 

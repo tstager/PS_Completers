@@ -9,10 +9,10 @@ function Get-NumfmtCompletionOptions {
         return $cache.Value
     }
 
-    $fallbackOptions = @('--debug', '--field', '--format', '--from', '--to', '--invalid', '--suffix', '--round', '--padding', '--grouping', '--header', '--zero-terminated', '--help', '--version', '-d', '-f', '-i', '-o', '-p', '-s', '-z')
+    $fallbackOptions = @('--debug', '--delimiter', '--field', '--format', '--from', '--from-unit', '--to', '--to-unit', '--invalid', '--suffix', '--round', '--padding', '--grouping', '--header', '--unit-separator', '--zero-terminated', '--help', '--version', '-d', '-h', '-V', '-z')
     $commandCandidates = @('numfmt.exe', 'numfmt')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction SilentlyContinue
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -131,6 +131,21 @@ function Get-NumfmtCurrentToken {
     $Fallback
 }
 
+function ConvertFrom-NumfmtTypedWord {
+    # The value numfmt receives for a settled token: a quoted token is read by the PowerShell
+    # tokenizer, which drops the quotes and undoes that quote style's escapes without evaluating.
+    param([string]$Value)
+
+    if ($Value -notmatch '^[''"]') {
+        return $Value
+    }
+
+    $tokens = $null
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    $tokens[0].Value
+}
+
 function Resolve-NumfmtValueOption {
     param([string]$Token)
 
@@ -231,11 +246,35 @@ function Get-NumfmtValueTable {
     $table
 }
 
+function ConvertTo-NumfmtLiteral {
+    # Renders a value as one PowerShell literal argument: bare when safe and no quote was typed,
+    # otherwise in the typed quote (single by default), so ';', '|' and ',' are never syntax.
+    param(
+        [string]$Value,
+        [string]$QuoteChar = ''
+    )
+
+    if (-not $QuoteChar) {
+        if ($Value -and $Value -notmatch '[\s{}();,|&<>''"`$@#\u2018-\u201E]') {
+            return $Value
+        }
+
+        $QuoteChar = "'"
+    }
+
+    if ($QuoteChar -eq "'") {
+        return "'" + ($Value -replace '([''\u2018-\u201B])', '$1$1') + "'"
+    }
+
+    '"' + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + '"'
+}
+
 function Get-NumfmtValueCompletions {
     param(
         [string]$Option,
         [string]$Prefix,
-        [string]$Attached = ''
+        [string]$Attached = '',
+        [string]$WholeWord = ''
     )
 
     $table = Get-NumfmtValueTable
@@ -253,7 +292,7 @@ function Get-NumfmtValueCompletions {
         }
     }
 
-    @(
+    $results = @(
         foreach ($entry in $table[$Option]) {
             if (-not $entry.Text.StartsWith($Prefix, [System.StringComparison]::Ordinal)) {
                 continue
@@ -262,19 +301,27 @@ function Get-NumfmtValueCompletions {
             $display = if ($entry.ContainsKey('Display')) { $entry.Display } else { $entry.Text }
             $completion = if ($entry.ContainsKey('Quoted')) {
                 $entry.Quoted
-            } elseif ($quote) {
-                $quote + $entry.Text + $quote
             } else {
-                $entry.Text
+                ConvertTo-NumfmtLiteral -Value $entry.Text -QuoteChar $quote
             }
 
             New-NumfmtCompletionResult -CompletionText ($Attached + $completion) -ListItemText $display -ResultType 'ParameterValue' -ToolTip $entry.Tip
         }
     )
+
+    # The slot is owned even when no sample matches: keep the typed word instead of falling to file names.
+    if ($results.Count -eq 0 -and $WholeWord) {
+        return @(New-NumfmtCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip "Value for $Option.")
+    }
+
+    $results
 }
 
 function Complete-NumfmtOperand {
-    param([string]$Prefix)
+    param(
+        [string]$Prefix,
+        [string]$WholeWord
+    )
 
     # 'numfmt [OPTION]... [NUMBER]...' reads numbers, never files; describe the slot with
     # number-shaped placeholders instead of filesystem paths.
@@ -286,13 +333,20 @@ function Complete-NumfmtOperand {
         @{ Text = '<number>'; Tip = 'Number to reformat; standard input is read when none is given.' }
     )
 
-    @(
+    $results = @(
         foreach ($entry in $numbers) {
             if ($entry.Text.StartsWith($Prefix, [System.StringComparison]::Ordinal)) {
-                New-NumfmtCompletionResult -CompletionText $entry.Text -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                New-NumfmtCompletionResult -CompletionText (ConvertTo-NumfmtLiteral -Value $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
+
+    # A typed number that matches no sample stays as typed instead of falling to file names.
+    if ($results.Count -eq 0 -and $WholeWord) {
+        return @(New-NumfmtCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Number to reformat.')
+    }
+
+    $results
 }
 
 function Get-NumfmtOptionDescription {
@@ -328,10 +382,33 @@ function Complete-Numfmt {
         $lineTokens | Select-Object -First ([Math]::Max(0, $lineTokens.Count - 1))
     })
 
+    # The whole word under the cursor, so an operand miss can be kept exactly as typed.
+    $wholeWord = ''
+    foreach ($element in ($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $element.Extent.EndOffset) {
+            $wholeWord = $element.Extent.Text
+        }
+    }
+
+    # A '--' that is not the separate value of an option ends option parsing.
+    $valueTable = Get-NumfmtValueTable
+    $pendingValue = $false
+    foreach ($rawToken in $tokensBeforeCurrent) {
+        $token = ConvertFrom-NumfmtTypedWord -Value $rawToken
+        if ($pendingValue) {
+            $pendingValue = $false
+        } elseif ($token -ceq '--') {
+            return Complete-NumfmtOperand -Prefix $currentWord -WholeWord $wholeWord
+        } else {
+            $tokenOption = Resolve-NumfmtValueOption -Token $token
+            $pendingValue = $tokenOption -cne '--header' -and ($token -ceq $tokenOption -or $token -ceq '-d') -and $valueTable.ContainsKey($tokenOption)
+        }
+    }
+
     # Attached form: '--to=s', '--header=' (the only spelling --header takes a value in).
     if ($currentWord -match '^(?<option>--[A-Za-z][A-Za-z0-9-]*|-d)=(?<value>.*)$') {
         $option = Resolve-NumfmtValueOption -Token $Matches['option']
-        return Get-NumfmtValueCompletions -Option $option -Prefix $Matches['value'] -Attached ($Matches['option'] + '=')
+        return Get-NumfmtValueCompletions -Option $option -Prefix $Matches['value'] -Attached ($Matches['option'] + '=') -WholeWord $wholeWord
     }
 
     # Separate form: the previous token is a value-taking option ('--from a' -> auto).
@@ -339,7 +416,7 @@ function Complete-Numfmt {
         $previous = $tokensBeforeCurrent[-1]
         $option = Resolve-NumfmtValueOption -Token $previous
         if ($option -cne '--header' -and ($previous -ceq $option -or $previous -ceq '-d') -and (Get-NumfmtValueTable).ContainsKey($option)) {
-            return Get-NumfmtValueCompletions -Option $option -Prefix $currentWord
+            return Get-NumfmtValueCompletions -Option $option -Prefix $currentWord -WholeWord $wholeWord
         }
     }
 
@@ -353,7 +430,7 @@ function Complete-Numfmt {
         )
     }
 
-    Complete-NumfmtOperand -Prefix $currentWord
+    Complete-NumfmtOperand -Prefix $currentWord -WholeWord $wholeWord
 }
 
 Register-ArgumentCompleter -Native -CommandName 'numfmt', 'numfmt.exe' -ScriptBlock {

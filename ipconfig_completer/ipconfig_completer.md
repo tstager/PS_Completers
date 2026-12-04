@@ -72,10 +72,10 @@ The cache keeps completion responsive while avoiding repeated discovery on every
 ### Command-line context detection
 The registered completer scriptblock:
 - collects the tokens from `$commandAst.CommandElements` that end before the cursor, so a cursor inside an earlier token completes that token
-- reconstructs the current token from the command line up to the cursor (including an unterminated quoted adapter name)
+- takes the current token from the command element under the cursor, cut at the cursor, so an unterminated quoted adapter name of either quote style (`"West De`, `'West De`) stays one word
 - identifies the most recent switch before the current token
 - switches into adapter-value completion for the adapter-taking forms
-- offers a `<class-id>` placeholder for the free-form class ID position after an adapter has been supplied
+- offers a `<class-id>` placeholder for the free-form class ID position after an adapter has been supplied, inserted as a quoted literal to edit (`'<class-id>'`) so `<` is never read as redirection
 
 ## Key completion behaviors / supported values
 ### Switch completion
@@ -101,9 +101,10 @@ The following switches trigger adapter completion:
 - `/setclassid6`
 
 Adapter names are:
-- matched case-insensitively by prefix
-- quoted when needed for names with spaces
+- matched case-insensitively by prefix against the typed word's value: the PowerShell tokenizer drops either quote style (typographic quotes included) and undoes `''` doubling and backtick escapes, without evaluating anything, so `'W*` is the pattern `W*`
+- inserted as one literal argument in the quote style you typed: single-quoted with `'` doubled, or double-quoted with `` ` ``, `$` and `"` escaped; with no quote typed, single-quoted only when the name contains whitespace or a PowerShell metacharacter (`West;Lab` becomes `'West;Lab'`, `West $Desk` becomes `'West $Desk'`); the menu shows the raw name
 - returned from the short-lived cache
+- never replaced by file names: a typed prefix that matches no adapter is echoed unchanged
 
 Examples:
 

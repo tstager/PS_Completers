@@ -168,10 +168,11 @@ function Resolve-CopilotExecutablePath {
     $script:CopilotCompletionCache.ExecutablePathProbed = $true
     $script:CopilotCompletionCache.ExecutablePath = $null
 
+    # Only an application is started: a copilot.ps1, function or alias of that name never runs on Tab.
     foreach ($commandName in @('copilot.exe', 'copilot')) {
-        $command = Get-Command -Name $commandName -ErrorAction Ignore | Select-Object -First 1
+        $command = Get-Command -Name $commandName -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($command) {
-            $script:CopilotCompletionCache.ExecutablePath = if ($command.Source) { $command.Source } else { $command.Name }
+            $script:CopilotCompletionCache.ExecutablePath = $command.Source
             break
         }
     }
@@ -745,8 +746,14 @@ function Resolve-CopilotCommandName {
         }
     }
 
-    if ($spec.ContainsKey('Aliases') -and $spec.Aliases.ContainsKey($Token)) {
-        return $spec.Aliases[$Token]
+    # Alias tables are hashtable literals, which match keys case-insensitively; compare
+    # ordinally, as for canonical names, because copilot's command names are case-sensitive.
+    if ($spec.ContainsKey('Aliases')) {
+        foreach ($alias in $spec.Aliases.Keys) {
+            if ($alias.Equals($Token, [System.StringComparison]::Ordinal)) {
+                return $spec.Aliases[$alias]
+            }
+        }
     }
 
     $null
@@ -803,8 +810,47 @@ function Test-CopilotLooksLikePath {
     $cleanToken.StartsWith('.') -or
     $cleanToken.StartsWith('~') -or
     $cleanToken.StartsWith('\') -or
+    $cleanToken.StartsWith('/') -or
     $cleanToken.Contains('\') -or
     $cleanToken -match '^[A-Za-z]:'
+}
+
+function Test-CopilotLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+        if ($provider.Name -ne 'FileSystem') {
+            return $false
+        }
+
+        # A drive-less rooted path ('FileSystem::\dir') names the current location's root.
+        $fullPath = [System.IO.Path]::GetFullPath($resolved, $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath)
+        $root = [System.IO.Path]::GetPathRoot($fullPath)
+        if ($fullPath -match '^[\\/]{2}' -or [string]::IsNullOrEmpty($root)) {
+            return $false
+        }
+
+        [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+    } catch {
+        # An unknown drive, provider or root is an expected miss while completing, not a fault
+        # to leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        $false
+    }
 }
 
 function Get-CopilotPathCompletions {
@@ -844,6 +890,18 @@ function Get-CopilotPathCompletions {
         }
 
         $leaf = [System.IO.Path]::GetFileName($cleanInput)
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location. The typed word is tested
+    # too: the parent of '\\host' or '\\host\share' is empty and would otherwise become '.'.
+    $typedLocation = if ([string]::IsNullOrWhiteSpace($cleanInput)) { '.' } else { $cleanInput }
+    if (-not (Test-CopilotLocalDirectory -Path $typedLocation) -or -not (Test-CopilotLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return New-CopilotCompletionResult -CompletionText ($Prefix + $InputPath) -ListItemText $InputPath -ToolTip $InputPath
     }
 
     $items = @(Get-ChildItem -LiteralPath $parent -ErrorAction Ignore |
@@ -891,10 +949,11 @@ function New-CopilotLiteralValueResults {
     )
 
     # $CurrentValue is the raw typed value; the '--option=' prefix is applied here so the
-    # emptiness test still sees an empty value in the attached form.
+    # emptiness test still sees an empty value in the attached form. A placeholder is shown as
+    # typed but inserted as one quoted literal, so '<key>' or 'shell(git:*)' is never syntax.
     if ([string]::IsNullOrWhiteSpace($CurrentValue)) {
         return @(
-            New-CopilotCompletionResult -CompletionText ($Prefix + $Placeholder) -ToolTip $ToolTip -ListItemText $Placeholder
+            New-CopilotCompletionResult -CompletionText ($Prefix + (ConvertTo-CopilotQuotedValue -Value $Placeholder)) -ToolTip $ToolTip -ListItemText $Placeholder
         )
     }
 
@@ -1033,7 +1092,7 @@ function Get-CopilotValueCandidates {
             return $models |
                 Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($typedValue) + '*') } |
                 ForEach-Object {
-                    New-CopilotCompletionResult -CompletionText ($Prefix + $_) -ToolTip 'Model name (auto lets Copilot pick; others discovered from `copilot help config`).' -ListItemText $_
+                    New-CopilotCompletionResult -CompletionText ($Prefix + (ConvertTo-CopilotQuotedValue -Value $_)) -ToolTip 'Model name (auto lets Copilot pick; others discovered from `copilot help config`).' -ListItemText $_
                 }
         }
         'ReasoningEffort' {
@@ -1107,13 +1166,13 @@ function Get-CopilotValueCandidates {
             return New-CopilotLiteralValueResults -CurrentValue $typedWord -Prefix $Prefix -Placeholder ('<skill-name-or-path>') -ToolTip 'Skill name, SKILL.md path, URL, or skill directory.'
         }
         'SessionName' {
-            return New-CopilotLiteralValueResults -CurrentValue $typedWord -Prefix $Prefix -Placeholder ('"<session name>"') -ToolTip 'Display name for the new session.'
+            return New-CopilotLiteralValueResults -CurrentValue $typedWord -Prefix $Prefix -Placeholder ('<session name>') -ToolTip 'Display name for the new session.'
         }
         'EnvAssignment' {
             return New-CopilotLiteralValueResults -CurrentValue $typedWord -Prefix $Prefix -Placeholder ('KEY=VALUE') -ToolTip 'Environment variable assignment.'
         }
         'HttpHeader' {
-            return New-CopilotLiteralValueResults -CurrentValue $typedWord -Prefix $Prefix -Placeholder ('"Name: value"') -ToolTip 'HTTP header for remote servers.'
+            return New-CopilotLiteralValueResults -CurrentValue $typedWord -Prefix $Prefix -Placeholder ('Name: value') -ToolTip 'HTTP header for remote servers.'
         }
         'SharePath' {
             $results = New-Object System.Collections.Generic.List[object]
@@ -1121,8 +1180,10 @@ function Get-CopilotValueCandidates {
                 [void]$results.Add($result)
             }
 
+            # The default name pattern is shown; a concrete, editable file name is inserted.
             if ($results.Count -eq 0 -or [string]::IsNullOrWhiteSpace($typedValue)) {
-                [void]$results.Add((New-CopilotCompletionResult -CompletionText ($Prefix + '.\copilot-session-<id>.md') -ToolTip 'Default markdown share path pattern.' -ListItemText '.\copilot-session-<id>.md'))
+                $separator = [System.IO.Path]::DirectorySeparatorChar
+                [void]$results.Add((New-CopilotCompletionResult -CompletionText ($Prefix + '.' + $separator + 'copilot-session.md') -ToolTip 'Default markdown share path pattern.' -ListItemText ('.' + $separator + 'copilot-session-<id>.md')))
             }
 
             return @($results.ToArray())
@@ -1133,8 +1194,9 @@ function Get-CopilotValueCandidates {
             }
 
             $results = New-Object System.Collections.Generic.List[object]
+            # A bare '@' does not parse; the quoted '@.\' starts an @file path that Tab then completes.
             if ([string]::IsNullOrWhiteSpace($typedValue) -or '@' -like ([System.Management.Automation.WildcardPattern]::Escape($typedValue) + '*')) {
-                [void]$results.Add((New-CopilotCompletionResult -CompletionText ($Prefix + '@') -ToolTip 'Prefix a file path with @ to load JSON from disk.'))
+                [void]$results.Add((New-CopilotCompletionResult -CompletionText ($Prefix + "'@." + [System.IO.Path]::DirectorySeparatorChar + "'") -ListItemText '@file' -ToolTip 'Prefix a file path with @ to load JSON from disk.'))
             }
 
             foreach ($result in @(New-CopilotLiteralValueResults -CurrentValue $typedWord -Prefix $Prefix -Placeholder '<json-or-@file>' -ToolTip 'Inline JSON string or @file path.')) {
@@ -1178,7 +1240,7 @@ function Get-CopilotValueCandidates {
                 New-CopilotCompletionResult -CompletionText ($Prefix + 'owner/repo') -ToolTip 'Install directly from a GitHub repository.'
                 New-CopilotCompletionResult -CompletionText ($Prefix + 'owner/repo:path/to/plugin') -ToolTip 'Install from a repository subdirectory.'
                 New-CopilotCompletionResult -CompletionText ($Prefix + 'https://example.com/plugin.git') -ToolTip 'Install from a git URL.'
-            ) | Where-Object { $_.CompletionText -like "$Prefix$typedValue*" }
+            ) | Where-Object { $_.CompletionText.StartsWith($Prefix + $typedValue, [System.StringComparison]::OrdinalIgnoreCase) }
         }
         'MarketplaceSource' {
             if (Test-CopilotLooksLikePath -Token $typedValue) {
@@ -1189,13 +1251,13 @@ function Get-CopilotValueCandidates {
                 New-CopilotCompletionResult -CompletionText ($Prefix + 'owner/repo') -ToolTip 'Add a marketplace from a GitHub repository.'
                 New-CopilotCompletionResult -CompletionText ($Prefix + 'https://example.com/marketplace.git') -ToolTip 'Add a marketplace from a URL.'
                 New-CopilotCompletionResult -CompletionText ($Prefix + '.\path\to\marketplace') -ToolTip 'Add a marketplace from a local path.'
-            ) | Where-Object { $_.CompletionText -like "$Prefix$typedValue*" }
+            ) | Where-Object { $_.CompletionText.StartsWith($Prefix + $typedValue, [System.StringComparison]::OrdinalIgnoreCase) }
         }
         'Host' {
             $results = @(
                 New-CopilotCompletionResult -CompletionText ($Prefix + 'https://github.com') -ToolTip 'Default GitHub host.'
                 New-CopilotCompletionResult -CompletionText ($Prefix + 'https://example.ghe.com') -ToolTip 'Example GitHub Enterprise Cloud data residency host.'
-            ) | Where-Object { $_.CompletionText -like "$Prefix$typedValue*" }
+            ) | Where-Object { $_.CompletionText.StartsWith($Prefix + $typedValue, [System.StringComparison]::OrdinalIgnoreCase) }
 
             if (@($results).Count -gt 0) {
                 return $results
@@ -1210,7 +1272,7 @@ function Get-CopilotValueCandidates {
             return New-CopilotLiteralValueResults -CurrentValue $typedWord -Prefix $Prefix -Placeholder ('<agent>') -ToolTip 'Custom agent name.'
         }
         'PromptText' {
-            return New-CopilotLiteralValueResults -CurrentValue $typedWord -Prefix $Prefix -Placeholder ('"<prompt>"') -ToolTip 'Prompt text.'
+            return New-CopilotLiteralValueResults -CurrentValue $typedWord -Prefix $Prefix -Placeholder ('<prompt>') -ToolTip 'Prompt text.'
         }
         'ToolPattern' {
             return New-CopilotLiteralValueResults -CurrentValue $typedWord -Prefix $Prefix -Placeholder ('shell(git:*)') -ToolTip 'Tool name or permission pattern.'
@@ -1459,8 +1521,34 @@ function Get-CopilotSuggestions {
     }
 }
 
+function Get-CopilotUncEchoResult {
+    # PowerShell's own file completion runs on any word no slot answers, and on a UNC word it
+    # would contact the host. Such a word (bare, quoted, provider-qualified or after '--opt=') is
+    # echoed exactly as typed instead.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            if ($extent.Text -match '^(?:--?[^=]+=)?[''"\u2018-\u201E]?(?:(?:Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+                New-CopilotCompletionResult -CompletionText $extent.Text -ToolTip $extent.Text -ListItemText $extent.Text
+            }
+
+            return
+        }
+    }
+}
+
 Register-ArgumentCompleter -Native -CommandName @('copilot', 'copilot.exe') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
-    Get-CopilotSuggestions -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition
+    $results = @(Get-CopilotSuggestions -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition)
+    if ($results.Count -gt 0) {
+        return $results
+    }
+
+    Get-CopilotUncEchoResult -CommandAst $commandAst -CursorPosition $cursorPosition
 }

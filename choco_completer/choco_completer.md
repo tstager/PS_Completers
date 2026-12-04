@@ -43,7 +43,10 @@ Chocolatey's live help, including:
 - `template`, `templates`: `list`, `info`
 
 Global and per-command options are parsed from the installed command. Both
-single-dash, double-dash, and slash forms are accepted. Separate
+single-dash, double-dash, and slash forms are accepted, and option names are
+offered in the style you typed: `--sour` offers `--source`, `/sour` offers
+`/source`, and `-sour` offers `-source` (a single dash followed by one
+character still matches the short names, such as `-s`). Separate
 (`/source <value>`) and attached (`/source=<value>`) value forms are completed,
 with the option prefix retained. File-system values with spaces or PowerShell
 metacharacters are quoted as one argument.
@@ -52,8 +55,9 @@ metacharacters are quoted as one argument.
 
 The completer uses bounded, short-lived caches for read-only local commands:
 
-- `choco list --local-only --limit-output --no-color` for package names and
-  locally installed versions
+- `choco list --limit-output --no-color` for package names and locally
+  installed versions (in Chocolatey 2.x `list` reads only local packages, so the
+  obsolete `--local-only` switch is not passed)
 - `choco source list --limit-output --no-color` for configured source names
   and locations
 - `choco feature list --limit-output --no-color` for feature names

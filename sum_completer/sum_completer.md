@@ -52,9 +52,10 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 
 - Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
-- Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
+- Operand slots use filesystem path completion, with wildcard characters in the typed text escaped. Only a local file system directory is enumerated: a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server/share` or `/\server\share`), a mapped network drive or another provider is echoed back as typed, so neither the completer nor PowerShell's own file completion touches it.
+- After a standalone `--`, every word is an operand: `sum -- --h` completes the file `.\--help.txt`, not the `--help` option.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
-- The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
+- Help is read only from the resolved `sum` application, with standard input closed, a 3-second deadline and a 256 KB output cap; a tool that hangs, floods or fails leaves the static fallback in place for 60 seconds, after which help is asked again; a successful parse is kept for the session. The cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Representative validation scenarios
 

@@ -42,7 +42,7 @@ function Resolve-RuCommandName {
         return $script:RuCompletionCatalog.CommandName
     }
 
-    $command = Get-Command -Name ru.exe, ru -ErrorAction SilentlyContinue | Select-Object -First 1
+    $command = Get-Command -Name ru.exe, ru -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($command) {
         $script:RuCompletionCatalog.CommandName = if ($command.Source) { $command.Source } else { $command.Name }
     }
@@ -596,8 +596,13 @@ function Complete-Ru {
         'HiveFile' { return @(Get-RuFileCompletions -InputPath $currentWord) }
     }
 
-    if (-not [string]::IsNullOrEmpty($currentWord) -and $currentWord.StartsWith('-')) {
-        return @(Get-RuSwitchCompletions -CurrentWord $currentWord -State $state)
+    # Switches are dash-led, and help is spelled /?. A '/'-led word that starts no switch
+    # falls through to the operand slot (a hive-relative path keeps the typed word).
+    if (-not [string]::IsNullOrEmpty($currentWord) -and ($currentWord.StartsWith('-') -or $currentWord.StartsWith('/'))) {
+        $switches = @(Get-RuSwitchCompletions -CurrentWord $currentWord -State $state)
+        if ($switches.Count -gt 0 -or $currentWord.StartsWith('-')) {
+            return $switches
+        }
     }
 
     $results = New-Object System.Collections.Generic.List[object]

@@ -12,39 +12,46 @@ function Get-ShufCompletionOptions {
     $fallbackOptions = @('-e', '--echo', '-i', '--input-range', '-n', '--head-count', '-o', '--output', '-r', '--repeat', '-z', '--zero-terminated', '--random-source', '--help', '--version')
     $commandCandidates = @('shuf.exe', 'shuf')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
 
+        # The status is reset first: a command that sets none (a script on PATH) must not leave
+        # it unset under StrictMode or carry a failure from the user's previous command.
         try {
-            $helpOutput = $null | & $command.Source --help 2>&1 | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' } | Out-String
+            $global:LASTEXITCODE = 0
+            $helpLines = @($null | & $command.Source --help 2>$null | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' })
         } catch {
             continue
         }
 
-        if ([string]::IsNullOrWhiteSpace($helpOutput)) {
+        # Only a successful run is trusted, and only its option declaration column is read: an
+        # indented line that starts with the option spellings, each of which may carry a value
+        # placeholder after one space ('  -n, --head-count <COUNT>   output ...', '-n COUNT').
+        # Diagnostics and prose that mention an option never become candidates.
+        if ($LASTEXITCODE -ne 0) {
             continue
         }
 
         $options = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $descriptions = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
-        foreach ($line in ([regex]::Split($helpOutput, '\r?\n'))) {
-            foreach ($match in [regex]::Matches($line, '(?<!\S)(--?[A-Za-z0-9][A-Za-z0-9-]*)(?=(\s|,|=|\[|$))')) {
-                $rawOption = $match.Groups[1].Value
-                $normalized = $rawOption.Trim()
-                if ($normalized.StartsWith('--')) {
-                    $normalized = $normalized -replace '\[.*$', ''
-                    $normalized = $normalized -replace '=.*$', ''
+        $spellingPattern = '--?[A-Za-z0-9][^\s,]*(?: (?:<[^<>\s]+>|\[[^\[\]\s]+\]|[A-Z][A-Z0-9_-]*))?'
+        foreach ($line in $helpLines) {
+            if ($line -cnotmatch ('^\s+(?<declaration>' + $spellingPattern + '(?:,\s*' + $spellingPattern + ')*)(?:\s{2,}(?<description>\S.*?))?\s*$')) {
+                continue
+            }
+
+            $description = $Matches['description']
+            foreach ($spelling in ($Matches['declaration'] -split ',\s*')) {
+                $option = $spelling -replace '[=\[\s].*$', ''
+                if ($option -notmatch '^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$') {
+                    continue
                 }
-                if ($normalized -match '^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$') {
-                    [void]$options.Add($normalized)
-                if (-not $descriptions.ContainsKey($normalized)) {
-                    $description = ($line -replace '^\s*(?:-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:[=\[]\S*)?[,\s]+)+', '').Trim()
-                    if ($description -and $description -ne $line.Trim()) {
-                        $descriptions[$normalized] = $description
-                    }
-                }
+
+                [void]$options.Add($option)
+                if ($description -and -not $descriptions.ContainsKey($option)) {
+                    $descriptions[$option] = $description
                 }
             }
         }
@@ -85,17 +92,23 @@ function New-ShufCompletionResult {
 }
 
 function ConvertFrom-ShufTypedWord {
-    # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
-    # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes.
+    # The value of a typed word. A word opened with a quote (ASCII or typographic), or a bare
+    # word with backtick escapes (a` b, `/`/host), is read by the PowerShell tokenizer, which
+    # drops the quotes and undoes the escapes without evaluating anything. A word that does not
+    # read as one string is kept as typed.
     param([string]$Value)
 
-    if ($Value -notmatch '^[''"\u2018-\u201E]') {
+    if ($Value -notmatch '^[''"\u2018-\u201E]' -and -not ($Value.Contains('`') -and $Value -notmatch '^[-\u2013-\u2015]')) {
         return $Value
     }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens[0] -isnot [System.Management.Automation.Language.StringToken]) {
+        return $Value
+    }
+
     $tokens[0].Value
 }
 
@@ -144,14 +157,61 @@ function Get-ShufCurrentToken {
     ''
 }
 
+function Test-ShufLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-ShufPathCompletions {
+    # InputPath is the word (or attached value) cut at the cursor; WholeWord is all of it, which
+    # the engine replaces.
     param(
         [string]$InputPath,
+        [string]$WholeWord,
         [switch]$Attached
     )
 
     $cleanInput = ConvertFrom-ShufTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
+
+    # A UNC path in any spelling (\\host, //host, /\host\share), a bare host included, gets the
+    # whole typed word back before the word is split, so neither this completer nor
+    # PowerShell's own file completion reaches the share.
+    if ($cleanInput -match '^[\\/]{2}') {
+        return New-ShufCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
+    }
 
     # The typed directory part (including its separator, e.g. .\ or ./) is kept exactly as typed.
     $typedDir = ''
@@ -162,6 +222,16 @@ function Get-ShufPathCompletions {
     }
 
     $parent = if ($typedDir) { $typedDir } else { '.' }
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-ShufLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($WholeWord)) {
+            return @()
+        }
+
+        return New-ShufCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
+    }
+
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
     }
@@ -189,43 +259,70 @@ function Get-ShufPathCompletions {
     }
 }
 
+function Get-ShufCommandState {
+    # Settled state from the elements that end before the cursor word: the option still waiting
+    # for its separate value, and whether a committed '--' ended option parsing. A '--' that is
+    # the pending option's value is that value, not the terminator.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $separateValueOptions = @('-i', '--input-range', '-n', '--head-count', '-o', '--output', '--random-source')
+    $pendingOption = $null
+    $terminated = $false
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($null -ne $pendingOption) {
+            $pendingOption = $null
+        } elseif ($terminated) {
+            continue
+        } elseif ($text -ceq '--') {
+            $terminated = $true
+        } elseif ($text -cin $separateValueOptions) {
+            $pendingOption = $text
+        }
+    }
+
+    [pscustomobject]@{ PendingOption = $pendingOption; Terminated = $terminated }
+}
+
 function Get-ShufOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
+        [string]$CurrentWord,
+        [string]$WholeWord,
+        [string]$WordToComplete,
+        [pscustomobject]$State
     )
 
     $option = $null
     $prefix = $CurrentWord
     $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+    if ($State.Terminated) {
+        return @()
+    } elseif ($null -ne $State.PendingOption) {
+        # A required value takes the next word even when it starts with a dash.
+        $option = $State.PendingOption
+    } elseif ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
         $option = $Matches['option']
         $prefix = $Matches['value']
         $attached = $option + '='
-    } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
     }
 
+    # Each value slot inserts an editable example; its metasyntax lives in the tooltip.
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
     $table['-i'] = @(
-        @{ Text = '<lo-hi>'; Tip = 'Numeric range, e.g. 1-100.' }
+        @{ Text = '1-10'; Tip = 'Numeric range LO-HI, e.g. 1-100.' }
     )
-    $table['--input-range'] = @(
-        @{ Text = '<lo-hi>'; Tip = 'Numeric range, e.g. 1-100.' }
-    )
+    $table['--input-range'] = $table['-i']
     $table['-n'] = @(
-        @{ Text = '<count>'; Tip = 'Maximum lines to output.' }
+        @{ Text = '10'; Tip = 'COUNT: maximum lines to output.' }
     )
-    $table['--head-count'] = @(
-        @{ Text = '<count>'; Tip = 'Maximum lines to output.' }
-    )
+    $table['--head-count'] = $table['-n']
     $table['-o'] = 'path'
     $table['--output'] = 'path'
     $table['--random-source'] = 'path'
@@ -236,20 +333,40 @@ function Get-ShufOptionValueCompletions {
     $spec = $table[$option]
     if ($spec -is [string] -and $spec -eq 'path') {
         return @(
-            foreach ($result in Get-ShufPathCompletions -InputPath $prefix -Attached:([bool]$attached)) {
-                New-ShufCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType 'ProviderItem' -ToolTip $result.ToolTip
+            foreach ($result in Get-ShufPathCompletions -InputPath $prefix -WholeWord $WholeWord.Substring($attached.Length) -Attached:([bool]$attached)) {
+                New-ShufCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip
             }
         )
     }
 
     $values = if ($spec -is [scriptblock]) { @(& $spec) } else { @($spec) }
-    @(
+    $results = @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
                 New-ShufCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
+
+    # A recognized value slot owns the word even when no example matches: the typed value
+    # (the whole span PowerShell replaces) is kept instead of falling through to file names.
+    # PowerShell hands over that span unquoted, so an attached value is quoted again in the
+    # quote the user typed and stays one argument.
+    if ($results.Count -eq 0 -and $WordToComplete) {
+        $echo = $WordToComplete
+        if ($attached) {
+            if (-not $WordToComplete.StartsWith($attached, [System.StringComparison]::Ordinal)) {
+                return @()
+            }
+
+            $typedQuote = if ($prefix -match '^[''"\u2018-\u201E]') { $prefix.Substring(0, 1) } else { '' }
+            $echo = $attached + (ConvertTo-ShufQuotedValue -Value $WordToComplete.Substring($attached.Length) -QuoteChar $typedQuote)
+        }
+
+        return @(New-ShufCompletionResult -CompletionText $echo -ListItemText $echo -ResultType 'ParameterValue' -ToolTip @($values)[0].Tip)
+    }
+
+    $results
 }
 
 function Get-ShufOptionDescription {
@@ -264,7 +381,6 @@ function Get-ShufOptionDescription {
 }
 
 function Complete-Shuf {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'wordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; wordToComplete spans past the cursor and unescapes quotes.')]
     param(
         [string]$wordToComplete,
         [System.Management.Automation.Language.CommandAst]$commandAst,
@@ -272,8 +388,12 @@ function Complete-Shuf {
     )
 
     $currentWord = Get-ShufCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    # The element under the cursor; an empty word has none.
+    $wholeElement = @($commandAst.CommandElements | Select-Object -Skip 1 | Where-Object { $_.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $_.Extent.EndOffset })[0]
+    $wholeWord = if ($null -ne $wholeElement) { $wholeElement.Extent.Text } else { '' }
+    $state = Get-ShufCommandState -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-ShufOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    $optionValues = @(Get-ShufOptionValueCompletions -CurrentWord $currentWord -WholeWord $wholeWord -WordToComplete $wordToComplete -State $state)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
@@ -282,7 +402,9 @@ function Complete-Shuf {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    # After a committed '--' every word is an operand, never an option; the word after a value
+    # option is that option's value.
+    if (-not $state.Terminated -and $null -eq $state.PendingOption -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-ShufCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
@@ -292,7 +414,7 @@ function Complete-Shuf {
         )
     }
 
-    Get-ShufPathCompletions -InputPath $currentWord
+    Get-ShufPathCompletions -InputPath $currentWord -WholeWord $wholeWord
 }
 
 Register-ArgumentCompleter -Native -CommandName 'shuf', 'shuf.exe' -ScriptBlock {

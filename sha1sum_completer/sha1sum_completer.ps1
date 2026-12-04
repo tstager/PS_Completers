@@ -12,7 +12,7 @@ function Get-Sha1sumCompletionOptions {
     $fallbackOptions = @('-b', '--binary', '-c', '--check', '-w', '--warn', '--status', '--quiet', '--strict', '--ignore-missing', '--tag', '-t', '--text', '-z', '--zero', '-h', '--help', '-V', '--version')
     $commandCandidates = @('sha1sum.exe', 'sha1sum')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -103,11 +103,19 @@ function Get-Sha1sumTypedQuote {
 function ConvertFrom-Sha1sumTypedWord {
     # The value of a typed word without its quotes and that quote style's escapes. The parser
     # undoes every doubled quote and backtick escape, typographic quotes included; an
-    # unterminated quote is closed first.
+    # unterminated quote is closed first. A bare word's backtick escapes (a` b, .`\x) are
+    # undone the same way; a bare word that is not one constant string is kept as typed.
     param([string]$Value)
 
     $quote = Get-Sha1sumTypedQuote -Value $Value
     if (-not $quote) {
+        if ($Value.Contains('`')) {
+            $command = [System.Management.Automation.Language.Parser]::ParseInput('sha1sum ' + $Value, [ref]$null, [ref]$null).Find({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)
+            if ($null -ne $command -and $command.CommandElements.Count -eq 2 -and $command.CommandElements[1] -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                return $command.CommandElements[1].Value
+            }
+        }
+
         return $Value
     }
 
@@ -175,11 +183,60 @@ function Get-Sha1sumCurrentToken {
     ''
 }
 
+function Test-Sha1sumLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-Sha1sumPathCompletions {
-    param([string]$InputPath)
+    # InputPath is the word cut at the cursor; WholeWord is the whole element, which the
+    # engine replaces.
+    param(
+        [string]$InputPath,
+        [string]$WholeWord
+    )
 
     $cleanInput = ConvertFrom-Sha1sumTypedWord -Value $InputPath
     $quoteChar = Get-Sha1sumTypedQuote -Value $InputPath
+
+    # A UNC path in any spelling (\\host, //host, /\host\share), a bare host included, gets the
+    # whole typed word back before the word is split, so neither this completer nor
+    # PowerShell's own file completion reaches the share.
+    if ($cleanInput -match '^[\\/]{2}') {
+        return New-Sha1sumCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
+    }
 
     # The typed directory part (separators and any .\ or ./ kept exactly as typed) is reused as
     # the candidate prefix, so completion never rewrites or drops typed text.
@@ -187,6 +244,16 @@ function Get-Sha1sumPathCompletions {
     $prefix = if ($Matches.ContainsKey('prefix')) { $Matches['prefix'] } else { '' }
     $leaf = $Matches['leaf']
     $parent = if ($prefix) { $prefix } else { '.' }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-Sha1sumLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($WholeWord)) {
+            return @()
+        }
+
+        return New-Sha1sumCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
         return @()
@@ -254,6 +321,29 @@ function Test-Sha1sumCheckMode {
     $false
 }
 
+function Test-Sha1sumTerminated {
+    # True when a committed '--' among the elements strictly left of the cursor word ended
+    # option parsing (sha1sum has no option that takes a value).
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        # Read by the value sha1sum receives: '--', "--" and `-- are the bare spelling.
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($text -ceq '--') {
+            return $true
+        }
+    }
+
+    $false
+}
+
 function Get-Sha1sumExcludedOptionSet {
     param([bool]$Checking)
 
@@ -285,7 +375,15 @@ function Complete-Sha1sumShortFlagCluster {
         }
     }
 
+    # A cluster that already mixes modes ('-bc', '-w' without verify mode) is invalid; offer
+    # nothing rather than extend it.
     $excluded = Get-Sha1sumExcludedOptionSet -Checking ($Checking -or 'c' -cin $usedLetters)
+    foreach ($letter in $usedLetters) {
+        if ($letter -cne 'c' -and ('-' + $letter) -cin $excluded) {
+            return @()
+        }
+    }
+
     @(
         foreach ($flag in $shortFlags) {
             $letter = $flag.Substring(1)
@@ -313,7 +411,8 @@ function Complete-Sha1sum {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    # After a committed '--' every word is a FILE operand, never an option.
+    if ($currentWord.StartsWith('-') -and -not (Test-Sha1sumTerminated -CommandAst $commandAst -CursorPosition $cursorPosition)) {
         $checking = Test-Sha1sumCheckMode -CommandAst $commandAst -CursorPosition $cursorPosition
         $excluded = Get-Sha1sumExcludedOptionSet -Checking $checking
         $optionMatches = @(
@@ -330,7 +429,8 @@ function Complete-Sha1sum {
         return Complete-Sha1sumShortFlagCluster -CurrentWord $currentWord -Checking $checking
     }
 
-    Get-Sha1sumPathCompletions -InputPath $currentWord
+    $wholeWord = @($commandAst.CommandElements | Where-Object { $_.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $_.Extent.EndOffset })[0].Extent.Text
+    Get-Sha1sumPathCompletions -InputPath $currentWord -WholeWord $wholeWord
 }
 
 Register-ArgumentCompleter -Native -CommandName 'sha1sum', 'sha1sum.exe' -ScriptBlock {

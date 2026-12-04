@@ -12,7 +12,7 @@ function Get-FmtCompletionOptions {
     $fallbackOptions = @('-c', '--crown-margin', '-s', '--split-only', '-t', '--tagged-paragraph', '-u', '--uniform-spacing', '-w', '--width', '-h', '--help', '-V', '--version')
     $commandCandidates = @('fmt.exe', 'fmt')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -119,17 +119,22 @@ function New-FmtCompletionResult {
 }
 
 function ConvertFrom-FmtTypedWord {
-    # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
-    # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes.
+    # The value of a typed word. A word opened with a quote (ASCII or typographic) or holding a
+    # backtick is read by the PowerShell tokenizer, which drops the quotes and undoes the
+    # escapes, so `\\host\share reads as the UNC path PowerShell passes on.
     param([string]$Value)
 
-    if ($Value -notmatch '^[''"\u2018-\u201E]') {
+    if ($Value -notmatch '^[''"\u2018-\u201E]|`') {
         return $Value
     }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens[0] -isnot [System.Management.Automation.Language.StringToken]) {
+        return $Value
+    }
+
     $tokens[0].Value
 }
 
@@ -178,8 +183,103 @@ function Get-FmtCurrentToken {
     ''
 }
 
+function Get-FmtArgumentState {
+    # Settled state from the elements strictly left of the word at the cursor: whether a
+    # committed '--' ended option parsing, and the option still waiting for its value.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $valueOptions = @('-p', '--prefix', '-w', '--width', '-g', '--goal')
+    $terminated = $false
+    $pendingOption = $null
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        # Read a settled word by the value fmt receives: '--', "-w" and `-- are the bare spellings.
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($pendingOption) {
+            $pendingOption = $null
+        } elseif (-not $terminated) {
+            if ($text -ceq '--') {
+                $terminated = $true
+            } elseif ($text -cin $valueOptions -or ($text -match '^--?[A-Za-z]' -and -not [string]::IsNullOrEmpty((Get-FmtOptionValueKind -Option $text)))) {
+                $pendingOption = $text
+            }
+        }
+    }
+
+    [pscustomobject]@{
+        Terminated    = $terminated
+        PendingOption = $pendingOption
+    }
+}
+
+function Get-FmtCurrentTokenTail {
+    # The part of the word under the cursor that lies right of it. PowerShell replaces the whole
+    # word with a completion, so an echo that leaves the line unchanged ends with this text.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-FmtLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    # Two leading separators make a UNC path on Windows only; elsewhere //usr is the path /usr.
+    if ($IsWindows -and $Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or ($IsWindows -and $resolved -match '^[\\/]{2}')) {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-FmtPathCompletions {
-    param([string]$InputPath)
+    # $Tail is the part of the word right of the cursor, kept in the echo of a nonlocal word.
+    param(
+        [string]$InputPath,
+        [string]$Tail = ''
+    )
 
     $cleanInput = ConvertFrom-FmtTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
@@ -187,7 +287,9 @@ function Get-FmtPathCompletions {
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
         $parent = '.'
         $leaf = ''
-    } elseif ($cleanInput -match '[\\/]+$') {
+    } elseif ($cleanInput -match '[\\/]+$' -or ($IsWindows -and $cleanInput -match '^[\\/]{2}')) {
+        # A UNC word (\\host, //host/share/x) is its own parent: Split-Path reads //host as the
+        # local root \.
         $parent = $cleanInput
         $leaf = ''
     } else {
@@ -201,6 +303,18 @@ function Get-FmtPathCompletions {
 
     # The directory part exactly as typed ('.\', '../', 'dir/'), kept on every candidate.
     $typedDir = if ([string]::IsNullOrWhiteSpace($cleanInput)) { '' } else { $cleanInput.Substring(0, $cleanInput.Length - $leaf.Length) }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-FmtLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        # PowerShell replaces the whole word, so the echo keeps the text right of the cursor.
+        $echo = $InputPath + $Tail
+        return New-FmtCompletionResult -CompletionText $echo -ListItemText $echo -ResultType 'ParameterValue' -ToolTip $echo
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -231,7 +345,7 @@ function Get-FmtPathCompletions {
 
 function Get-FmtOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
+        [string]$PendingOption,
         [string]$CurrentWord
     )
 
@@ -243,42 +357,33 @@ function Get-FmtOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
+        $option = $PendingOption
     }
 
+    # A bare metavariable such as <string> reparses as a redirection, so it is only ever the menu
+    # label (Text) of an editable example (Insert); width slots offer example widths alone.
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
     $table['-p'] = @(
-        @{ Text = '<string>'; Tip = 'Line prefix to reformat.' }
+        @{ Text = '<string>'; Insert = "'#'"; Tip = "Line prefix to reformat; inserts the example '#'." }
     )
     $table['--prefix'] = @(
-        @{ Text = '<string>'; Tip = 'Line prefix to reformat.' }
+        @{ Text = '<string>'; Insert = "'#'"; Tip = "Line prefix to reformat; inserts the example '#'." }
     )
     $table['-w'] = @(
-        @{ Text = '72'; Tip = '72 columns.' }
-        @{ Text = '80'; Tip = '80 columns.' }
-        @{ Text = '<width>'; Tip = 'Column width.' }
+        @{ Text = '72'; Tip = 'Column width: 72 columns.' }
+        @{ Text = '80'; Tip = 'Column width: 80 columns.' }
     )
     $table['--width'] = @(
-        @{ Text = '72'; Tip = '72 columns.' }
-        @{ Text = '80'; Tip = '80 columns.' }
-        @{ Text = '<width>'; Tip = 'Column width.' }
+        @{ Text = '72'; Tip = 'Column width: 72 columns.' }
+        @{ Text = '80'; Tip = 'Column width: 80 columns.' }
     )
     $table['-g'] = @(
-        @{ Text = '72'; Tip = '72 columns.' }
-        @{ Text = '80'; Tip = '80 columns.' }
-        @{ Text = '<width>'; Tip = 'Column width.' }
+        @{ Text = '72'; Tip = 'Goal width: 72 columns.' }
+        @{ Text = '80'; Tip = 'Goal width: 80 columns.' }
     )
     $table['--goal'] = @(
-        @{ Text = '72'; Tip = '72 columns.' }
-        @{ Text = '80'; Tip = '80 columns.' }
-        @{ Text = '<width>'; Tip = 'Column width.' }
+        @{ Text = '72'; Tip = 'Goal width: 72 columns.' }
+        @{ Text = '80'; Tip = 'Goal width: 80 columns.' }
     )
     if ([string]::IsNullOrEmpty($option)) {
         return @()
@@ -291,12 +396,17 @@ function Get-FmtOptionValueCompletions {
             return @()
         }
 
+        # No safe example exists for an unknown metavariable: no value is offered for it.
+        if ($kind -notmatch '^(WIDTH|GOAL|DIGITS|TABWIDTH|PREFIX|PSKIP|STRING|FILE)$') {
+            return @()
+        }
+
         $placeholder = '<' + $kind.ToLowerInvariant() + '>'
         $table[$option] = switch -Regex ($kind) {
-            '^(WIDTH|GOAL|DIGITS)$' { @(@{ Text = '72'; Tip = '72 columns.' }, @{ Text = '80'; Tip = '80 columns.' }, @{ Text = $placeholder; Tip = 'Column width.' }) }
-            '^TABWIDTH$' { @(@{ Text = '4'; Tip = 'Tabs count as 4 columns.' }, @{ Text = '8'; Tip = 'Tabs count as 8 columns (default).' }, @{ Text = $placeholder; Tip = 'Columns per tab when measuring line length.' }) }
+            '^(WIDTH|GOAL|DIGITS)$' { @(@{ Text = '72'; Tip = '72 columns.' }, @{ Text = '80'; Tip = '80 columns.' }) }
+            '^TABWIDTH$' { @(@{ Text = '4'; Tip = 'Tabs count as 4 columns.' }, @{ Text = '8'; Tip = 'Tabs count as 8 columns (default).' }) }
+            '^(PREFIX|PSKIP|STRING)$' { @(@{ Text = $placeholder; Insert = "'#'"; Tip = ('Line prefix for {0}; inserts the example ''#''.' -f $option) }) }
             '^FILE$' { 'path' }
-            default { @(@{ Text = $placeholder; Tip = ('Value for {0} ({1}).' -f $option, $kind) }) }
         }
     }
 
@@ -313,7 +423,8 @@ function Get-FmtOptionValueCompletions {
     @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-FmtCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                $insert = if ($entry.ContainsKey('Insert')) { $entry.Insert } else { $entry.Text }
+                New-FmtCompletionResult -CompletionText ($attached + $insert) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
@@ -369,8 +480,15 @@ function Complete-Fmt {
     )
 
     $currentWord = Get-FmtCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $tail = Get-FmtCurrentTokenTail -CommandAst $commandAst -CursorPosition $cursorPosition
+    $state = Get-FmtArgumentState -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-FmtOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    # After a committed '--' every word is a FILE operand, dash-leading ones included.
+    if ($state.Terminated) {
+        return Get-FmtPathCompletions -InputPath $currentWord -Tail $tail
+    }
+
+    $optionValues = @(Get-FmtOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
@@ -392,7 +510,7 @@ function Complete-Fmt {
                 }
             }
             if ('-<width>'.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
-                New-FmtCompletionResult -CompletionText '-<width>' -ListItemText '-<width>' -ResultType 'ParameterValue' -ToolTip 'Legacy numeric abbreviation of --width=N, for example -72.'
+                New-FmtCompletionResult -CompletionText '-72' -ListItemText '-<width>' -ResultType 'ParameterValue' -ToolTip 'Legacy numeric abbreviation of --width=N; inserts the example -72.'
             }
         )
         if ($optionMatches.Count -gt 0) {
@@ -402,7 +520,7 @@ function Complete-Fmt {
         return Complete-FmtShortFlagCluster -CurrentWord $currentWord
     }
 
-    Get-FmtPathCompletions -InputPath $currentWord
+    Get-FmtPathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'fmt', 'fmt.exe' -ScriptBlock {

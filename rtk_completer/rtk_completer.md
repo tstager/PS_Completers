@@ -16,4 +16,4 @@ Implemented behavior:
 - Enumerated values parsed from option descriptions (`rtk gain --tier`, `rtk gain --format`, `rtk git stash <SUBCOMMAND>`).
 - A static fallback tree (root commands, `read`, `git`, `telemetry`, `hook`, `config`, `json`) that is only used when `rtk` is not on `PATH` or help capture fails; help capture closes stdin and is bounded at 5 s.
 
-Top-level script shape stays `Import-CompleterScript`-safe: `Set-StrictMode`, function definitions, and one literal `Register-ArgumentCompleter -Native` call.
+Top-level script shape stays `Import-CompleterScript`-safe: `Set-StrictMode`, a `Get-Variable`-guarded literal `$script:RtkCompletionCache` initializer, function definitions, and one literal `Register-ArgumentCompleter -Native` call.

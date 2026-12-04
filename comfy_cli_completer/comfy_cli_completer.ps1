@@ -65,7 +65,10 @@ function ConvertTo-ComfyCliParamEntry {
         } elseif ($type -eq 'str') {
             if ($help -match '^\[(?<list>[A-Za-z][\w-]*(?:\|[A-Za-z][\w-]*)+)\]') {
                 $choices = @($Matches.list -split '\|')
-            } elseif ($help -match '\bone of:?\s*(?<list>[A-Za-z][\w-]*(?:\s*,\s*[A-Za-z][\w-]*)+)') {
+            } elseif ($help -match '\bone of:?\s*(?<list>[A-Za-z0-9][\w-]*(?:\s*,\s*[A-Za-z0-9][\w-]*)+)(?!\s*,)(?=\s|$|\.(?!\w)|[^\w\s,./+-])') {
+                # The whole list up to its end: a list is rejected only when its next character
+                # would extend the last item ('bar.baz', 'bar/baz') or another item follows, so a
+                # choice the item pattern cannot read fails the match instead of leaving a partial list.
                 $choices = @($Matches.list -split '\s*,\s*')
             } elseif ($help -match '(?<![\w-])(?<list>[A-Za-z][\w-]*(?:\s*\|\s*[A-Za-z][\w-]*)+)\s*(?:[.)\]]|$)') {
                 $choices = @($Matches.list -split '\s*\|\s*')
@@ -332,7 +335,8 @@ function Complete-ComfyCli {
     $endOptions = $false
     foreach ($token in $tokens) {
         if ($null -ne $pending) { $pending = $null; continue }
-        if ($token -ceq '--') { $endOptions = $true; continue }
+        # Only the first '--' ends options; a later one is an ordinary operand.
+        if (-not $endOptions -and $token -ceq '--') { $endOptions = $true; continue }
         if (-not $endOptions -and $token.StartsWith('-')) {
             $optionName = ($token -split '=', 2)[0]
             if ($token -notmatch '=' -and $node.Options.ContainsKey($optionName) -and $node.Options[$optionName].TakesValue) {

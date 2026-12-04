@@ -12,7 +12,7 @@ function Get-JoinCompletionOptions {
     $fallbackOptions = @('-a', '-e', '-i', '--ignore-case', '-j', '-o', '-t', '-v', '-1', '-2', '--check-order', '--nocheck-order', '--header', '-z', '--zero-terminated', '-h', '--help', '-V', '--version')
     $commandCandidates = @('join.exe', 'join')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -161,8 +161,66 @@ function Get-JoinCurrentToken {
     $Fallback
 }
 
+function Get-JoinWordTail {
+    # The text of the word under the cursor that lies right of the cursor. PowerShell replaces
+    # the whole word with the accepted result, so an echo of the typed word carries it too.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -lt $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-JoinLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-JoinPathCompletions {
-    param([string]$InputPath)
+    param(
+        [string]$InputPath,
+        [string]$Tail = ''
+    )
 
     $cleanInput = ConvertFrom-JoinTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
@@ -171,6 +229,18 @@ function Get-JoinPathCompletions {
     $directoryText = if ($cleanInput -match '^(?<dir>.*[\\/]|[A-Za-z]:)') { $Matches['dir'] } else { '' }
     $leaf = $cleanInput.Substring($directoryText.Length)
     $parent = if ($directoryText) { $directoryText } else { '.' }
+
+    # Only a local file system directory is looked up. Anything else echoes the whole typed word
+    # (Tail is the text right of the cursor, which PowerShell replaces too), so PowerShell's own
+    # file completion does not retry the same location.
+    if (-not (Test-JoinLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        $typedWord = $InputPath + $Tail
+        return New-JoinCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -239,8 +309,9 @@ function Get-JoinOptionValueTable {
 
 function Get-JoinOptionValueCompletions {
     param(
-        [string[]]$TokensBeforeCurrent,
-        [string]$CurrentWord
+        [string]$PendingOption,
+        [string]$CurrentWord,
+        [string]$Tail = ''
     )
 
     $table = Get-JoinOptionValueTable
@@ -256,9 +327,10 @@ function Get-JoinOptionValueCompletions {
         $option = $Matches['option']
         $prefix = $Matches['value']
         $attached = $option
-    } elseif (-not $CurrentWord.StartsWith('-') -and $null -ne $TokensBeforeCurrent -and $TokensBeforeCurrent.Count -gt 0) {
-        # The option is the token before the cursor, so editing mid-line keeps its value slot.
-        $option = $TokensBeforeCurrent[-1]
+    } elseif (-not $CurrentWord.StartsWith('-') -and $PendingOption) {
+        # The option still waiting for its value among the words before the cursor, so
+        # editing mid-line keeps its value slot and an option's own value never owns one.
+        $option = $PendingOption
     }
 
     if ([string]::IsNullOrEmpty($option) -or -not $table.ContainsKey($option)) {
@@ -269,7 +341,7 @@ function Get-JoinOptionValueCompletions {
     $quote = if ($prefix -match '^[''"\u2018-\u201E]') { $prefix.Substring(0, 1) } else { '' }
     $prefix = ConvertFrom-JoinTypedWord -Value $prefix
 
-    @(
+    $results = @(
         foreach ($entry in $table[$option]) {
             # A '<placeholder>' describes the empty slot only; once the user types, the concrete
             # candidates are what can match.
@@ -285,7 +357,12 @@ function Get-JoinOptionValueCompletions {
             $completion = if ($entry.ContainsKey('Quoted')) {
                 $entry.Quoted
             } elseif ($entry.Text -match '^<.*>$') {
-                $quote + $entry.Text + $quote
+                # A bare '<field>' would be redirection; the placeholder goes in as a quoted literal to edit.
+                $placeholderQuote = if ($quote) { $quote } else { "'" }
+                $placeholderQuote + $entry.Text + $placeholderQuote
+            } elseif (-not $quote -and $attached -match '^-[^-]' -and $entry.Text.EndsWith(':')) {
+                # A bare '-t:' or '-t=:' is a PowerShell parameter waiting for an argument.
+                ConvertTo-JoinQuotedValue -Value $entry.Text -QuoteChar "'"
             } else {
                 # Separators such as ';', ',' and '|' end or split the argument when left bare.
                 ConvertTo-JoinQuotedValue -Value $entry.Text -QuoteChar $quote
@@ -294,6 +371,16 @@ function Get-JoinOptionValueCompletions {
             New-JoinCompletionResult -CompletionText ($attached + $completion) -ListItemText $display -ResultType 'ParameterValue' -ToolTip $entry.Tip
         }
     )
+
+    if ($results.Count -eq 0) {
+        # The slot belongs to the option even when nothing matches: echo the whole typed word
+        # (text right of the cursor included) so PowerShell's filename fallback does not offer a
+        # file where a value is required.
+        $typedWord = $CurrentWord + $Tail
+        return @(New-JoinCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip ('No listed value for {0} matches.' -f $option))
+    }
+
+    $results
 }
 
 function Complete-JoinShortFlagCluster {
@@ -350,16 +437,40 @@ function Complete-Join {
     } else {
         Get-JoinCurrentToken -Line $commandAst.ToString() -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
     }
+    $tail = Get-JoinWordTail -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $tokensBeforeCurrent = @(
-        foreach ($element in ($commandAst.CommandElements | Select-Object -Skip 1)) {
-            if ($element.Extent.EndOffset -lt $cursorPosition) {
-                $element.Extent.Text
-            }
+    # A settled '--' that is not itself an option's value ends option parsing: later
+    # words are FILE operands only. The option left waiting for a value owns the slot.
+    $valueOptions = Get-JoinOptionValueTable
+    $terminated = $false
+    $pendingOption = $null
+    foreach ($element in ($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $cursorPosition) {
+            break
         }
-    )
 
-    $optionValues = @(Get-JoinOptionValueCompletions -TokensBeforeCurrent $tokensBeforeCurrent -CurrentWord $currentWord)
+        $value = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($pendingOption) {
+            $pendingOption = $null
+        } elseif ($value -ceq '--') {
+            $terminated = $true
+            break
+        } elseif ($valueOptions.ContainsKey($value)) {
+            $pendingOption = $value
+        } elseif ($value -cmatch '^-[iz]+(?<option>[A-Za-z0-9])$' -and $valueOptions.ContainsKey('-' + $Matches['option'])) {
+            $pendingOption = '-' + $Matches['option']
+        }
+    }
+
+    if ($terminated) {
+        if ([string]::IsNullOrEmpty($currentWord)) {
+            return @()
+        }
+
+        return Get-JoinPathCompletions -InputPath $currentWord -Tail $tail
+    }
+
+    $optionValues = @(Get-JoinOptionValueCompletions -PendingOption $pendingOption -CurrentWord $currentWord -Tail $tail)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
@@ -383,7 +494,7 @@ function Complete-Join {
         return Complete-JoinShortFlagCluster -CurrentWord $currentWord
     }
 
-    Get-JoinPathCompletions -InputPath $currentWord
+    Get-JoinPathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'join', 'join.exe' -ScriptBlock {

@@ -10,6 +10,7 @@ function Get-RustupCache {
         HelpByKey      = @{}
         Toolchains     = $null
         Installed      = $null
+        Default        = $null
         Targets        = @{}
         Components     = @{}
         HostTriples    = $null
@@ -30,7 +31,10 @@ function Resolve-RustupCommandPath {
         return $cache.CommandPath
     }
 
-    $command = Get-Command -Name 'rustup.exe', 'rustup' -ErrorAction Ignore | Select-Object -First 1
+    # A native executable only: a rustup.cmd or rustup.bat is an Application to PowerShell too.
+    $command = Get-Command -Name 'rustup.exe', 'rustup' -CommandType Application -ErrorAction Ignore |
+        Where-Object { $_.Extension -eq '.exe' -or -not $_.Extension } |
+        Select-Object -First 1
     if ($command) {
         $cache.CommandPath = if ($command.Source) { $command.Source } else { $command.Name }
     }
@@ -244,16 +248,30 @@ function Remove-RustupOuterQuotes {
 function Get-RustupCurrentToken {
     param(
         [System.Management.Automation.Language.CommandAst]$CommandAst,
-        [int]$CursorPosition
+        [int]$CursorPosition,
+        [switch]$WholeWord
     )
 
-    # The word as typed up to the cursor, which is what PowerShell replaces. The parser
-    # keeps a quoted word (even unterminated, or with spaces) as one element.
+    # The word as typed up to the cursor; -WholeWord returns all of it, the text PowerShell
+    # replaces. The parser keeps a quoted word (even unterminated, or with spaces) as one
+    # element, and splits '@//host/share' into '@' and '//host/share', which PowerShell
+    # replaces together.
+    $previous = $null
     foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
         $extent = $element.Extent
         if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            if ($WholeWord) {
+                if ($null -ne $previous -and $previous.Extent.Text -eq '@' -and $previous.Extent.EndOffset -eq $extent.StartOffset -and $extent.Text -match '^[\\/]') {
+                    return '@' + $extent.Text
+                }
+
+                return $extent.Text
+            }
+
             return $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
         }
+
+        $previous = $element
     }
 
     ''
@@ -283,8 +301,11 @@ function Get-RustupKnownToolchains {
 
     $names = New-Object System.Collections.Generic.List[string]
     foreach ($line in (Invoke-RustupText -Arguments @('toolchain', 'list'))) {
-        if ($line -match '^([^\s]+)') {
+        if ($line -match '^([^\s]+)(?:\s+\((?<marks>[^)]*)\))?') {
             $value = $matches[1].Trim()
+            if ($matches['marks'] -match '\bdefault\b') {
+                $cache.Default = $value
+            }
             if (-not [string]::IsNullOrWhiteSpace($value) -and -not $names.Contains($value)) {
                 $names.Add($value)
             }
@@ -306,18 +327,34 @@ function Get-RustupKnownToolchains {
 function Resolve-RustupScopeToolchain {
     param([string]$Name)
 
-    # Only an installed toolchain scopes a list: 'stable' or '1.95.0' match
-    # their host-qualified names. Anything else keeps the unscoped list, so a
-    # lookup never asks rustup about (or auto-installs) a missing toolchain.
+    # Only an installed toolchain scopes a list, and the list is asked for by its full
+    # installed name. rustup completes a short name ('stable', '1.95.0') with the default
+    # host triple, taken here from the default toolchain's name, so a short name resolves
+    # only to '<name>-<that host>'. A rolling 'nightly' is not an installed dated nightly,
+    # 'my' is not the custom 'my-toolchain', and another host's 'stable' is not picked.
+    # Anything else keeps the unscoped list, so a lookup never asks rustup about (or
+    # auto-installs) a missing toolchain.
     $Name = Remove-RustupOuterQuotes -Value $Name
     if ([string]::IsNullOrWhiteSpace($Name)) {
         return $null
     }
 
     $null = Get-RustupKnownToolchains
-    foreach ($installed in @((Get-RustupCache).Installed)) {
-        if ($installed -ceq $Name -or $installed.StartsWith($Name + '-', [System.StringComparison]::Ordinal)) {
-            return $Name
+    $cache = Get-RustupCache
+    if (@($cache.Installed) -ccontains $Name) {
+        return $Name
+    }
+
+    $default = [string]$cache.Default
+    foreach ($installed in @($cache.Installed)) {
+        if (-not $installed.StartsWith($Name + '-', [System.StringComparison]::Ordinal)) {
+            continue
+        }
+
+        $hostTriple = $installed.Substring($Name.Length + 1)
+        if ($hostTriple -cmatch '^[a-z][a-z0-9_.]*(?:-[a-z0-9_.]+){2,3}$' -and
+            $default.EndsWith('-' + $hostTriple, [System.StringComparison]::Ordinal)) {
+            return $installed
         }
     }
 
@@ -418,11 +455,51 @@ function Get-RustupHostTriples {
     $cache.HostTriples
 }
 
+function Test-RustupLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it. The root
+    # comes from GetPathRoot, so a local path on Linux or macOS ('/home/me') passes too.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-RustupPathCompletions {
     # -Attached: the value follows '--opt=' in the same word, so a leading dash cannot be
-    # read as a parameter there.
+    # read as a parameter there. InputPath is the value up to the cursor; EchoText is the
+    # whole value, so an echo never drops what follows the cursor.
     param(
         [string]$InputPath,
+        [string]$EchoText,
         [switch]$Attached
     )
 
@@ -441,6 +518,18 @@ function Get-RustupPathCompletions {
     }
 
     $parent = if ($directoryPart) { $directoryPart } else { '.' }
+
+    # Only a local file system directory is looked up. Anything else (a typed UNC path in
+    # either spelling included) echoes the typed word, so PowerShell's own file completion
+    # does not retry the same location.
+    if ($cleanInput -match '^[\\/]{2}' -or -not (Test-RustupLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return New-RustupCompletionResult -CompletionText $EchoText -ListItemText $EchoText -ResultType 'ParameterValue' -ToolTip $EchoText
+    }
+
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
     }
@@ -525,9 +614,6 @@ function Get-RustupValueCatalog {
             }
         }
         'component list' { if ($OptionName -eq '--toolchain') { return @(Get-RustupKnownToolchains) } }
-        'toolchain link' {
-            if (-not $OptionName -and $IsPositional) { return @('<toolchain-name>') }
-        }
         'override set' { if ($IsPositional) { return @(Get-RustupKnownToolchains) } }
         'run' {
             if ($IsPositional -and $PositionalIndex -eq 0) {
@@ -684,13 +770,13 @@ function Get-RustupValueCompletions {
         return @(Get-RustupNamedCompletions -Values $values -CurrentWord $CurrentWord -ToolTip 'rustup value' -ResultType 'ParameterValue')
     }
 
+    # The placeholder is menu text only: accepting it on an empty slot inserts an empty quoted
+    # argument to fill in, so the metasyntax never reaches the command line.
     $placeholder = Get-RustupPlaceholderText -ContextPath $ContextPath -OptionName $OptionName -IsPositional $IsPositional -PositionalIndex $PositionalIndex
-    if ($placeholder) {
-        if ([string]::IsNullOrWhiteSpace($CurrentWord) -or $placeholder.StartsWith($CurrentWord, [System.StringComparison]::OrdinalIgnoreCase)) {
-            return @(
-                New-RustupCompletionResult -CompletionText $placeholder -ListItemText $placeholder -ResultType 'ParameterValue' -ToolTip ('rustup placeholder for ' + $placeholder)
-            )
-        }
+    if ($placeholder -and [string]::IsNullOrWhiteSpace($CurrentWord)) {
+        return @(
+            New-RustupCompletionResult -CompletionText "''" -ListItemText $placeholder -ResultType 'ParameterValue' -ToolTip ('rustup placeholder for ' + $placeholder)
+        )
     }
 
     @()
@@ -704,13 +790,23 @@ function Complete-Rustup {
     )
 
     $currentWord = Get-RustupCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $wholeWord = Get-RustupCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -WholeWord
 
     $tokensBeforeCurrent = @(Get-RustupTokensBeforeCursor -CommandAst $commandAst -CursorPosition $cursorPosition)
     if (($tokensBeforeCurrent.Count -eq 0) -and ($currentWord -match '^(?i)rustup(?:\.exe)?$')) {
         $currentWord = ''
+        $wholeWord = ''
     } elseif ([string]::IsNullOrEmpty($wordToComplete) -and -not [string]::IsNullOrEmpty($currentWord)) {
         $tokensBeforeCurrent = @($tokensBeforeCurrent + $currentWord)
         $currentWord = ''
+        $wholeWord = ''
+    }
+
+    # A UNC path in either spelling is never a subcommand, option or value name. Every slot
+    # keeps it as typed, the path slots and the free operands alike ('run <toolchain>
+    # <command> [args]'), so PowerShell's own file completion never looks it up.
+    if ((ConvertFrom-RustupTypedWord -Value $currentWord) -match '^[\\/]{2}') {
+        return @(New-RustupCompletionResult -CompletionText $wholeWord -ListItemText $wholeWord -ResultType 'ParameterValue' -ToolTip $wholeWord)
     }
 
     $state = Get-RustupCommandState -TokensBeforeCurrent $tokensBeforeCurrent
@@ -730,7 +826,7 @@ function Complete-Rustup {
 
     if ($state.PendingOption) {
         if ($state.PendingOption -eq '--path') {
-            return @(Get-RustupPathCompletions -InputPath $currentWord)
+            return @(Get-RustupPathCompletions -InputPath $currentWord -EchoText $wholeWord)
         }
 
         return @(Get-RustupValueCompletions -ContextPath $contextPath -OptionName $state.PendingOption -IsPositional $false -PositionalIndex -1 -CurrentWord $currentWord -Toolchain $scopeToolchain)
@@ -762,7 +858,8 @@ function Complete-Rustup {
 
             $primaryName = $definition.OptionMap[$attachedName].PrimaryName
             if ($primaryName -eq '--path') {
-                return @(Get-RustupPathCompletions -InputPath $attachedValue -Attached | ForEach-Object {
+                # The word up to the cursor starts with '--opt=', so the whole word does too.
+                return @(Get-RustupPathCompletions -InputPath $attachedValue -EchoText $wholeWord.Substring($attachedPrefix.Length) -Attached | ForEach-Object {
                         New-RustupCompletionResult -CompletionText ($attachedPrefix + $_.CompletionText) -ListItemText $_.ListItemText -ResultType $_.ResultType -ToolTip $_.ToolTip
                     })
             }
@@ -784,12 +881,12 @@ function Complete-Rustup {
     }
 
     if (($state.ContextPath -join ' ') -eq 'toolchain link' -and $state.Positionals.Count -eq 1) {
-        return @(Get-RustupPathCompletions -InputPath $currentWord)
+        return @(Get-RustupPathCompletions -InputPath $currentWord -EchoText $wholeWord)
     }
 
     if ([string]::IsNullOrEmpty($currentWord) -and (($state.ContextPath -join ' ') -eq 'run') -and $state.Positionals.Count -ge 2) {
         return @(
-            New-RustupCompletionResult -CompletionText '<argument>' -ListItemText '<argument>' -ResultType 'ParameterValue' -ToolTip 'Additional argument for the command run through rustup.'
+            New-RustupCompletionResult -CompletionText "''" -ListItemText '<argument>' -ResultType 'ParameterValue' -ToolTip 'Additional argument for the command run through rustup.'
         )
     }
 

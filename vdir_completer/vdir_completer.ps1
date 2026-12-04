@@ -3,30 +3,93 @@
 
 Set-StrictMode -Version 2.0
 
-function Get-VdirCompletionOptions {
-    $cache = Get-Variable -Name 'VdirCompletionOptions' -Scope Script -ErrorAction Ignore
-    if ($null -ne $cache -and $null -ne $cache.Value) {
-        return $cache.Value
+function Invoke-VdirHelpCapture {
+    # Runs '<Path> --help' with stdin closed. One deadline covers both the end of the output
+    # (a descendant holding the pipe open counts) and the exit; output goes into a fixed-size
+    # buffer, so a write past the cap faults the copy instead of growing memory. Returns the
+    # text, or $null when the tool fails, hangs or floods (its process tree is then killed).
+    param(
+        [string]$Path,
+        [int]$TimeoutMs = 3000,
+        [int]$MaximumBytes = 256KB
+    )
+
+    $text = $null
+    $started = $false
+    $errorCountBefore = $Error.Count
+    $process = [System.Diagnostics.Process]::new()
+    $bytes = [byte[]]::new($MaximumBytes)
+    $buffer = [System.IO.MemoryStream]::new($bytes, $true)
+    try {
+        $process.StartInfo = [System.Diagnostics.ProcessStartInfo]::new($Path)
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardInput = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        [void]$process.StartInfo.ArgumentList.Add('--help')
+
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $started = $process.Start()
+        $process.StandardInput.Close()
+        $copy = $process.StandardOutput.BaseStream.CopyToAsync($buffer)
+        [void]$process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        if ($copy.Wait($TimeoutMs) -and
+            $process.WaitForExit([int][math]::Max(0, $TimeoutMs - $clock.ElapsedMilliseconds))) {
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes, 0, [int]$buffer.Position)
+        }
+    } catch {
+        $text = $null
+    } finally {
+        if ($started) {
+            try {
+                if (-not $process.HasExited) {
+                    $process.Kill($true)
+                }
+            } catch {
+                $text = $null
+            }
+        }
+
+        $process.Dispose()
+        $buffer.Dispose()
+        # A tool that fails, hangs or floods is a fallback, not a fault to leave in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
     }
 
+    $text
+}
+
+function Get-VdirCompletionOptions {
+    # A failed help capture caches the fallback only until VdirCompletionRetryAt, so a tool
+    # that hung once is asked again a minute later instead of never.
+    $cache = Get-Variable -Name 'VdirCompletionOptions' -Scope Script -ErrorAction Ignore
+    if ($null -ne $cache -and $null -ne $cache.Value) {
+        $retryAt = Get-Variable -Name 'VdirCompletionRetryAt' -Scope Script -ErrorAction Ignore
+        if ($null -eq $retryAt -or $null -eq $retryAt.Value -or [datetime]::UtcNow -lt $retryAt.Value) {
+            return $cache.Value
+        }
+    }
+
+    Set-Variable -Name 'VdirCompletionRetryAt' -Value $null -Scope Script
     $fallbackOptions = @('-a', '--all', '-A', '--almost-all', '--author', '-b', '--escape', '-B', '--ignore-backups', '-c', '-C', '--color', '-d', '--directory', '-f', '-F', '--classify', '--file-type', '--format', '-g', '-G', '-h', '--human-readable', '-i', '--inode', '-l', '-m', '-n', '-N', '--literal', '-o', '-p', '-q', '--hide-control-chars', '-Q', '--quote-name', '-r', '--reverse', '-R', '--recursive', '-s', '--size', '-S', '--sort=size', '-t', '--sort=time', '-u', '--sort=access', '-U', '--sort=none', '-X', '--sort=extension', '-1', '--format=single-column', '--help', '--version')
     $commandCandidates = @('vdir.exe', 'vdir')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        # A native executable only: a vdir.cmd or vdir.bat is an Application to PowerShell too.
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore |
+            Where-Object { $_.Extension -eq '.exe' -or -not $_.Extension } |
+            Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
 
-        try {
-            $helpOutput = $null | & $command.Source --help 2>&1 | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' } | Out-String
-        } catch {
-            continue
-        }
-
-        if ([string]::IsNullOrWhiteSpace($helpOutput)) {
-            continue
-        }
-
+        # Only the first tool found is asked, once. A capture that failed, hung, flooded,
+        # printed nothing or listed no option is a failure: the fallback holds for one
+        # minute, then help is asked again.
+        $helpOutput = [string](Invoke-VdirHelpCapture -Path $command.Path)
+        $helpOutput = $helpOutput -replace '\e\[[0-9;?]*[ -/]*[@-~]', ''
         $options = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $descriptions = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
         foreach ($line in ([regex]::Split($helpOutput, '\r?\n'))) {
@@ -54,6 +117,9 @@ function Get-VdirCompletionOptions {
             Set-Variable -Name 'VdirCompletionDescriptions' -Value $descriptions -Scope Script
             return (Get-Variable -Name 'VdirCompletionOptions' -Scope Script).Value
         }
+
+        Set-Variable -Name 'VdirCompletionRetryAt' -Value ([datetime]::UtcNow.AddSeconds(60)) -Scope Script
+        break
     }
 
     Set-Variable -Name 'VdirCompletionOptions' -Value $fallbackOptions -Scope Script
@@ -145,25 +211,94 @@ function ConvertTo-VdirQuotedValue {
     '"' + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + '"'
 }
 
+function Get-VdirElementValue {
+    # The argument a settled element passes to vdir: the decoded value of a quoted or
+    # escaped constant, otherwise the element text as typed.
+    param([System.Management.Automation.Language.Ast]$Element)
+
+    if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $Element.Value
+    }
+
+    $Element.Extent.Text
+}
+
 function Get-VdirCurrentToken {
     param(
         [System.Management.Automation.Language.CommandAst]$CommandAst,
-        [int]$CursorPosition
+        [int]$CursorPosition,
+        [switch]$WholeWord
     )
 
-    # The parser's element under the cursor, cut at the cursor; an unterminated quote is one element running to the cursor.
+    # The parser's element under the cursor, cut at the cursor (-WholeWord: all of it, the text
+    # PowerShell replaces); an unterminated quote is one element running to the cursor. The
+    # parser splits '@//host/share' into '@' and '//host/share', while PowerShell replaces both.
+    $previous = $null
     foreach ($element in $CommandAst.CommandElements) {
         $extent = $element.Extent
         if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            if ($WholeWord) {
+                if ($null -ne $previous -and $previous.Extent.Text -eq '@' -and $previous.Extent.EndOffset -eq $extent.StartOffset -and $extent.Text -match '^[\\/]') {
+                    return '@' + $extent.Text
+                }
+
+                return $extent.Text
+            }
+
             return $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
         }
+
+        $previous = $element
     }
 
     ''
 }
 
+function Test-VdirLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it. The root
+    # comes from GetPathRoot, so a local path on Linux or macOS ('/home/me') passes too.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-VdirPathCompletions {
-    param([string]$InputPath)
+    # InputPath is the word up to the cursor; EchoText is the whole word, the text PowerShell
+    # replaces, so an echo never drops what follows the cursor.
+    param(
+        [string]$InputPath,
+        [string]$EchoText
+    )
 
     $cleanInput = ConvertFrom-VdirTypedWord -Value $InputPath
     $quote = Get-VdirTypedQuote -Value $InputPath
@@ -171,7 +306,9 @@ function Get-VdirPathCompletions {
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
         $parent = '.'
         $leaf = ''
-    } elseif ($cleanInput -match '[\\/]+$') {
+    } elseif ($cleanInput -match '[\\/]+$' -or $cleanInput -match '^[A-Za-z]:$') {
+        # A trailing separator, or a bare drive ('C:', that drive's current directory), names
+        # the directory to list; Split-Path would throw on a bare drive.
         $parent = $cleanInput
         $leaf = ''
     } else {
@@ -181,6 +318,17 @@ function Get-VdirPathCompletions {
         }
 
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else (a typed UNC path in
+    # either spelling included) echoes the typed word, so PowerShell's own file completion
+    # does not retry the same location.
+    if ($cleanInput -match '^[\\/]{2}' -or -not (Test-VdirLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return New-VdirCompletionResult -CompletionText $EchoText -ListItemText $EchoText -ResultType 'ParameterValue' -ToolTip $EchoText
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
@@ -216,24 +364,27 @@ function Get-VdirPathCompletions {
 function Get-VdirOptionValueCompletions {
     param(
         [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
+        [string]$CurrentWord,
+        [int]$CursorPosition
     )
 
     $option = $null
     $prefix = $CurrentWord
     $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+    # Only a long option takes an attached '=' value; vdir reads '-w=80' as the width '=80'.
+    if ($CurrentWord -match '^(?<option>--[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
         $option = $Matches['option']
         $prefix = $Matches['value']
         $attached = $option + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
+        # The predecessor is the last element that ends before the active word; words right
+        # of the cursor (`--sort si|ze tail`) never shift it.
+        foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+            if ($element.Extent.EndOffset -ge $CursorPosition) {
+                break
             }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
+
+            $option = Get-VdirElementValue -Element $element
         }
 
         # --color[=WHEN] and --hyperlink[=WHEN] take their value only in the attached form.
@@ -270,15 +421,14 @@ function Get-VdirOptionValueCompletions {
         @{ Text = 'verbose'; Tip = 'Long listing, like -l.' }
         @{ Text = 'vertical'; Tip = 'Entries down columns, like -C.' }
     )
-    $table['--hide'] = @(
-        @{ Text = '<pattern>'; Tip = 'Shell pattern.' }
+    # <pattern> and <cols> are menu text only; accepting them inserts an empty quoted pattern
+    # or a typical column count to edit.
+    $pattern = @(
+        @{ Text = "''"; List = '<pattern>'; Tip = 'Shell pattern.' }
     )
-    $table['-I'] = @(
-        @{ Text = '<pattern>'; Tip = 'Shell pattern.' }
-    )
-    $table['--ignore'] = @(
-        @{ Text = '<pattern>'; Tip = 'Shell pattern.' }
-    )
+    $table['--hide'] = $pattern
+    $table['-I'] = $pattern
+    $table['--ignore'] = $pattern
     $table['--indicator-style'] = @(
         @{ Text = 'none'; Tip = 'No indicator.' }
         @{ Text = 'slash'; Tip = 'Slash after directories, like -p.' }
@@ -318,36 +468,27 @@ function Get-VdirOptionValueCompletions {
         @{ Text = 'iso'; Tip = 'Short ISO 8601.' }
         @{ Text = 'locale'; Tip = 'Locale format.' }
     )
-    $table['-T'] = @(
-        @{ Text = '<cols>'; Tip = 'Column count.' }
+    $tabSize = @(
+        @{ Text = '8'; List = '<cols>'; Tip = 'Column count.' }
     )
-    $table['--tabsize'] = @(
-        @{ Text = '<cols>'; Tip = 'Column count.' }
+    $table['-T'] = $tabSize
+    $table['--tabsize'] = $tabSize
+    $width = @(
+        @{ Text = '80'; List = '<cols>'; Tip = 'Column count.' }
     )
-    $table['-w'] = @(
-        @{ Text = '<cols>'; Tip = 'Column count.' }
-    )
-    $table['--width'] = @(
-        @{ Text = '<cols>'; Tip = 'Column count.' }
-    )
+    $table['-w'] = $width
+    $table['--width'] = $width
     if ([string]::IsNullOrEmpty($option) -or -not $table.ContainsKey($option)) {
         return @()
     }
 
     $spec = $table[$option]
-    if ($spec -is [string] -and $spec -eq 'path') {
-        return @(
-            foreach ($result in Get-VdirPathCompletions -InputPath $prefix) {
-                New-VdirCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType 'ProviderItem' -ToolTip $result.ToolTip
-            }
-        )
-    }
-
     $values = if ($spec -is [scriptblock]) { @(& $spec) } else { @($spec) }
     @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-VdirCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                $listText = if ($entry.ContainsKey('List')) { $entry.List } else { $entry.Text }
+                New-VdirCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $listText -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
@@ -373,8 +514,39 @@ function Complete-Vdir {
     )
 
     $currentWord = Get-VdirCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $wholeWord = Get-VdirCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -WholeWord
 
-    $optionValues = @(Get-VdirOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    # A settled '--' ends option parsing unless it is the separate value of an option that
+    # takes one (`--hide --`). After it every word is a FILE: no option names, no values.
+    $separateValueOptions = @('--block-size', '--format', '--hide', '-I', '--ignore', '--indicator-style', '--quoting-style', '--sort', '--time', '--time-style', '-T', '--tabsize', '-w', '--width')
+    $terminated = $false
+    $pendingValue = $false
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $cursorPosition) {
+            break
+        }
+
+        # Read by the value vdir receives, so a quoted or escaped '--' counts like a bare one.
+        $text = Get-VdirElementValue -Element $element
+        if ($pendingValue) {
+            $pendingValue = $false
+        } elseif ($text -ceq '--') {
+            $terminated = $true
+            break
+        } elseif ($text -cin $separateValueOptions) {
+            $pendingValue = $true
+        }
+    }
+
+    if ($terminated) {
+        if ([string]::IsNullOrEmpty($currentWord)) {
+            return @()
+        }
+
+        return @(Get-VdirPathCompletions -InputPath $currentWord -EchoText $wholeWord)
+    }
+
+    $optionValues = @(Get-VdirOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -CursorPosition $cursorPosition)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
@@ -393,7 +565,7 @@ function Complete-Vdir {
         )
     }
 
-    Get-VdirPathCompletions -InputPath $currentWord
+    Get-VdirPathCompletions -InputPath $currentWord -EchoText $wholeWord
 }
 
 Register-ArgumentCompleter -Native -CommandName 'vdir', 'vdir.exe' -ScriptBlock {

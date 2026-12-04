@@ -142,7 +142,9 @@ function Get-OllamaCompletionCatalog {
 
     $catalog = @{
         Initialized         = $false
-        ParsedCommands      = [System.Collections.Generic.Dictionary[string, bool]]::new([System.StringComparer]::Ordinal)
+        RootHelpRetryUtc    = [DateTime]::MinValue
+        # Command name -> time its help may be captured again: MaxValue once parsed, a short pause after a failure.
+        ParsedCommands      = [System.Collections.Generic.Dictionary[string, DateTime]]::new([System.StringComparer]::Ordinal)
         CommandPath         = $null
         Commands            = $commands
         CommandMap          = $commandMap
@@ -212,19 +214,13 @@ function Resolve-OllamaCommandPath {
         return $catalog.CommandPath
     }
 
-    $command = Get-Command -Name 'ollama.exe', 'ollama' -ErrorAction Ignore | Select-Object -First 1
+    # Only a native application qualifies: an ollama.ps1, function or alias of that name never runs on Tab.
+    $command = Get-Command -Name 'ollama.exe', 'ollama' -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if (-not $command) {
         return $null
     }
 
-    $catalog.CommandPath = if ($command.Source) {
-        $command.Source
-    } elseif ($command.Path) {
-        $command.Path
-    } else {
-        $command.Name
-    }
-
+    $catalog.CommandPath = $command.Source
     $catalog.CommandPath
 }
 
@@ -366,10 +362,9 @@ function Get-OllamaFlagEntriesFromLines {
 function Get-OllamaValueKindFromType {
     param([string]$Type, [string]$OverlayKind)
 
-    # Absent type = bool (only '--flag=false' takes a value); 'type[=default]' = NoOptDefVal, inline form only.
+    # Absent type = bool (only '--flag=true|false' takes a value); 'type[=default]' = NoOptDefVal, inline form only.
     if ([string]::IsNullOrEmpty($Type)) {
-        $kind = if ($OverlayKind -eq 'Boolean') { 'Boolean' } else { $null }
-        return [pscustomobject]@{ ValueKind = $kind; InlineOnly = $true }
+        return [pscustomobject]@{ ValueKind = 'Boolean'; InlineOnly = $true }
     }
 
     $inlineOnly = $Type -match '\[='
@@ -436,36 +431,52 @@ function Merge-OllamaOptionOverlay {
 }
 
 function Initialize-OllamaCompletionCatalog {
+    # Root help is parsed once it yields entries; an empty, failed or unparseable capture keeps the static
+    # catalog and is retried after a short pause instead of on every Tab.
     $catalog = Get-OllamaCompletionCatalog
-    if ($catalog.Initialized) {
+    if ($catalog.Initialized -or [DateTime]::UtcNow -lt $catalog.RootHelpRetryUtc) {
         return
     }
 
+    $rootCommandEntries = @()
+    $rootFlagEntries = @()
     $rootHelpText = Invoke-OllamaCaptureText -Arguments @('--help')
     if (-not [string]::IsNullOrWhiteSpace($rootHelpText)) {
-        $rootCommandEntries = Get-OllamaCommandEntriesFromLines -Lines (Get-OllamaSectionLines -Text $rootHelpText -SectionHeader 'Available Commands:' -StopHeaders @('Flags:'))
+        # Parsers return nothing for unparseable help, so results are wrapped as arrays and the static
+        # catalog stays in place unless entries were found.
+        $rootCommandEntries = @(Get-OllamaCommandEntriesFromLines -Lines (Get-OllamaSectionLines -Text $rootHelpText -SectionHeader 'Available Commands:' -StopHeaders @('Flags:')))
         if ($rootCommandEntries.Count -gt 0) {
             $parsedCommands = New-Object System.Collections.Generic.List[object]
-            foreach ($entry in @($rootCommandEntries)) {
+            # Static commands missing from the help keep their routing; only the parsed ones are listed.
+            $parsedMap = [System.Collections.Generic.Dictionary[string, object]]::new($catalog.CommandMap, [System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($entry in $rootCommandEntries) {
                 if ($catalog.CommandMap.ContainsKey($entry.Name)) {
                     $spec = $catalog.CommandMap[$entry.Name]
                     $spec.Description = $entry.Description
-                    [void]$parsedCommands.Add($spec)
                 } else {
-                    [void]$parsedCommands.Add((New-OllamaCommandSpec -Name $entry.Name -Description $entry.Description -Positionals @() -Options @() -Aliases @()))
+                    $spec = New-OllamaCommandSpec -Name $entry.Name -Description $entry.Description -Positionals @() -Options @() -Aliases @()
                 }
+
+                [void]$parsedCommands.Add($spec)
+                $parsedMap[$spec.Name] = $spec
             }
 
+            # Every listed command is also in the routing map, so a newly discovered command reaches its own help.
             $catalog.Commands = @($parsedCommands.ToArray())
+            $catalog.CommandMap = $parsedMap
         }
 
-        $rootFlagEntries = Get-OllamaFlagEntriesFromLines -Lines (Get-OllamaSectionLines -Text $rootHelpText -SectionHeader 'Flags:' -StopHeaders @('Use "ollama [command] --help" for more information about a command.'))
+        $rootFlagEntries = @(Get-OllamaFlagEntriesFromLines -Lines (Get-OllamaSectionLines -Text $rootHelpText -SectionHeader 'Flags:' -StopHeaders @('Use "ollama [command] --help" for more information about a command.')))
         if ($rootFlagEntries.Count -gt 0) {
             $catalog.RootOptions = Merge-OllamaOptionOverlay -OverlayOptions $catalog.RootOptions -ParsedOptions $rootFlagEntries
         }
     }
 
-    $catalog.Initialized = $true
+    if ($rootCommandEntries.Count -gt 0 -or $rootFlagEntries.Count -gt 0) {
+        $catalog.Initialized = $true
+    } else {
+        $catalog.RootHelpRetryUtc = [DateTime]::UtcNow.AddSeconds(30)
+    }
 }
 
 function Resolve-OllamaCommandHelp {
@@ -480,11 +491,12 @@ function Resolve-OllamaCommandHelp {
     # Cobra command names are case-sensitive, so a wrong-case token ('RUN') must never be captured or cached; the
     # spec's own name is the key and the --help argument.
     $CommandName = $catalog.CommandMap[$CommandName].Name
-    if ($catalog.ParsedCommands.ContainsKey($CommandName)) {
+    if ($catalog.ParsedCommands.ContainsKey($CommandName) -and [DateTime]::UtcNow -lt $catalog.ParsedCommands[$CommandName]) {
         return
     }
 
-    $catalog.ParsedCommands[$CommandName] = $true
+    # Until the help parses, the command is retried after a short pause rather than on every Tab.
+    $catalog.ParsedCommands[$CommandName] = [DateTime]::UtcNow.AddSeconds(30)
     $helpText = Invoke-OllamaCaptureText -Arguments @($CommandName, '--help')
     if ([string]::IsNullOrWhiteSpace($helpText)) {
         return
@@ -502,10 +514,11 @@ function Resolve-OllamaCommandHelp {
     if ($flagEntries.Count -gt 0) {
         $catalog.CommandMap[$CommandName].Options =
             Merge-OllamaOptionOverlay -OverlayOptions $catalog.CommandMap[$CommandName].Options -ParsedOptions @($flagEntries.ToArray())
+        $catalog.ParsedCommands[$CommandName] = [DateTime]::MaxValue
     }
 
     if ($CommandName -eq 'launch') {
-        $integrationEntries = Get-OllamaCommandEntriesFromLines -Lines (Get-OllamaSectionLines -Text $helpText -SectionHeader 'Supported integrations:' -StopHeaders @('Examples:'))
+        $integrationEntries = @(Get-OllamaCommandEntriesFromLines -Lines (Get-OllamaSectionLines -Text $helpText -SectionHeader 'Supported integrations:' -StopHeaders @('Examples:')))
         if ($integrationEntries.Count -gt 0) {
             $catalog.LaunchIntegrations = @($integrationEntries)
         }
@@ -564,8 +577,9 @@ function Remove-OllamaOuterQuotes {
         return ''
     }
 
+    # An unquoted word only has backtick escapes to undo (my` model.txt).
     if ($null -eq (Get-OllamaQuoteCharacter -InputText $InputText)) {
-        return $InputText
+        return $InputText -replace '`(.)', '$1'
     }
 
     $tokens = $null
@@ -621,6 +635,12 @@ function Get-OllamaPathCompletions {
     # Candidates keep the typed directory text exactly (./, ..\, sub/); CompleteFilename rewrites its separators.
     $typedDirectory = $cleanInput.Substring(0, $cleanInput.LastIndexOfAny([char[]]@('\', '/')) + 1)
 
+    # A typed share (\\host\share\, //host/share/) or other nonlocal folder is never listed. $null is
+    # a handled no-result, so PowerShell's own file completion does not list it either.
+    if (-not (Test-OllamaLocalPath -Path $(if ($typedDirectory) { $typedDirectory } else { '.' }))) {
+        return $null
+    }
+
     $results = New-Object System.Collections.Generic.List[object]
     foreach ($item in [System.Management.Automation.CompletionCompleters]::CompleteFilename($cleanInput)) {
         # CompleteFilename quotes for PowerShell and wildcard-escapes the path, so unwrap it with the
@@ -666,16 +686,17 @@ function Get-OllamaPlaceholderCompletions {
         [string]$InlinePrefix = ''
     )
 
+    # A <placeholder> shows as written in the menu but is inserted as one quoted literal to edit,
+    # never as bare '<' redirection syntax.
     $results = New-Object System.Collections.Generic.List[object]
     foreach ($value in @($Values)) {
-        $completionText = if ([string]::IsNullOrEmpty($InlinePrefix)) { $value } else { $InlinePrefix + $value }
-        $matchPrefix = if ([string]::IsNullOrEmpty($InlinePrefix)) { $CurrentWord } else { $InlinePrefix + $CurrentWord }
-        if (-not [string]::IsNullOrEmpty($matchPrefix) -and
-            -not $completionText.StartsWith($matchPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (-not [string]::IsNullOrEmpty($CurrentWord) -and
+            -not $value.StartsWith($CurrentWord, [System.StringComparison]::OrdinalIgnoreCase)) {
             continue
         }
 
-        [void]$results.Add((New-OllamaCompletionResult -CompletionText $completionText -ResultType ([System.Management.Automation.CompletionResultType]::ParameterValue) -ToolTip $value))
+        $completionText = $InlinePrefix + (ConvertTo-OllamaQuotedValue -Value $value)
+        [void]$results.Add((New-OllamaCompletionResult -CompletionText $completionText -ListItemText $value -ResultType ([System.Management.Automation.CompletionResultType]::ParameterValue) -ToolTip $value))
     }
 
     if ($results.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($CurrentWord)) {
@@ -693,19 +714,55 @@ function Get-OllamaEnumCompletions {
         [string]$InlinePrefix = ''
     )
 
+    # A quoted value prefix (--format='j) is matched on its decoded text and keeps the typed quote.
+    $quoteCharacter = Get-OllamaQuoteCharacter -InputText $CurrentWord
+    $cleanWord = Remove-OllamaOuterQuotes -InputText $CurrentWord
+    if ($null -eq $cleanWord) {
+        return @()
+    }
+
     $results = New-Object System.Collections.Generic.List[object]
     foreach ($value in @($Values)) {
-        $completionText = if ([string]::IsNullOrEmpty($InlinePrefix)) { $value } else { $InlinePrefix + $value }
-        $matchPrefix = if ([string]::IsNullOrEmpty($InlinePrefix)) { $CurrentWord } else { $InlinePrefix + $CurrentWord }
-        if (-not [string]::IsNullOrEmpty($matchPrefix) -and
-            -not $completionText.StartsWith($matchPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (-not $value.StartsWith($cleanWord, [System.StringComparison]::OrdinalIgnoreCase)) {
             continue
         }
 
+        $completionText = $InlinePrefix + (ConvertTo-OllamaQuotedValue -Value $value -QuoteCharacter $quoteCharacter)
         [void]$results.Add((New-OllamaCompletionResult -CompletionText $completionText -ResultType ([System.Management.Automation.CompletionResultType]::ParameterValue) -ToolTip $value))
     }
 
     @($results.ToArray())
+}
+
+function Test-OllamaLocalPath {
+    # True only when a path resolves, without touching it, to a local FileSystem location:
+    # UNC in either spelling, a drive whose root is a share, a network drive letter and
+    # non-filesystem providers are all nonlocal.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    try {
+        $provider = $null
+        $drive = $null
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    # The path root, not a drive letter, names the volume, so a Linux or macOS path qualifies too.
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
 }
 
 function Get-OllamaLocalModelName {
@@ -724,9 +781,10 @@ function Get-OllamaLocalModelName {
         return $catalog.LocalModelNames
     }
 
+    # A models root on a share or other nonlocal location is never tested or enumerated on Tab.
     $names = New-Object System.Collections.Generic.List[string]
     $manifests = [System.IO.Path]::Combine($root, 'manifests')
-    if ([System.IO.Directory]::Exists($manifests)) {
+    if ((Test-OllamaLocalPath -Path $root) -and [System.IO.Directory]::Exists($manifests)) {
         try {
             $options = [System.IO.EnumerationOptions]::new()
             $options.RecurseSubdirectories = $true
@@ -798,17 +856,10 @@ function Get-OllamaCompletionLine {
         [int]$CursorPosition
     )
 
-    $line = if ($CommandAst.Extent -and $null -ne $CommandAst.Extent.Text) {
-        $CommandAst.Extent.Text
-    } else {
-        ''
-    }
-
-    $relativeCursor = if ($CommandAst.Extent) {
-        $CursorPosition - $CommandAst.Extent.StartOffset
-    } else {
-        $CursorPosition
-    }
+    # The line starts at the command name, so an invocation operator (& ollama, . ollama) is not read as a word.
+    $baseOffset = $CommandAst.CommandElements[0].Extent.StartOffset
+    $line = $CommandAst.Extent.Text.Substring($baseOffset - $CommandAst.Extent.StartOffset)
+    $relativeCursor = $CursorPosition - $baseOffset
 
     $line + (' ' * [Math]::Max(0, $relativeCursor - $line.Length))
 }
@@ -830,10 +881,13 @@ function Get-OllamaTokenState {
 
     $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
     $prefix = $Line.Substring(0, $safeCursor)
-    $hasTrailingSpace = $prefix -match '\s$'
     # A word runs through quoted parts (ASCII or typographic, escapes included), so 'a b' and --file='a b' stay
     # whole. A quote still being typed has no partner yet, so both quoted forms accept a missing closing quote.
-    $allTokens = @([regex]::Matches($prefix, '(?:["\u201C-\u201E](?:[^"`\u201C-\u201E]|`.)*["\u201C-\u201E]?|[''\u2018-\u201B](?:[^''\u2018-\u201B]|[''\u2018-\u201B]{2})*[''\u2018-\u201B]?|[^\s''"\u2018-\u201E])+') | ForEach-Object { $_.Value })
+    # Outside quotes a backtick escapes the next character (my` f is one word), even a space.
+    $tokenMatches = @([regex]::Matches($prefix, '(?:["\u201C-\u201E](?:[^"`\u201C-\u201E]|`.)*["\u201C-\u201E]?|[''\u2018-\u201B](?:[^''\u2018-\u201B]|[''\u2018-\u201B]{2})*[''\u2018-\u201B]?|`.?|[^\s''"`\u2018-\u201E])+'))
+    $allTokens = @($tokenMatches | ForEach-Object { $_.Value })
+    # Whitespace ends the word only outside a quote: inside an open quote ("my ) the last token runs to the cursor.
+    $hasTrailingSpace = $tokenMatches.Count -eq 0 -or ($tokenMatches[-1].Index + $tokenMatches[-1].Length) -lt $prefix.Length
 
     if ($hasTrailingSpace) {
         return [pscustomobject]@{
@@ -854,6 +908,22 @@ function Get-OllamaTokenState {
         TokensBeforeCurrent = if ($allTokens.Count -gt 2) { @($allTokens[1..($allTokens.Count - 2)]) } else { @() }
         AllTokens           = $allTokens
     }
+}
+
+function ConvertFrom-OllamaSettledToken {
+    # The constant value PowerShell passes for a settled word ('run', "run", r`un, --format='json'), read by
+    # the parser without evaluating anything; a word that is not one constant keeps its typed text.
+    param([string]$Token)
+
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput('x ' + $Token, [ref]$null, [ref]$parseErrors)
+    $command = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)
+    if ($parseErrors.Count -eq 0 -and $command -and $command.CommandElements.Count -eq 2 -and
+        $command.CommandElements[1] -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $command.CommandElements[1].Value
+    }
+
+    $Token
 }
 
 function Get-OllamaCommandSpec {
@@ -934,7 +1004,7 @@ function Get-OllamaCommandContext {
 
             if ($token.StartsWith('-')) {
                 $rootOption = Get-OllamaOptionSpec -CommandName $null -Token $token
-                if ($rootOption -and $rootOption.ValueKind -and ($token -notlike '*=*')) {
+                if ($rootOption -and $rootOption.ValueKind -and -not $rootOption.InlineOnly -and ($token -notlike '*=*')) {
                     $pendingOption = $rootOption
                 }
 
@@ -1046,8 +1116,10 @@ function Get-OllamaOptionCompletions {
 
         New-OllamaCompletionResult -CompletionText $option.Token -ResultType ([System.Management.Automation.CompletionResultType]::ParameterName) -ToolTip $option.Description
 
-        # An inline-only flag typed in full also offers its legal --flag=value forms.
-        if ($option.InlineOnly -and $option.ValueKind -and $option.Token.Equals($CurrentWord, [System.StringComparison]::OrdinalIgnoreCase)) {
+        # An inline-only flag typed in full also offers its legal --flag=value forms. A plain boolean switch
+        # keeps just its bare form there; its =true/=false forms are offered after '--flag='.
+        $plainSwitch = $option.ValueKind -eq 'Boolean' -and -not $option.OptionalValue
+        if ($option.InlineOnly -and $option.ValueKind -and -not $plainSwitch -and $option.Token.Equals($CurrentWord, [System.StringComparison]::OrdinalIgnoreCase)) {
             foreach ($item in @(Get-OllamaValueCompletions -CommandName $CommandName -ValueKind $option.ValueKind -CurrentWord '' -InlinePrefix ($option.Token + '='))) {
                 $item
             }
@@ -1058,25 +1130,32 @@ function Get-OllamaOptionCompletions {
 function Get-OllamaRootCommandCompletions {
     param([string]$CurrentWord)
 
+    # A quoted word ('ru) is matched on its decoded text and the names keep the typed quote.
+    $quoteCharacter = Get-OllamaQuoteCharacter -InputText $CurrentWord
+    $cleanWord = Remove-OllamaOuterQuotes -InputText $CurrentWord
+    if ($null -eq $cleanWord) {
+        return @()
+    }
+
     $catalog = Get-OllamaCompletionCatalog
     $results = New-Object System.Collections.Generic.List[object]
 
     foreach ($command in @($catalog.Commands)) {
-        if ([string]::IsNullOrEmpty($CurrentWord) -or
-            $command.Name.StartsWith($CurrentWord, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ([string]::IsNullOrEmpty($cleanWord) -or
+            $command.Name.StartsWith($cleanWord, [System.StringComparison]::OrdinalIgnoreCase)) {
             [void]$results.Add((
-                New-OllamaCompletionResult -CompletionText $command.Name -ResultType ([System.Management.Automation.CompletionResultType]::ParameterValue) -ToolTip $command.Description
+                New-OllamaCompletionResult -CompletionText (ConvertTo-OllamaQuotedValue -Value $command.Name -QuoteCharacter $quoteCharacter) -ListItemText $command.Name -ResultType ([System.Management.Automation.CompletionResultType]::ParameterValue) -ToolTip $command.Description
             ))
         }
 
         foreach ($alias in @($command.Aliases)) {
-            if (-not [string]::IsNullOrEmpty($CurrentWord) -and
-                -not $alias.StartsWith($CurrentWord, [System.StringComparison]::OrdinalIgnoreCase)) {
+            if (-not [string]::IsNullOrEmpty($cleanWord) -and
+                -not $alias.StartsWith($cleanWord, [System.StringComparison]::OrdinalIgnoreCase)) {
                 continue
             }
 
             [void]$results.Add((
-                New-OllamaCompletionResult -CompletionText $alias -ResultType ([System.Management.Automation.CompletionResultType]::ParameterValue) -ToolTip ('Alias for {0} - {1}' -f $command.Name, $command.Description)
+                New-OllamaCompletionResult -CompletionText (ConvertTo-OllamaQuotedValue -Value $alias -QuoteCharacter $quoteCharacter) -ListItemText $alias -ResultType ([System.Management.Automation.CompletionResultType]::ParameterValue) -ToolTip ('Alias for {0} - {1}' -f $command.Name, $command.Description)
             ))
         }
     }
@@ -1087,13 +1166,19 @@ function Get-OllamaRootCommandCompletions {
 function Get-OllamaLaunchIntegrationCompletions {
     param([string]$CurrentWord)
 
+    $quoteCharacter = Get-OllamaQuoteCharacter -InputText $CurrentWord
+    $cleanWord = Remove-OllamaOuterQuotes -InputText $CurrentWord
+    if ($null -eq $cleanWord) {
+        return
+    }
+
     foreach ($integration in @((Get-OllamaCompletionCatalog).LaunchIntegrations)) {
-        if (-not [string]::IsNullOrEmpty($CurrentWord) -and
-            -not $integration.Name.StartsWith($CurrentWord, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (-not [string]::IsNullOrEmpty($cleanWord) -and
+            -not $integration.Name.StartsWith($cleanWord, [System.StringComparison]::OrdinalIgnoreCase)) {
             continue
         }
 
-        New-OllamaCompletionResult -CompletionText $integration.Name -ResultType ([System.Management.Automation.CompletionResultType]::ParameterValue) -ToolTip $integration.Description
+        New-OllamaCompletionResult -CompletionText (ConvertTo-OllamaQuotedValue -Value $integration.Name -QuoteCharacter $quoteCharacter) -ListItemText $integration.Name -ResultType ([System.Management.Automation.CompletionResultType]::ParameterValue) -ToolTip $integration.Description
     }
 }
 
@@ -1229,15 +1314,11 @@ function Complete-Ollama {
     Initialize-OllamaCompletionCatalog
 
     $completionLine = Get-OllamaCompletionLine -CommandAst $commandAst -CursorPosition $cursorPosition
-    $relativeCursor = if ($commandAst.Extent) {
-        $cursorPosition - $commandAst.Extent.StartOffset
-    } else {
-        $cursorPosition
-    }
+    $relativeCursor = $cursorPosition - $commandAst.CommandElements[0].Extent.StartOffset
 
     $tokenState = Get-OllamaTokenState -Line $completionLine -CursorPosition $relativeCursor -Fallback $wordToComplete
     $currentWord = $tokenState.CurrentWord
-    $tokensBeforeCurrent = @($tokenState.TokensBeforeCurrent)
+    $tokensBeforeCurrent = @($tokenState.TokensBeforeCurrent | ForEach-Object { ConvertFrom-OllamaSettledToken -Token $_ })
 
     if (($tokensBeforeCurrent.Count -eq 0) -and ($currentWord -match '^(?i)ollama(?:\.exe)?$')) {
         $currentWord = ''

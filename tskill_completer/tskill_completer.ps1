@@ -35,48 +35,82 @@ function New-TskillCompletionResult {
     param(
         [string]$CompletionText,
         [string]$ResultType,
-        [string]$ToolTip
+        [string]$ToolTip,
+        [string]$ListItemText
     )
 
     if ([string]::IsNullOrWhiteSpace($ToolTip)) {
         $ToolTip = $CompletionText
     }
 
+    if ([string]::IsNullOrWhiteSpace($ListItemText)) {
+        $ListItemText = $CompletionText
+    }
+
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
-        $CompletionText,
+        $ListItemText,
         $ResultType,
         $ToolTip
     )
 }
 
-function Get-TskillCurrentToken {
+function Get-TskillElementValue {
+    # The argument tskill receives for a settled element: a quoted or escaped constant by its
+    # value, anything else by its source text. Nothing is evaluated.
+    param([System.Management.Automation.Language.Ast]$Element)
+
+    if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $Element.Value
+    }
+
+    $Element.Extent.Text
+}
+
+function ConvertFrom-TskillTypedWord {
+    # The value of a typed word. A word opened with a quote (ASCII or typographic), or a bare
+    # word with backtick escapes, is read by the PowerShell tokenizer, which drops the quotes
+    # and undoes the escapes without evaluating anything. A word that does not read as one
+    # string (a variable such as $x`y) is kept as typed.
+    param([string]$Value)
+
+    if ($Value -notmatch '^[''"\u2018-\u201E]' -and -not $Value.Contains('`')) {
+        return $Value
+    }
+
+    $tokens = $null
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens[0] -isnot [System.Management.Automation.Language.StringToken]) {
+        return $Value
+    }
+
+    [string]$tokens[0].Value
+}
+
+function ConvertTo-TskillQuotedValue {
+    # Renders a value as one literal PowerShell argument: bare when safe and no quote was
+    # typed, otherwise in the quote the user typed (single by default). Whitespace and the
+    # argument-mode metacharacters ($, backtick, ;, |, #, parentheses, braces, quotes and the
+    # typographic quotes) would split or change a bare word.
     param(
-        [string]$Line,
-        [int]$CursorPosition,
-        [string]$Fallback
+        [string]$Value,
+        [string]$QuoteChar = ''
     )
 
-    if ([string]::IsNullOrEmpty($Line)) {
-        return $Fallback
+    if (-not $QuoteChar) {
+        if ($Value -notmatch '[\s{}();,|&<>''"`$@#\u2018-\u201E]' -and $Value -notmatch '^[-\u2013-\u2015]') {
+            return $Value
+        }
+
+        $QuoteChar = "'"
     }
 
-    if ($CursorPosition -gt $Line.Length) {
-        return ''
+    if ($QuoteChar -match '^[''\u2018-\u201B]$') {
+        return $QuoteChar + ($Value -replace '([''\u2018-\u201B])', '$1$1') + $QuoteChar
     }
 
-    $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
-    $prefix = $Line.Substring(0, $safeCursor)
-    if ($prefix -match '\s$') {
-        return ''
-    }
-
-    $parts = @([regex]::Matches($prefix, '"[^"]*"|\S+') | ForEach-Object { $_.Value })
-    if ($parts.Count -gt 0) {
-        return $parts[-1]
-    }
-
-    $Fallback
+    $QuoteChar + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + $QuoteChar
 }
 
 function Update-TskillProcessCache {
@@ -178,11 +212,14 @@ function Get-TskillProcessCompletions {
 
     Update-TskillProcessCache
 
-    $prefix = if ([string]::IsNullOrEmpty($CurrentWord)) { '' } else { $CurrentWord.Trim('"') }
+    # The typed word is matched by its value; each name is inserted as one literal argument
+    # (quoted when it holds whitespace or a metacharacter) and listed raw.
+    $prefix = ConvertFrom-TskillTypedWord -Value $CurrentWord
+    $quoteChar = if ($CurrentWord -match '^[''"\u2018-\u201E]') { $CurrentWord.Substring(0, 1) } else { '' }
     $script:TskillCompletionCatalog.ProcessEntries |
         Where-Object { $_.CompletionText -like ([System.Management.Automation.WildcardPattern]::Escape($prefix) + '*') } |
         ForEach-Object {
-            New-TskillCompletionResult -CompletionText $_.CompletionText -ResultType $_.ResultType -ToolTip $_.ToolTip
+            New-TskillCompletionResult -CompletionText (ConvertTo-TskillQuotedValue -Value $_.CompletionText -QuoteChar $quoteChar) -ListItemText $_.CompletionText -ResultType $_.ResultType -ToolTip $_.ToolTip
         }
 }
 
@@ -247,6 +284,7 @@ function Get-TskillServerValueCompletions {
 }
 
 function Complete-Tskill {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'wordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; wordToComplete spans past the cursor.')]
     param(
         [string]$wordToComplete,
         [System.Management.Automation.Language.CommandAst]$commandAst,
@@ -257,32 +295,54 @@ function Complete-Tskill {
         return @()
     }
 
-    $line = $commandAst.ToString()
-    $safeCursor = [Math]::Min([Math]::Max($cursorPosition - $commandAst.Extent.StartOffset, 0), $line.Length)
-    $linePrefix = $line.Substring(0, $safeCursor)
-    $commandTokens = @([regex]::Matches($linePrefix, '"[^"]*"|\S+') | ForEach-Object { $_.Value })
-    [object[]]$argumentTokens = if ($commandTokens.Count -gt 1) {
-        @($commandTokens | Select-Object -Skip 1)
-    } else {
-        @()
+    # The arguments are the command's own elements after the command name, so a leading '&'
+    # or an earlier statement is never read as a target. The current word is the element under
+    # the cursor cut at the cursor ('/I^junk' completes '/I').
+    $tokensBeforeCurrent = @()
+    $currentWord = ''
+    $currentElement = ''
+    $serverName = $null
+    foreach ($element in ($commandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        $isCurrent = $extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $extent.EndOffset
+        if ($isCurrent) {
+            $currentWord = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset)
+            $currentElement = $extent.Text
+            continue
+        }
+
+        # The target server decides what a process or session ID means wherever /SERVER:
+        # stands on the line, so it is read from both sides of the cursor.
+        $value = Get-TskillElementValue -Element $element
+        if ($value -match '^/SERVER:(?<name>.+)$') {
+            $serverName = $Matches['name']
+        }
+
+        if ($extent.EndOffset -lt $cursorPosition) {
+            $tokensBeforeCurrent += $value
+        }
     }
 
-    $currentWord = if ([string]::IsNullOrEmpty($wordToComplete)) {
-        Get-TskillCurrentToken -Line $line -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
-    } else {
-        $wordToComplete
-    }
-
-    $hasTrailingSpace = [string]::IsNullOrEmpty($currentWord) -and (($linePrefix -match '\s$') -or (($cursorPosition - $commandAst.Extent.StartOffset) -gt $line.Length))
-    [object[]]$tokensBeforeCurrent = if ($hasTrailingSpace) {
-        @($argumentTokens)
-    } elseif ($argumentTokens.Count -gt 0) {
-        @($argumentTokens | Select-Object -First ($argumentTokens.Count - 1))
-    } else {
-        @()
-    }
+    # Process names, process IDs and session IDs are host-specific: for another server the
+    # local inventory would name unrelated tasks, and that server is never queried on Tab.
+    # A typed word is kept as it is; an empty slot gets nothing (a null result, which
+    # PowerShell 7.7+ reads as "no completions").
+    $remoteServer = $null -ne $serverName -and
+        -not ($serverName -in @($env:COMPUTERNAME, 'localhost', '.'))
 
     $expectedInlineValueOption = Get-TskillExpectedInlineValueOption -CurrentWord $currentWord
+    if ($remoteServer -and ($expectedInlineValueOption -eq '/ID:' -or ($null -eq $expectedInlineValueOption -and -not $currentWord.StartsWith('/')))) {
+        if ($currentWord.Length -gt 0) {
+            return @(New-TskillCompletionResult -CompletionText $currentElement -ResultType 'ParameterValue' -ToolTip "Local processes and sessions are not offered for server $serverName.")
+        }
+
+        if ($PSVersionTable.PSVersion -ge [version]'7.7') {
+            return $null
+        }
+
+        return @()
+    }
+
     switch ($expectedInlineValueOption) {
         '/ID:' {
             return @(Get-TskillSessionIdCompletions -CurrentWord $currentWord)

@@ -12,7 +12,7 @@ function Get-ExprCompletionOptions {
     $fallbackOptions = @('--help', '--version')
     $commandCandidates = @('expr.exe', 'expr')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -311,8 +311,10 @@ function Complete-Expr {
     )
     $state = Get-ExprGrammarState -Words $priorWords
 
+    # Nothing follows --help or --version; $null is a handled no-result, so PowerShell's file
+    # completion is not offered either.
     if ($state.Terminal) {
-        return
+        return $null
     }
 
     if ($state.Mode -eq 'Operator') {
@@ -321,7 +323,11 @@ function Complete-Expr {
 
     if ($state.Slot) {
         if ([string]::IsNullOrEmpty($currentWord)) {
-            return New-ExprCompletionResult -CompletionText $state.Slot -ListItemText $state.Slot -ResultType 'ParameterValue' -ToolTip $state.SlotTip
+            # The slot name is the menu label only; accepting it inserts an editable example
+            # without glob characters, which the Windows expr builds would expand.
+            $examples = @{ '<string>' = 'abc'; '<regexp>' = 'a.c'; '<pos>' = '1'; '<length>' = '2'; '<chars>' = 'bc'; '<token>' = 'match' }
+            $example = $examples[$state.Slot]
+            return New-ExprCompletionResult -CompletionText $example -ListItemText $state.Slot -ResultType 'ParameterValue' -ToolTip ($state.SlotTip + ' Inserts the example ' + $example + '.')
         }
         if ($state.Slot -ceq '<token>') {
             return

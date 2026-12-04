@@ -76,16 +76,26 @@ function New-ProcDumpCompletionResult {
     param(
         [string]$CompletionText,
         [string]$ResultType,
-        [string]$ToolTip
+        [string]$ToolTip,
+        [string]$ListItemText
     )
 
     if ([string]::IsNullOrWhiteSpace($ToolTip)) {
         $ToolTip = $CompletionText
     }
 
+    if ([string]::IsNullOrWhiteSpace($ListItemText)) {
+        $ListItemText = $CompletionText
+    }
+
+    # A '<name>' placeholder is menu text only: '<' is a redirection, so it inserts an empty
+    # quoted value to fill in, or just the option prefix typed before it.
+    if ($CompletionText -match '^(?<lead>[^<>]*)<[^<>]+>$') {
+        $CompletionText = if ($Matches.lead) { $Matches.lead } else { "''" }
+    }
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
-        $CompletionText,
+        $ListItemText,
         $ResultType,
         $ToolTip
     )
@@ -132,6 +142,64 @@ function Remove-ProcDumpOuterQuotes {
     }
 
     $Value.TrimStart('"')
+}
+
+function Get-ProcDumpElementValue {
+    # The value ProcDump receives for a settled element: a quoted or backtick-escaped constant
+    # reads like the bare word. Anything that would need evaluating keeps its source text and
+    # is never run.
+    param([System.Management.Automation.Language.Ast]$Element)
+
+    if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $Element.Value
+    }
+
+    if ($Element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $Element.NestedExpressions.Count -eq 0) {
+        return $Element.Value
+    }
+
+    $Element.Extent.Text
+}
+
+function ConvertFrom-ProcDumpTypedValue {
+    # The typed text and its opening quote; matching uses the text inside the quote.
+    param([string]$Value)
+
+    $quote = ''
+    $text = [string]$Value
+    if ($text.Length -gt 0 -and ($text[0] -eq [char]"'" -or $text[0] -eq [char]'"')) {
+        $quote = [string]$text[0]
+        $text = $text.Substring(1)
+        if ($text.EndsWith($quote)) {
+            $text = $text.Substring(0, $text.Length - 1)
+        }
+    }
+
+    [pscustomobject]@{
+        Text  = $text
+        Quote = $quote
+    }
+}
+
+function ConvertTo-ProcDumpArgument {
+    # Renders a value as one PowerShell argument: in the quote the user typed, otherwise bare
+    # when safe and single-quoted when it holds whitespace, PowerShell syntax or a
+    # typographic quote (U+2018-U+201E). Inside single quotes every single-quote character is
+    # doubled; inside double quotes ` " $ and the typographic double quotes take a backtick.
+    param(
+        [string]$Value,
+        [string]$Quote
+    )
+
+    if ($Quote -eq '"') {
+        return '"' + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + '"'
+    }
+
+    if ($Quote -eq "'" -or $Value -match '[\s{}();,|&<>''"`$\u2018-\u201E]' -or $Value -match '^[@#]') {
+        return "'" + ($Value -replace "(['\u2018-\u201B])", '$1$1') + "'"
+    }
+
+    $Value
 }
 
 function Update-ProcDumpProcessCache {
@@ -241,16 +309,19 @@ function Get-ProcDumpSampleValueResults {
         [string]$ToolTip
     )
 
-    $typedValue = Remove-ProcDumpOuterQuotes -Value $CurrentValue
+    $typed = ConvertFrom-ProcDumpTypedValue -Value $CurrentValue
+    $typedValue = $typed.Text
     $results = [System.Collections.Generic.List[object]]::new()
 
+    # A sample is inserted as one literal argument ('\Process(*)\Handle Count'), in the quote
+    # the user typed; the raw sample stays the list text.
     foreach ($sample in $Samples) {
         if (-not [string]::IsNullOrWhiteSpace($typedValue) -and
             -not $sample.StartsWith($typedValue, [System.StringComparison]::OrdinalIgnoreCase)) {
             continue
         }
 
-        $results.Add((New-ProcDumpCompletionResult -CompletionText $sample -ResultType 'ParameterValue' -ToolTip $ToolTip))
+        $results.Add((New-ProcDumpCompletionResult -CompletionText (ConvertTo-ProcDumpArgument -Value $sample -Quote $typed.Quote) -ListItemText $sample -ResultType 'ParameterValue' -ToolTip $ToolTip))
     }
 
     if (($Placeholder -notin $Samples) -and
@@ -274,14 +345,16 @@ function Get-ProcDumpProcessCompletions {
 
     Update-ProcDumpProcessCache
 
-    $typedValue = Remove-ProcDumpOuterQuotes -Value $CurrentWord
+    # Each name is inserted as one literal argument ('Alpha Process'), in the quote the user
+    # typed; the raw name stays the list text.
+    $typed = ConvertFrom-ProcDumpTypedValue -Value $CurrentWord
     $results = $script:ProcDumpCompletionCatalog.ProcessEntries |
         Where-Object {
             (-not $IdsOnly -or $_.CompletionText -match '^\d+$') -and
-            ([string]::IsNullOrWhiteSpace($typedValue) -or $_.CompletionText.StartsWith($typedValue, [System.StringComparison]::OrdinalIgnoreCase))
+            ([string]::IsNullOrWhiteSpace($typed.Text) -or $_.CompletionText.StartsWith($typed.Text, [System.StringComparison]::OrdinalIgnoreCase))
         } |
         ForEach-Object {
-            New-ProcDumpCompletionResult -CompletionText $_.CompletionText -ResultType $_.ResultType -ToolTip $_.ToolTip
+            New-ProcDumpCompletionResult -CompletionText (ConvertTo-ProcDumpArgument -Value $_.CompletionText -Quote $typed.Quote) -ListItemText $_.CompletionText -ResultType $_.ResultType -ToolTip $_.ToolTip
         }
 
     if (@($results).Count -gt 0) {
@@ -409,8 +482,10 @@ function Get-ProcDumpCommandState {
                 break
             }
 
+            # The clone limit is optional (1..5): only a valid count is consumed, so a
+            # process or service name after a bare -r stays the target.
             $nextToken = [string]$TokensBeforeCurrent[$index + 1]
-            if (-not [string]::IsNullOrWhiteSpace($nextToken) -and -not $nextToken.StartsWith('-')) {
+            if ($nextToken -match '^[1-5]$') {
                 $index++
             }
 
@@ -505,26 +580,23 @@ function Complete-ProcDump {
     )
 
     $line = $commandAst.ToString()
-    $safeCursor = [Math]::Min([Math]::Max($cursorPosition - $commandAst.Extent.StartOffset, 0), $line.Length)
-    $linePrefix = $line.Substring(0, $safeCursor)
-    $commandTokens = @([regex]::Matches($linePrefix, '"[^"]*"|\S+') | ForEach-Object { $_.Value })
-    # Wrap the whole if-expression in @(): an [object[]]-constrained assignment from a
-    # branch that yields nothing binds $null, and re-wrapping that $null manufactures a
-    # one-element array holding $null, which would make every Count -eq 0 test false.
-    $argumentTokens = @(if ($commandTokens.Count -gt 1) { $commandTokens | Select-Object -Skip 1 })
-
     $currentWord = if ([string]::IsNullOrEmpty($wordToComplete)) {
         Get-ProcDumpCurrentToken -Line $line -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
     } else {
         $wordToComplete
     }
 
-    $hasTrailingSpace = [string]::IsNullOrEmpty($currentWord) -and (($linePrefix -match '\s$') -or (($cursorPosition - $commandAst.Extent.StartOffset) -gt $line.Length))
-    $tokensBeforeCurrent = @(if ($hasTrailingSpace) {
-            $argumentTokens
-        } elseif ($argumentTokens.Count -gt 0) {
-            $argumentTokens | Select-Object -First ($argumentTokens.Count - 1)
-        })
+    # Settled words are the parser's elements that end before the word under the cursor, so
+    # a quoted '-dc' comment with spaces is one word, read by the value ProcDump receives.
+    $settled = [System.Collections.Generic.List[object]]::new()
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $cursorPosition) {
+            break
+        }
+
+        $settled.Add((Get-ProcDumpElementValue -Element $element))
+    }
+    $tokensBeforeCurrent = $settled.ToArray()
 
     $state = Get-ProcDumpCommandState -TokensBeforeCurrent $tokensBeforeCurrent
 
@@ -540,6 +612,12 @@ function Complete-ProcDump {
     # value; without this the sample helper echoes the bare '-' and hides every switch.
     if ($state.ValueContext -and $typedDash -and ([string]$state.ValueContext.Switch) -in @('-r', '-i')) {
         return @(Get-ProcDumpSwitchCompletions -CurrentWord $currentWord -State $state -NoArgumentsYet:($tokensBeforeCurrent.Count -eq 0))
+    }
+
+    # The -r clone limit is optional too: a word that cannot be a count (1..5) is the target.
+    if ($state.ValueContext -and ([string]$state.ValueContext.Switch) -eq '-r' -and
+        -not [string]::IsNullOrEmpty($currentWord) -and (ConvertFrom-ProcDumpTypedValue -Value $currentWord).Text -notmatch '^[1-5]$') {
+        $state.ValueContext = $null
     }
 
     if ($state.ValueContext) {
@@ -623,7 +701,9 @@ function Complete-ProcDump {
 
         switch ($state.Mode) {
             'uninstall' {
-                $results.Add((New-ProcDumpCompletionResult -CompletionText '<no-more-arguments>' -ResultType 'ParameterValue' -ToolTip 'Uninstall usage is "procdump.exe -u" with no additional options.'))
+                # Uninstall usage is "procdump.exe -u" with no additional options: a handled
+                # no-result, so filename completion does not run either.
+                return $null
             }
             'install' {
                 if ($state.Positionals.Count -eq 0) {

@@ -90,6 +90,8 @@ For example, it can generate completions shaped like:
 
 Filter names and valid operators are sourced from `tasklist.exe /?`.
 
+The expression is one double-quoted PowerShell argument, so every character that is special inside double quotes (`$`, backtick, `"` and the typographic double quotes) is backtick-escaped: a window title `Quarterly $draft` completes as ``"WINDOWTITLE eq Quarterly `$draft"``, which tasklist receives unchanged instead of PowerShell expanding `$draft`. A typed value with such escapes is matched by its text.
+
 ### Runtime-backed filter values
 
 For selected filters, the script gathers live values and caches them for a short period:
@@ -101,6 +103,8 @@ For selected filters, the script gathers live values and caches them for a short
 - `MODULES` from `tasklist.exe /M /FO CSV /NH` (60-second cache), narrowed on the typed prefix and capped at 500 entries; this replaces `Get-Process -Module`, which took seconds and left access-denied records in `$Error`
 
 Every `tasklist.exe` call is read-only, runs with stdin closed and is bounded by a 5-second timeout.
+
+These values describe only this computer. When `/S <system>` names another computer (anywhere on the line outside the expression being typed), the runtime-backed filters offer no values and nothing is read or queried; only the fixed `STATUS`, `CPUTIME` and `MEMUSAGE` hints remain. `/S` naming this computer, `localhost` or `.` keeps the local values.
 
 The `STATUS` filter uses documented values, and `CPUTIME` / `MEMUSAGE` use small built-in sample values.
 
@@ -144,7 +148,7 @@ tasklist /FI "IMAGENAME eq <TAB>
 
 ## Limitations / notes
 
-- The completer recognizes `/S`, `/U`, `/P`, and `/M` as value-taking options, but it does not generate value suggestions for them.
+- The completer recognizes `/S`, `/U`, `/P`, and `/M` as value-taking options, but it does not generate value suggestions for them. The `/P` password slot returns `$null`, typed or empty: a handled answer with no completions, so the password is never echoed or replaced by a file name.
 - `/FI` completion is focused on quoted filter expressions.
 - Some filter values come from live system state, so suggestions can change between invocations.
 - Runtime-backed suggestions depend on the commands and process metadata being accessible in the current session.

@@ -77,7 +77,9 @@ The completer supports the documented remote token shapes without trying to enum
 - comma-separated lists as one token, for example `\\server1,\\server2`
 - `@file`
 
-For `@file`, the completer uses local filesystem completion and preserves directory navigation by returning container results with a trailing path separator.
+For `@file`, the completer uses local filesystem completion and preserves directory navigation by returning container results with a trailing path separator. Only a directory on a local FileSystem drive is listed: a UNC path in either spelling (`\\server\share\` or `//server/share/`), a mapped network drive, an unknown drive or a non-FileSystem drive is never tested or enumerated, and the typed word is kept as it is.
+
+A bare `@` before a path (`@.\ho`, `@..\list`) is an unrecognized token in PowerShell, so the parser splits it from the path and Tab replaces only the path. Those results are written as `('@.\hosts.txt')`: the line becomes `@('@.\hosts.txt')`, which passes `@.\hosts.txt` to PsGetsid as one argument. With the cursor between that bare `@` and the path after it, Tab leaves the line unchanged. Typing `'@`, `"@` or `` `@ `` avoids that form.
 
 ### Remote credential handling
 One switch model serves every position:
@@ -93,7 +95,7 @@ The value slots provide placeholder hints:
 - `-p`:
   - `<password>`
 
-If the current token is already a free-form value, the completer echoes it back as a value completion so PowerShell does not fall back to file paths.
+If the current token is already a free-form value, the completer echoes it back as a value completion so PowerShell does not fall back to file paths. Hints are matched on the text left of the cursor, but the echo is the whole word, so Tab with the cursor mid-word (`Sample|Identity`) leaves the word unchanged.
 
 ### Help handling
 `-?` and `/?` are treated as terminal help triggers.
@@ -156,4 +158,4 @@ psgetsid \\localhost Administrator<TAB>
 - It does not try to discover remote computers or parse computer-name files.
 - `-u` and `-p` are intentionally withheld before a remote target because local runtime probing showed they are remote-context switches.
 - `-?` and `/?` are modeled as terminal help paths even though `-nobanner` may still appear separately in the syntax surface.
-- In PowerShell, partially typed `@file` operands may complete more reliably when the whole token is quoted, for example `"@R<TAB>"`, because bare `@name` text can run into parser ambiguity before native completion runs.
+- A bare `@name` without a directory (`@R<TAB>`) is a PowerShell splat, so native completion never runs for it; quote the token (`"@R<TAB>"`) or start it with a directory (`@.\R<TAB>`).

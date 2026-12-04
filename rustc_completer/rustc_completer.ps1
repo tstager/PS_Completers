@@ -77,7 +77,8 @@ function Get-RustcTokenState {
         [void]$builder.Append($character)
     }
 
-    $hasTrailingSpace = $prefix -match '\s$'
+    # Whitespace inside an open quote belongs to the word being completed.
+    $hasTrailingSpace = -not $openQuote -and $prefix -match '\s$'
     if ($builder.Length -gt 0) {
         [void]$tokens.Add($builder.ToString())
     }
@@ -196,9 +197,50 @@ function Split-RustcPathToken {
     [pscustomobject]@{ Prefix = $prefix; Parent = $prefix; Leaf = $Value.Substring($index + 1) }
 }
 
+function Test-RustcLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it. The root
+    # comes from GetPathRoot, so a local path on Linux or macOS ('/home/me') passes too.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-RustcPathCompletions {
+    # CurrentToken is the word up to the cursor and RestOfWord the typed text after it: an
+    # echo returns both, the whole word PowerShell replaces.
     param(
         [string]$CurrentToken,
+        [string]$RestOfWord = '',
         [bool]$DirectoriesOnly = $false,
         [bool]$FilesOnly = $false,
         [bool]$RustSourceOnly = $false
@@ -208,6 +250,18 @@ function Get-RustcPathCompletions {
     $clean = Remove-RustcOuterQuotes -Value $raw
     $split = Split-RustcPathToken -Value $clean
     $leaf = $split.Leaf
+
+    # Only a local file system directory is listed. Anything else (a typed UNC path in
+    # either spelling included) echoes the typed word, so PowerShell's own file
+    # completion does not retry the same location.
+    if ($clean -match '^[\\/]{2}' -or -not (Test-RustcLocalDirectory -Path $split.Parent)) {
+        if ([string]::IsNullOrEmpty($raw)) {
+            return @()
+        }
+
+        $typedWord = $raw + $RestOfWord
+        return @(New-RustcCompletionResult -CompletionText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord -ListItemText $typedWord)
+    }
 
     $results = New-Object System.Collections.Generic.List[System.Management.Automation.CompletionResult]
     try {
@@ -250,7 +304,11 @@ function Get-RustcCommandPath {
         return $script:RustcCommandPath
     }
 
-    $command = Get-Command -Name rustc.exe, rustc -ErrorAction Ignore | Select-Object -First 1
+    # A native executable only: a rustc function, alias, rustc.ps1, rustc.cmd or rustc.bat
+    # (the last two are Applications to PowerShell too) is never started on Tab.
+    $command = Get-Command -Name rustc.exe, rustc -CommandType Application -ErrorAction Ignore |
+        Where-Object { $_.Extension -eq '.exe' -or -not $_.Extension } |
+        Select-Object -First 1
     $script:RustcCommandPath = if ($command) {
         if ($command.Source) { $command.Source } else { $command.Name }
     } else {
@@ -367,67 +425,10 @@ function Get-RustcCatalog {
         }
     }
 
-    $topHelp = Invoke-RustcText -Arguments @('--help', '-v')
-    foreach ($line in $topHelp) {
-        if ($line -match '^\s+(-\w(?:,\s+--[A-Za-z0-9\-]+)?|--[A-Za-z0-9\-]+)\b') {
-            $tokenGroup = $matches[1]
-            foreach ($token in ($tokenGroup -split ',\s*')) {
-                $key = $token
-                if ($aliasLookup.ContainsKey($key)) {
-                    $spec = $aliasLookup[$key]
-                    if ($line -match '\s{2,}(.*)$') {
-                        $spec.Description = $matches[1].Trim()
-                    }
-                }
-            }
-        }
-    }
-
-    # `rustc -W help` prints two tables: "Lint checks provided by rustc:" with a
-    # default level per lint, and "Lint groups provided by rustc:" with the
-    # group's sub-lints. Both are valid -A/-W/-D/-F/--force-warn values.
-    $lintNames = New-Object System.Collections.Generic.List[string]
-    $lintGroups = New-Object System.Collections.Generic.List[object]
-    $inGroups = $false
-    foreach ($line in (Invoke-RustcText -Arguments @('-W', 'help'))) {
-        if ($line -match '^Lint groups provided by') {
-            $inGroups = $true
-            continue
-        }
-
-        if ($line -match '^[A-Za-z].*:\s*$') {
-            $inGroups = $false
-            continue
-        }
-
-        if ($line -match '^\s{2,}([a-z0-9][a-z0-9\-]*)\s{2,}(allow|warn|deny|forbid)\s{2,}') {
-            [void]$lintNames.Add($matches[1])
-            continue
-        }
-
-        if ($inGroups -and $line -match '^\s{2,}(?<name>[a-z0-9][a-z0-9\-]*)\s{2,}(?<sub>\S.*)$' -and $matches.name -ne 'name') {
-            [void]$lintGroups.Add([pscustomobject]@{ Name = $matches.name; SubLints = $matches.sub.Trim() })
-        }
-    }
-
-    $codegenOptions = New-Object System.Collections.Generic.List[string]
-    $codegenDescriptions = New-Object 'System.Collections.Generic.Dictionary[string, string]' ([System.StringComparer]::Ordinal)
-    foreach ($line in (Invoke-RustcText -Arguments @('-C', 'help'))) {
-        if ($line -match '^\s+-C\s+([A-Za-z0-9\-]+)=val\b(?:\s+--\s+(.*))?') {
-            [void]$codegenOptions.Add($matches[1])
-            $codegenDescriptions[$matches[1]] = if ($matches[2]) { $matches[2].Trim() } else { '' }
-        }
-    }
-
-    $targetTriples = Invoke-RustcText -Arguments @('--print', 'target-list')
-    $targetCpus = New-Object System.Collections.Generic.List[string]
-    foreach ($line in (Invoke-RustcText -Arguments @('--print', 'target-cpus'))) {
-        if ($line -match '^\s{4}([A-Za-z0-9_\-+.]+)\b') {
-            [void]$targetCpus.Add($matches[1])
-        }
-    }
-
+    # The discovered lists start empty; Initialize-RustcCatalogPart fills each
+    # one when the slot that needs it is completed.
     $script:RustcCompletionCatalog = [pscustomobject]@{
+        Loaded         = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
         Switches       = $switches
         AliasLookup    = $aliasLookup
         Editions       = @('2015', '2018', '2021', '2024', 'future')
@@ -435,12 +436,12 @@ function Get-RustcCatalog {
         EmitTypes      = @('asm', 'llvm-bc', 'dep-info', 'link', 'llvm-ir', 'metadata', 'mir', 'obj', 'thin-link-bitcode')
         PrintInfos     = @('all-target-specs-json', 'backend-has-zstd', 'calling-conventions', 'cfg', 'check-cfg', 'code-models', 'crate-name', 'crate-root-lint-levels', 'deployment-target', 'file-names', 'host-tuple', 'link-args', 'native-static-libs', 'relocation-models', 'split-debuginfo', 'stack-protector-strategies', 'supported-crate-types', 'sysroot', 'target-cpus', 'target-features', 'target-libdir', 'target-list', 'target-spec-json', 'target-spec-json-schema', 'tls-models')
         LintLevels     = @('allow', 'warn', 'deny', 'forbid')
-        LintNames      = @($lintNames.ToArray() | Sort-Object -Unique)
-        LintGroups     = @($lintGroups.ToArray() | Sort-Object -Property Name -Unique)
-        CodegenOptions = @($codegenOptions.ToArray() | Sort-Object -Unique)
-        CodegenDescriptions = $codegenDescriptions
-        TargetTriples  = @($targetTriples | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        TargetCpus     = @($targetCpus.ToArray() | Sort-Object -Unique)
+        LintNames      = @()
+        LintGroups     = @()
+        CodegenOptions = @()
+        CodegenDescriptions = New-Object 'System.Collections.Generic.Dictionary[string, string]' ([System.StringComparer]::Ordinal)
+        TargetTriples  = @()
+        TargetCpus     = @()
         TargetFeatures = @('help')
         CodeModels     = @('tiny', 'small', 'kernel', 'medium', 'large')
         LtoModes       = @('off', 'thin', 'fat', 'yes', 'no')
@@ -455,10 +456,76 @@ function Get-RustcCatalog {
     $script:RustcCompletionCatalog
 }
 
+function Initialize-RustcCatalogPart {
+    # Runs one discovery the first time a slot needs it, so each value slot starts
+    # only its own probe. Switch names come from the static table and start none.
+    param([string]$Part)
+
+    $catalog = Get-RustcCatalog
+    if (-not $catalog.Loaded.Add($Part)) {
+        return
+    }
+
+    if ($Part -eq 'Lints') {
+        # `rustc -W help` prints two tables: "Lint checks provided by rustc:" with a
+        # default level per lint, and "Lint groups provided by rustc:" with the
+        # group's sub-lints. Both are valid -A/-W/-D/-F/--force-warn values.
+        $lintNames = New-Object System.Collections.Generic.List[string]
+        $lintGroups = New-Object System.Collections.Generic.List[object]
+        $inGroups = $false
+        foreach ($line in (Invoke-RustcText -Arguments @('-W', 'help'))) {
+            if ($line -match '^Lint groups provided by') {
+                $inGroups = $true
+                continue
+            }
+
+            if ($line -match '^[A-Za-z].*:\s*$') {
+                $inGroups = $false
+                continue
+            }
+
+            if ($line -match '^\s{2,}([a-z0-9][a-z0-9\-]*)\s{2,}(allow|warn|deny|forbid)\s{2,}') {
+                [void]$lintNames.Add($matches[1])
+                continue
+            }
+
+            if ($inGroups -and $line -match '^\s{2,}(?<name>[a-z0-9][a-z0-9\-]*)\s{2,}(?<sub>\S.*)$' -and $matches.name -ne 'name') {
+                [void]$lintGroups.Add([pscustomobject]@{ Name = $matches.name; SubLints = $matches.sub.Trim() })
+            }
+        }
+
+        $catalog.LintNames = @($lintNames.ToArray() | Sort-Object -Unique)
+        $catalog.LintGroups = @($lintGroups.ToArray() | Sort-Object -Property Name -Unique)
+    } elseif ($Part -eq 'Codegen') {
+        $codegenOptions = New-Object System.Collections.Generic.List[string]
+        foreach ($line in (Invoke-RustcText -Arguments @('-C', 'help'))) {
+            if ($line -match '^\s+-C\s+([A-Za-z0-9\-]+)=val\b(?:\s+--\s+(.*))?') {
+                [void]$codegenOptions.Add($matches[1])
+                $catalog.CodegenDescriptions[$matches[1]] = if ($matches[2]) { $matches[2].Trim() } else { '' }
+            }
+        }
+
+        $catalog.CodegenOptions = @($codegenOptions.ToArray() | Sort-Object -Unique)
+    } elseif ($Part -eq 'TargetTriples') {
+        $catalog.TargetTriples = @(Invoke-RustcText -Arguments @('--print', 'target-list') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    } elseif ($Part -eq 'TargetCpus') {
+        $targetCpus = New-Object System.Collections.Generic.List[string]
+        foreach ($line in (Invoke-RustcText -Arguments @('--print', 'target-cpus'))) {
+            if ($line -match '^\s{4}([A-Za-z0-9_\-+.]+)\b') {
+                [void]$targetCpus.Add($matches[1])
+            }
+        }
+
+        $catalog.TargetCpus = @($targetCpus.ToArray() | Sort-Object -Unique)
+    }
+}
+
 function Get-RustcValueKindSuggestions {
+    # RestOfWord is the typed text after the cursor, which a path echo keeps.
     param(
         [string]$ValueKind,
-        [string]$CurrentToken
+        [string]$CurrentToken,
+        [string]$RestOfWord = ''
     )
 
     $catalog = Get-RustcCatalog
@@ -513,6 +580,7 @@ function Get-RustcValueKindSuggestions {
             }
         }
         'TargetTriple' {
+            Initialize-RustcCatalogPart -Part 'TargetTriples'
             foreach ($value in $catalog.TargetTriples) {
                 if ($value.StartsWith($clean, [System.StringComparison]::OrdinalIgnoreCase)) {
                     [void]$results.Add((New-RustcCompletionResult -CompletionText $value -ResultType 'ParameterValue' -ToolTip 'Rust target triple'))
@@ -520,6 +588,7 @@ function Get-RustcValueKindSuggestions {
             }
         }
         'LintName' {
+            Initialize-RustcCatalogPart -Part 'Lints'
             foreach ($group in $catalog.LintGroups) {
                 if ($group.Name.StartsWith($clean, [System.StringComparison]::OrdinalIgnoreCase)) {
                     [void]$results.Add((New-RustcCompletionResult -CompletionText $group.Name -ResultType 'ParameterValue' -ToolTip "lint group: $($group.SubLints)"))
@@ -560,19 +629,21 @@ function Get-RustcValueKindSuggestions {
                 }
             }
         }
+        # Metasyntax such as <width> or <name> is menu text only: accepting it inserts a
+        # typical value or an empty quoted argument to edit.
         'DiagnosticWidth' {
             if ([string]::IsNullOrEmpty($clean)) {
-                [void]$results.Add((New-RustcCompletionResult -CompletionText '<width>' -ResultType 'ParameterValue' -ToolTip 'Output width in columns'))
+                [void]$results.Add((New-RustcCompletionResult -CompletionText '80' -ResultType 'ParameterValue' -ToolTip 'Output width in columns' -ListItemText '<width>'))
             }
         }
         'RemapPathPrefix' {
             if ([string]::IsNullOrEmpty($clean)) {
-                [void]$results.Add((New-RustcCompletionResult -CompletionText '<from>=<to>' -ResultType 'ParameterValue' -ToolTip 'rustc --remap-path-prefix'))
+                [void]$results.Add((New-RustcCompletionResult -CompletionText "''" -ResultType 'ParameterValue' -ToolTip 'rustc --remap-path-prefix' -ListItemText '<from>=<to>'))
             }
         }
         'ExternSpec' {
             if ([string]::IsNullOrEmpty($clean)) {
-                [void]$results.Add((New-RustcCompletionResult -CompletionText '<name>=<path>' -ResultType 'ParameterValue' -ToolTip 'rustc --extern NAME[=PATH]'))
+                [void]$results.Add((New-RustcCompletionResult -CompletionText "''" -ResultType 'ParameterValue' -ToolTip 'rustc --extern NAME[=PATH]' -ListItemText '<name>=<path>'))
             }
         }
         'LintLevel' {
@@ -605,6 +676,7 @@ function Get-RustcValueKindSuggestions {
                     [void]$results.Add((New-RustcCompletionResult -CompletionText $quoted -ResultType $value.ResultType -ToolTip $value.ToolTip -ListItemText $value.ListItemText))
                 }
             } else {
+                Initialize-RustcCatalogPart -Part 'Codegen'
                 foreach ($value in $catalog.CodegenOptions) {
                     if ($value.StartsWith($clean, [System.StringComparison]::OrdinalIgnoreCase)) {
                         $toolTip = if ($catalog.CodegenDescriptions.ContainsKey($value) -and $catalog.CodegenDescriptions[$value]) { $catalog.CodegenDescriptions[$value] } else { 'rustc -C option' }
@@ -613,40 +685,59 @@ function Get-RustcValueKindSuggestions {
                 }
             }
         }
-        'LibrarySearchPath' { return Get-RustcPathCompletions -CurrentToken $raw -DirectoriesOnly $true }
-        'OutputDir' { return Get-RustcPathCompletions -CurrentToken $raw -DirectoriesOnly $true }
-        'OutputFile' { return Get-RustcPathCompletions -CurrentToken $raw }
-        'InputFile' { return Get-RustcPathCompletions -CurrentToken $raw -RustSourceOnly $true }
+        'LibrarySearchPath' {
+            # -L [KIND=]PATH: the path after a typed KIND= is completed, and the prefix kept.
+            $kindMatch = [regex]::Match($raw, '^(?:dependency|crate|native|framework|all)=')
+            $kindPrefix = if ($kindMatch.Success) { $kindMatch.Value } else { '' }
+            return @(
+                Get-RustcPathCompletions -CurrentToken $raw.Substring($kindPrefix.Length) -RestOfWord $RestOfWord -DirectoriesOnly $true |
+                    ForEach-Object {
+                        New-RustcCompletionResult -CompletionText ($kindPrefix + $_.CompletionText) -ResultType $_.ResultType -ToolTip $_.ToolTip -ListItemText $_.ListItemText
+                    }
+            )
+        }
+        'OutputDir' { return Get-RustcPathCompletions -CurrentToken $raw -RestOfWord $RestOfWord -DirectoriesOnly $true }
+        'OutputFile' { return Get-RustcPathCompletions -CurrentToken $raw -RestOfWord $RestOfWord }
+        'InputFile' { return Get-RustcPathCompletions -CurrentToken $raw -RestOfWord $RestOfWord -RustSourceOnly $true }
         'ExplainCode' {
-            foreach ($value in @('E0001', 'E0308', 'E0425', 'E0599', '<error-code>')) {
+            foreach ($value in @('E0001', 'E0308', 'E0425', 'E0599')) {
                 if ($value.StartsWith($clean, [System.StringComparison]::OrdinalIgnoreCase)) {
                     [void]$results.Add((New-RustcCompletionResult -CompletionText $value -ResultType 'ParameterValue' -ToolTip 'rustc --explain code'))
                 }
             }
         }
         'CfgSpec' {
-            foreach ($value in @('feature="<name>"', 'test', 'debug_assertions', '<name>[="<value>"]')) {
-                if ($value.StartsWith($clean, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    [void]$results.Add((New-RustcCompletionResult -CompletionText $value -ResultType 'ParameterValue' -ToolTip 'cfg specification'))
+            foreach ($entry in @(
+                    @{ Text = 'feature=""'; List = 'feature="<name>"' }
+                    @{ Text = 'test'; List = 'test' }
+                    @{ Text = 'debug_assertions'; List = 'debug_assertions' }
+                )) {
+                if ($entry.Text.StartsWith($clean, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $quoted = ConvertTo-RustcQuotedValue -Value $entry.Text -OriginalToken $raw
+                    [void]$results.Add((New-RustcCompletionResult -CompletionText $quoted -ResultType 'ParameterValue' -ToolTip 'cfg specification' -ListItemText $entry.List))
                 }
             }
         }
         'CheckCfgSpec' {
-            foreach ($value in @('cfg(<name>)', 'cfg(<name>, values("<value>"))', '<spec>')) {
-                if ($value.StartsWith($clean, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    [void]$results.Add((New-RustcCompletionResult -CompletionText $value -ResultType 'ParameterValue' -ToolTip 'check-cfg specification'))
+            foreach ($entry in @(
+                    @{ Text = 'cfg()'; List = 'cfg(<name>)' }
+                    @{ Text = 'cfg(name, values("value"))'; List = 'cfg(<name>, values("<value>"))' }
+                )) {
+                if ($entry.Text.StartsWith($clean, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $quoted = ConvertTo-RustcQuotedValue -Value $entry.Text -OriginalToken $raw
+                    [void]$results.Add((New-RustcCompletionResult -CompletionText $quoted -ResultType 'ParameterValue' -ToolTip 'check-cfg specification' -ListItemText $entry.List))
                 }
             }
         }
         'LinkLibrary' {
-            foreach ($value in @('<name>', 'static=<name>', 'dylib=<name>', 'framework=<name>', 'static:+bundle=<name>')) {
+            foreach ($value in @('static=', 'dylib=', 'framework=', 'static:+bundle=')) {
                 if ($value.StartsWith($clean, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    [void]$results.Add((New-RustcCompletionResult -CompletionText $value -ResultType 'ParameterValue' -ToolTip 'Native library specification'))
+                    [void]$results.Add((New-RustcCompletionResult -CompletionText $value -ResultType 'ParameterValue' -ToolTip 'Native library specification' -ListItemText ($value + '<name>')))
                 }
             }
         }
         'CrateName' {
-            foreach ($value in @('<name>', 'my_crate')) {
+            foreach ($value in @('my_crate')) {
                 if ($value.StartsWith($clean, [System.StringComparison]::OrdinalIgnoreCase)) {
                     [void]$results.Add((New-RustcCompletionResult -CompletionText $value -ResultType 'ParameterValue' -ToolTip 'Crate name'))
                 }
@@ -668,6 +759,7 @@ function Get-RustcCodegenValueSet {
         return $script:RustcCodegenValueCache[$OptionName]
     }
 
+    Initialize-RustcCatalogPart -Part 'Codegen'
     $catalog = Get-RustcCatalog
     $values = New-Object System.Collections.Generic.List[object]
     $listNames = New-Object System.Collections.Generic.List[object]
@@ -689,6 +781,7 @@ function Get-RustcCodegenValueSet {
             }
 
             if ($topic -eq 'target-cpus') {
+                Initialize-RustcCatalogPart -Part 'TargetCpus'
                 foreach ($value in $catalog.TargetCpus) {
                     [void]$values.Add([pscustomobject]@{ Text = $value; ToolTip = '' })
                 }
@@ -803,7 +896,7 @@ function Get-RustcCodegenValueSuggestions {
             'prefer-dynamic' { $catalog.BoolValues }
             'rpath' { $catalog.BoolValues }
             'save-temps' { $catalog.BoolValues }
-            'target-cpu' { $catalog.TargetCpus }
+            'target-cpu' { Initialize-RustcCatalogPart -Part 'TargetCpus'; $catalog.TargetCpus }
             'target-feature' { $catalog.TargetFeatures }
             'code-model' { $catalog.CodeModels }
             'lto' { $catalog.LtoModes }
@@ -826,8 +919,9 @@ function Get-RustcCodegenValueSuggestions {
         }
     }
 
+    # `name=<value>` is menu text only: accepting it keeps `name=` and the typed value to edit.
     if (($results.Count -eq 0) -and -not [string]::IsNullOrWhiteSpace($OptionName)) {
-        [void]$results.Add((New-RustcCompletionResult -CompletionText ($OptionName + '=<value>') -ResultType 'ParameterValue' -ToolTip 'Codegen option value placeholder'))
+        [void]$results.Add((New-RustcCompletionResult -CompletionText ($OptionName + '=' + $ValuePrefix) -ResultType 'ParameterValue' -ToolTip 'Codegen option value placeholder' -ListItemText ($OptionName + '=<value>')))
     }
 
     @($results.ToArray())
@@ -909,6 +1003,24 @@ Register-ArgumentCompleter -Native -CommandName @('rustc', 'rustc.exe') -ScriptB
     $currentToken = if ($null -eq $tokenState.CurrentToken) { $wordToComplete } else { $tokenState.CurrentToken }
     $tokensBeforeCurrent = @($tokenState.TokensBeforeCurrent)
 
+    # PowerShell replaces the whole word under the cursor, so an echo of the typed word keeps
+    # the text after the cursor too.
+    $restOfWord = ''
+    foreach ($element in $commandAst.CommandElements) {
+        if ($element.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -lt $element.Extent.EndOffset) {
+            $restOfWord = $element.Extent.Text.Substring($cursorPosition - $element.Extent.StartOffset)
+            break
+        }
+    }
+
+    # A UNC path in either spelling, bare or as an '@' argument file, is never a switch or a
+    # value name. Every slot keeps it as typed, the path slots and the others alike (--target
+    # takes a target-spec file too), so PowerShell's own file completion never looks it up.
+    if ((Remove-RustcOuterQuotes -Value $currentToken) -match '^@?[\\/]{2}') {
+        $typedWord = $currentToken + $restOfWord
+        return New-RustcCompletionResult -CompletionText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord -ListItemText $typedWord
+    }
+
     # An unquoted comma splits the word for PowerShell, which then replaces only
     # the segment after the last comma. A -C signed list (target-feature=+a,+b)
     # or a --crate-type/--emit/--remap-path-scope list is completed whole and
@@ -964,12 +1076,13 @@ Register-ArgumentCompleter -Native -CommandName @('rustc', 'rustc.exe') -ScriptB
     if ([string]::IsNullOrEmpty($wordToComplete) -and -not [string]::IsNullOrEmpty($currentToken)) {
         $tokensBeforeCurrent = @($tokensBeforeCurrent + $currentToken)
         $currentToken = ''
+        $restOfWord = ''
     }
     $tokensBeforeCurrent = @($tokensBeforeCurrent | Select-Object -Skip 1)
     $state = Get-RustcState -TokensBeforeCurrent $tokensBeforeCurrent
 
     if ($state.PendingValueKind) {
-        return Get-RustcValueKindSuggestions -ValueKind $state.PendingValueKind -CurrentToken $currentToken
+        return Get-RustcValueKindSuggestions -ValueKind $state.PendingValueKind -CurrentToken $currentToken -RestOfWord $restOfWord
     }
 
     $cleanCurrent = Remove-RustcOuterQuotes -Value $currentToken
@@ -983,7 +1096,7 @@ Register-ArgumentCompleter -Native -CommandName @('rustc', 'rustc.exe') -ScriptB
                 # Keep the "--opt=" prefix on every suggestion so accepting one
                 # does not delete the option name.
                 return @(
-                    Get-RustcValueKindSuggestions -ValueKind $spec.ValueKind -CurrentToken $attachedValue |
+                    Get-RustcValueKindSuggestions -ValueKind $spec.ValueKind -CurrentToken $attachedValue -RestOfWord $restOfWord |
                         ForEach-Object {
                             New-RustcCompletionResult -CompletionText ($optionName + '=' + $_.CompletionText) -ResultType $_.ResultType -ToolTip $_.ToolTip -ListItemText $_.ListItemText
                         }
@@ -1003,9 +1116,9 @@ Register-ArgumentCompleter -Native -CommandName @('rustc', 'rustc.exe') -ScriptB
         # the .rs sources rustc actually compiles.
         return @(
             @(Get-RustcSwitchSuggestions -CurrentToken $currentToken) +
-            @(Get-RustcPathCompletions -CurrentToken $currentToken -RustSourceOnly $true)
+            @(Get-RustcPathCompletions -CurrentToken $currentToken -RestOfWord $restOfWord -RustSourceOnly $true)
         )
     }
 
-    Get-RustcPathCompletions -CurrentToken $currentToken -RustSourceOnly $true
+    Get-RustcPathCompletions -CurrentToken $currentToken -RestOfWord $restOfWord -RustSourceOnly $true
 }

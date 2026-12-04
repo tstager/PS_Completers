@@ -117,7 +117,8 @@ function New-AgyCompletion {
 }
 
 function Get-AgyValueCompletion {
-    param([string]$Kind, [string]$Word, [string]$Prefix = '')
+    # -NoFallback returns only real matches, without the typed-word echo or placeholder.
+    param([string]$Kind, [string]$Word, [string]$Prefix = '', [switch]$NoFallback)
     $quote = if ($Word -match '^[''"\u2018-\u201E]') { $Word.Substring(0, 1) } else { '' }
     $Word = ConvertFrom-AgyTypedWord $Word
     if ($Kind -eq 'schema') {
@@ -147,7 +148,7 @@ function Get-AgyValueCompletion {
                 $found = $true
             }
         }
-        if (-not $found) { New-AgyCompletion ($Prefix + $(if ($Word) { $Word } else { '<path>' })) 'Enter a local path' -QuoteChar $quote }
+        if (-not $found -and -not $NoFallback) { New-AgyCompletion ($Prefix + $(if ($Word) { $Word } else { '<path>' })) 'Enter a local path' -QuoteChar $quote }
         return
     }
     if ($Kind.StartsWith('<')) { New-AgyCompletion ($Prefix + $(if ($Word) { $Word } else { $Kind })) "Enter $Kind" -QuoteChar $quote; return }
@@ -155,7 +156,7 @@ function Get-AgyValueCompletion {
     foreach ($value in ($Kind -split '\|')) {
         if ($value.StartsWith($Word, [System.StringComparison]::Ordinal)) { New-AgyCompletion ($Prefix + $value) $value -QuoteChar $quote; $found = $true }
     }
-    if (-not $found) { New-AgyCompletion ($Prefix + $Word) "Expected: $Kind" -QuoteChar $quote }
+    if (-not $found -and -not $NoFallback) { New-AgyCompletion ($Prefix + $Word) "Expected: $Kind" -QuoteChar $quote }
 }
 
 function Get-AgyCompletion {
@@ -225,6 +226,14 @@ function Get-AgyCompletion {
     if ($context -eq 'plugin import' -and ($Word -match '[/\\.:]' -or -not $Word)) {
         Get-AgyValueCompletion 'directory' $Word
         if ($Word) { return }
+    }
+    if ($context -eq 'plugin import' -and $Word) {
+        # A bare relative prefix can name a source or a local directory: offer matches of both kinds.
+        $matched = @(
+            Get-AgyValueCompletion $kind $Word -NoFallback
+            Get-AgyValueCompletion 'directory' $Word -NoFallback
+        )
+        if ($matched.Count) { return $matched }
     }
     if ($context -eq 'plugin install' -and (-not $Word -or $Word.Contains('@'))) {
         New-AgyCompletion $(if ($Word) { $Word } else { '<plugin@marketplace>' }) 'Enter a plugin@marketplace target or local directory'

@@ -3,6 +3,64 @@
 
 Set-StrictMode -Version 2.0
 
+function Invoke-TruncateHelp {
+    # Standard output of '<Path> --help', or $null. Stdin is closed, one 3-second deadline covers
+    # both the end of the output and the exit, and output goes into a fixed 256 KB buffer, so a
+    # write past the cap faults the copy instead of growing memory. A child that fails, hangs,
+    # floods or exits non-zero yields $null and is killed with its process tree; standard error
+    # is discarded, so diagnostics never reach the parser.
+    param([string]$Path)
+
+    $text = $null
+    $started = $false
+    $errorCountBefore = $Error.Count
+    $process = [System.Diagnostics.Process]::new()
+    $bytes = [byte[]]::new(256KB)
+    $buffer = [System.IO.MemoryStream]::new($bytes, $true)
+    try {
+        $process.StartInfo = [System.Diagnostics.ProcessStartInfo]::new($Path)
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardInput = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        [void]$process.StartInfo.ArgumentList.Add('--help')
+
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $started = $process.Start()
+        $process.StandardInput.Close()
+        $copy = $process.StandardOutput.BaseStream.CopyToAsync($buffer)
+        [void]$process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        if ($copy.Wait(3000) -and
+            $process.WaitForExit([int][math]::Max(0, 3000 - $clock.ElapsedMilliseconds)) -and
+            $process.ExitCode -eq 0) {
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes, 0, [int]$buffer.Position)
+        }
+    } catch {
+        $text = $null
+    } finally {
+        if ($started) {
+            try {
+                if (-not $process.HasExited) {
+                    $process.Kill($true)
+                }
+            } catch {
+                $text = $null
+            }
+        }
+
+        $process.Dispose()
+        $buffer.Dispose()
+        # A tool that fails, hangs or floods means the static fallback, not a fault to leave
+        # in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+    }
+
+    $text
+}
+
 function Get-TruncateCompletionOptions {
     $cache = Get-Variable -Name 'TruncateCompletionOptions' -Scope Script -ErrorAction Ignore
     if ($null -ne $cache -and $null -ne $cache.Value) {
@@ -10,41 +68,39 @@ function Get-TruncateCompletionOptions {
     }
 
     $fallbackOptions = @('-c', '--no-create', '-o', '--io-blocks', '-r', '--reference', '-s', '--size', '--help', '--version')
-    $commandCandidates = @('truncate.exe', 'truncate')
-    foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
-        if ($null -eq $command) {
-            continue
-        }
+    # Only the first application found is asked for help, so one deadline bounds the cold Tab.
+    # A native executable only: a truncate.cmd or truncate.bat is an Application to PowerShell too.
+    $command = @('truncate.exe', 'truncate' | ForEach-Object { Get-Command -Name $_ -CommandType Application -ErrorAction Ignore }) |
+        Where-Object { $_.Extension -eq '.exe' -or -not $_.Extension } |
+        Select-Object -First 1
+    $helpOutput = if ($null -ne $command) { Invoke-TruncateHelp -Path $command.Source }
+    if (-not [string]::IsNullOrWhiteSpace($helpOutput)) {
+        $helpOutput = $helpOutput -replace '\e\[[0-9;?]*[ -/]*[@-~]', ''
 
-        try {
-            $helpOutput = $null | & $command.Source --help 2>&1 | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' } | Out-String
-        } catch {
-            continue
-        }
-
-        if ([string]::IsNullOrWhiteSpace($helpOutput)) {
-            continue
-        }
-
+        # Options come only from declaration rows: an indented line that starts with the option
+        # spellings ('-c, --no-create', '-d, --date=STRING', '-t STAMP') followed by two spaces
+        # and the description, or by nothing. Prose, notes and diagnostics that merely mention
+        # an option are not rows.
         $options = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $descriptions = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+        $spelling = '-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:\[?=[^\s,\]]+\]?|\s<[^>]+>|\s[A-Z][A-Z_]*)?'
         foreach ($line in ([regex]::Split($helpOutput, '\r?\n'))) {
-            foreach ($match in [regex]::Matches($line, '(?<!\S)(--?[A-Za-z0-9][A-Za-z0-9-]*)(?=(\s|,|=|\[|$))')) {
-                $rawOption = $match.Groups[1].Value
-                $normalized = $rawOption.Trim()
-                if ($normalized.StartsWith('--')) {
-                    $normalized = $normalized -replace '\[.*$', ''
-                    $normalized = $normalized -replace '=.*$', ''
-                }
-                if ($normalized -match '^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$') {
-                    [void]$options.Add($normalized)
-                if (-not $descriptions.ContainsKey($normalized)) {
-                    $description = ($line -replace '^\s*(?:-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:[=\[]\S*)?[,\s]+)+', '').Trim()
-                    if ($description -and $description -ne $line.Trim()) {
-                        $descriptions[$normalized] = $description
-                    }
-                }
+            $row = [regex]::Match($line, "^\s{1,8}(?<decl>$spelling(?:,\s*$spelling)*)(?:\s{2,}(?<desc>\S.*?))?\s*$")
+            if (-not $row.Success) {
+                continue
+            }
+
+            # The spellings are the declaration's comma-separated names plus any marked alias
+            # field in the description ('[alias: -C]').
+            $names = @([regex]::Matches($row.Groups['decl'].Value, '(?:^|,\s*)(?<name>-{1,2}[A-Za-z0-9][A-Za-z0-9-]*)') | ForEach-Object { $_.Groups['name'].Value })
+            foreach ($aliasField in [regex]::Matches($row.Groups['desc'].Value, '\[(?:short )?alias(?:es)?: (?<list>[^\]]+)\]')) {
+                $names += @([regex]::Matches($aliasField.Groups['list'].Value, '(?<![\w-])-{1,2}[A-Za-z0-9][A-Za-z0-9-]*') | ForEach-Object { $_.Value })
+            }
+
+            foreach ($normalized in $names) {
+                [void]$options.Add($normalized)
+                if ($row.Groups['desc'].Success -and -not $descriptions.ContainsKey($normalized)) {
+                    $descriptions[$normalized] = $row.Groups['desc'].Value
                 }
             }
         }
@@ -130,22 +186,80 @@ function ConvertTo-TruncateQuotedValue {
 function Get-TruncateCurrentToken {
     param(
         [System.Management.Automation.Language.CommandAst]$CommandAst,
-        [int]$CursorPosition
+        [int]$CursorPosition,
+        [switch]$WholeWord
     )
 
-    # The parser keeps an unterminated quoted word as one element running to the cursor.
+    # The parser keeps an unterminated quoted word as one element running to the cursor. The
+    # word is cut at the cursor; -WholeWord returns all of it, the text PowerShell replaces.
+    # The parser splits '@//host/share' into '@' and '//host/share', while PowerShell
+    # replaces both.
+    $previous = $null
     foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
         $extent = $element.Extent
         if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            if ($WholeWord) {
+                if ($null -ne $previous -and $previous.Extent.Text -eq '@' -and $previous.Extent.EndOffset -eq $extent.StartOffset -and $extent.Text -match '^[\\/]') {
+                    return '@' + $extent.Text
+                }
+
+                return $extent.Text
+            }
+
             return $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
         }
+
+        $previous = $element
     }
 
     ''
 }
 
+function Test-TruncateLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it. The root
+    # comes from GetPathRoot, so a local path on Linux or macOS ('/home/me') passes too.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-TruncatePathCompletions {
-    param([string]$InputPath)
+    # InputPath is the value up to the cursor; EchoText is the whole value, so an echo never
+    # drops what follows the cursor.
+    param(
+        [string]$InputPath,
+        [string]$EchoText
+    )
 
     $cleanInput = ConvertFrom-TruncateTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
@@ -153,7 +267,9 @@ function Get-TruncatePathCompletions {
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
         $parent = '.'
         $leaf = ''
-    } elseif ($cleanInput -match '[\\/]+$') {
+    } elseif ($cleanInput -match '[\\/]+$' -or $cleanInput -match '^[A-Za-z]:$') {
+        # A trailing separator, or a bare drive ('C:', that drive's current directory), names
+        # the directory to list; Split-Path would throw on a bare drive.
         $parent = $cleanInput
         $leaf = ''
     } else {
@@ -163,6 +279,17 @@ function Get-TruncatePathCompletions {
         }
 
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else (a typed UNC path in
+    # either spelling included) echoes the typed word, so PowerShell's own file completion
+    # does not retry the same location.
+    if ($cleanInput -match '^[\\/]{2}' -or -not (Test-TruncateLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return New-TruncateCompletionResult -CompletionText $EchoText -ListItemText $EchoText -ResultType 'ParameterValue' -ToolTip $EchoText
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
@@ -202,9 +329,47 @@ function Get-TruncatePathCompletions {
     }
 }
 
+function Get-TruncateWordState {
+    # Reads the elements that end before the active word: a separate -r/-s (or long form)
+    # leaves its value pending, and a '--' that is not such a value ends option parsing. A
+    # quoted or escaped element counts by the argument truncate receives. Text right of the
+    # cursor is never read.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $valueOptions = @('-r', '--reference', '-s', '--size')
+    $pendingOption = $null
+    $optionsEnded = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($null -ne $pendingOption) {
+            $pendingOption = $null
+        } elseif ($optionsEnded) {
+            continue
+        } elseif ($text -ceq '--') {
+            $optionsEnded = $true
+        } elseif ($text -cin $valueOptions) {
+            $pendingOption = $text
+        }
+    }
+
+    [pscustomobject]@{
+        PendingOption = $pendingOption
+        OptionsEnded  = $optionsEnded
+    }
+}
+
 function Get-TruncateOptionValueCompletions {
     param(
-        [string[]]$TokensBeforeCurrent,
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition,
+        [AllowNull()][string]$PendingOption,
         [string]$CurrentWord
     )
 
@@ -213,9 +378,10 @@ function Get-TruncateOptionValueCompletions {
     $table['--reference'] = 'path'
     # SIZE grammar from the help: optional modifier prefix, integer, optional unit (K/M/G/T/P/E/Z/Y
     # are powers of 1024, KB/MB/GB/... powers of 1000). '<' and '>' are PowerShell operators, so
-    # those two forms are emitted quoted.
+    # those two forms are emitted quoted. The plain form inserts an editable example; '<size>'
+    # is only its list text.
     $sizes = @(
-        @{ Text = '<size>'; Tip = 'Set the size to SIZE bytes (or I/O blocks with --io-blocks).' }
+        @{ Text = '1'; List = '<size>'; Tip = 'Set the size to SIZE bytes (or I/O blocks with --io-blocks).' }
         @{ Text = '+1M'; Tip = "'+' extend by SIZE." }
         @{ Text = '-1M'; Tip = "'-' reduce by SIZE." }
         @{ Text = '<1M'; Quoted = "'<1M'"; Tip = "'<' at most SIZE." }
@@ -232,17 +398,16 @@ function Get-TruncateOptionValueCompletions {
     $table['-s'] = $sizes
     $table['--size'] = $sizes
 
-    $option = $null
+    # A pending option comes from the words before the cursor, so mid-line editing keeps the
+    # value slot and a leading '-' (the reduce-by form) stays in the SIZE slot instead of the
+    # option catalog.
+    $option = $PendingOption
     $prefix = $CurrentWord
     $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+    if ([string]::IsNullOrEmpty($option) -and $CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
         $option = $Matches['option']
         $prefix = $Matches['value']
         $attached = $option + '='
-    } elseif ($null -ne $TokensBeforeCurrent -and $TokensBeforeCurrent.Count -gt 0 -and $table.ContainsKey($TokensBeforeCurrent[-1])) {
-        # The option is the token before the cursor, so mid-line editing keeps the value slot and
-        # a leading '-' (the reduce-by form) stays in the SIZE slot instead of the option catalog.
-        $option = $TokensBeforeCurrent[-1]
     }
 
     if ([string]::IsNullOrEmpty($option) -or -not $table.ContainsKey($option)) {
@@ -250,9 +415,11 @@ function Get-TruncateOptionValueCompletions {
     }
 
     $spec = $table[$option]
+    $wholeWord = Get-TruncateCurrentToken -CommandAst $CommandAst -CursorPosition $CursorPosition -WholeWord
     if ($spec -is [string] -and $spec -eq 'path') {
+        # The cut word starts with the attached '--reference=', so the whole word does too.
         return @(
-            foreach ($result in Get-TruncatePathCompletions -InputPath $prefix) {
+            foreach ($result in Get-TruncatePathCompletions -InputPath $prefix -EchoText $wholeWord.Substring($attached.Length)) {
                 New-TruncateCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType 'ProviderItem' -ToolTip $result.ToolTip
             }
         )
@@ -268,7 +435,7 @@ function Get-TruncateOptionValueCompletions {
         }
     }
 
-    @(
+    $results = @(
         foreach ($entry in $spec) {
             if (-not $entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
                 continue
@@ -282,9 +449,21 @@ function Get-TruncateOptionValueCompletions {
                 $entry.Text
             }
 
-            New-TruncateCompletionResult -CompletionText ($attached + $completion) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+            $listText = if ($entry.ContainsKey('List')) { $entry.List } else { $entry.Text }
+            New-TruncateCompletionResult -CompletionText ($attached + $completion) -ListItemText $listText -ResultType 'ParameterValue' -ToolTip $entry.Tip
         }
     )
+    if ($results.Count -gt 0) {
+        return $results
+    }
+
+    # The SIZE slot is owned even when no sample matches (1f, 12345): the whole typed word is
+    # kept, so PowerShell's filename fallback cannot offer a file in its place.
+    if ($wholeWord) {
+        return @(New-TruncateCompletionResult -CompletionText $wholeWord -ResultType 'ParameterValue' -ToolTip 'SIZE: an integer with an optional modifier prefix and unit.')
+    }
+
+    @()
 }
 
 function Get-TruncateOptionDescription {
@@ -307,16 +486,20 @@ function Complete-Truncate {
     )
 
     $currentWord = Get-TruncateCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $wholeWord = Get-TruncateCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -WholeWord
 
-    $tokensBeforeCurrent = @(
-        foreach ($element in ($commandAst.CommandElements | Select-Object -Skip 1)) {
-            if ($element.Extent.EndOffset -lt $cursorPosition) {
-                $element.Extent.Text
-            }
+    $wordState = Get-TruncateWordState -CommandAst $commandAst -CursorPosition $cursorPosition
+
+    # After '--' every word is a FILE operand, a dash-leading one too.
+    if ($wordState.OptionsEnded) {
+        if ([string]::IsNullOrEmpty($currentWord)) {
+            return @()
         }
-    )
 
-    $optionValues = @(Get-TruncateOptionValueCompletions -TokensBeforeCurrent $tokensBeforeCurrent -CurrentWord $currentWord)
+        return Get-TruncatePathCompletions -InputPath $currentWord -EchoText $wholeWord
+    }
+
+    $optionValues = @(Get-TruncateOptionValueCompletions -CommandAst $commandAst -CursorPosition $cursorPosition -PendingOption $wordState.PendingOption -CurrentWord $currentWord)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
@@ -335,7 +518,7 @@ function Complete-Truncate {
         )
     }
 
-    Get-TruncatePathCompletions -InputPath $currentWord
+    Get-TruncatePathCompletions -InputPath $currentWord -EchoText $wholeWord
 }
 
 Register-ArgumentCompleter -Native -CommandName 'truncate', 'truncate.exe' -ScriptBlock {

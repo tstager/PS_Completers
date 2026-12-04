@@ -22,7 +22,15 @@ The goal is to replace PowerShell's default filesystem fallback with command-rel
 ```powershell
 Register-ArgumentCompleter -Native -CommandName @('pslist', 'pslist.exe') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    Complete-Pslist -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition
+    $results = @(Complete-Pslist -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition)
+    # An empty answer hands the word to PowerShell's file completion, which enumerates a UNC word
+    # (\\host\share or //host/share, bare or FileSystem::-qualified) on the network; $null is a
+    # handled answer that stops it.
+    if ($results.Count -eq 0 -and [string]$wordToComplete -match '^[''"]?@?((Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+        return $null
+    }
+
+    $results
 }
 ```
 
@@ -61,7 +69,7 @@ The script-scoped `$script:PslistCompletionCatalog` stores:
 - `-?`
 - `/?`
 
-It then runs `pslist /?` when available and parses the parameter lines to refine the stored descriptions. `pslist /?` is expected to exit with code `1`, so the probe is treated as informational rather than as a success/failure check.
+It then runs `pslist /?` when available and parses the parameter lines to refine the stored descriptions. `pslist /?` is expected to exit with code `1`, so the probe is treated as informational rather than as a success/failure check. Only a native `pslist.exe` (or another `pslist` application) on `PATH` is started, with stdin closed and a 2-second deadline; a child that hangs or keeps writing is killed, output still held open by a process the child started is abandoned at the same deadline, the static descriptions are kept, and help is not requested again in the session.
 
 ### Token-state parsing
 
@@ -70,6 +78,7 @@ The completer:
 - reads command elements from `$commandAst`
 - takes the current word from the parser element under the cursor, so an unterminated quote (`pslist "Docker D`) is one word running to the cursor
 - distinguishes trailing-space completion from in-token completion
+- reads earlier tokens by the value pslist receives, so a quoted `'\\host'` or `"-u"` counts like the bare word
 - scans previously entered tokens to determine:
   - which singleton switches are already present
   - whether the current position is the value for `-s`, `-r`, `-u`, or `-p`
@@ -91,7 +100,7 @@ Behavior highlights:
 - `-r` is only suggested after `-s` is already present
 - `-e` is only suggested when the positional target is a process name
 - `-?` and `/?` are treated as terminal help aliases and are only suggested before any other arguments
-- after a help alias is already present, the completer returns a terminal completion to suppress filesystem fallback
+- after a help alias is already present, the completer returns `$null`: PowerShell reads that as a handled answer with no completions, so nothing is offered and filesystem fallback does not run
 
 ### `\\computer` placeholder completion
 
@@ -106,9 +115,13 @@ This is a placeholder hint only; it does not attempt host discovery.
 For remote-login parameters, the completer offers:
 
 - `-u` -> `<username>`
-- `-p` -> `<password>`
+- `-p` -> nothing
 
-`-p` remains placeholder-only. The completer does not attempt any prompting or live probing because that can block interactively.
+A `<name>` placeholder is only the menu label: `<` is a PowerShell redirection, so accepting one inserts an empty quoted value (`''`) to fill in.
+
+The password slot never offers, inserts or echoes anything, whether or not a password has been typed: it returns `$null`, which PowerShell reads as a handled answer with no completions, so the typed secret never appears in the menu and filesystem fallback does not run. That includes a word starting with `-`: pslist reads the word after `-p` as the password, so it is never completed as a switch. The completer does not attempt any prompting or live probing because that can block interactively. A typed user name is echoed whole, so Tab with the cursor mid-word (`-u SAM|PLE`) leaves the value unchanged.
+
+A typed UNC word (`\\server\share` or `//server/share`, bare or `FileSystem::`-qualified) that no slot answers gets `$null` as well, so PowerShell's own file completion never enumerates the share.
 
 ### `-s [n]` and `-r n` numeric hints
 
@@ -119,7 +132,7 @@ The completer provides small numeric hint sets for the sampling and refresh slot
 - `5`
 - `10`
 
-For `-s`, the numeric value is optional, so after `-s` with trailing space the completer returns both numeric hints and other valid switches.
+For `-s`, the numeric value is optional, so after `-s` with trailing space the completer returns both numeric hints and other valid switches, and a word that cannot be a number is completed as the operand instead: `pslist -s Alp` offers the matching process names.
 
 ### Positional `name|pid` completion
 
@@ -136,10 +149,7 @@ Names that contain whitespace or an argument-mode metacharacter (`Docker Desktop
 
 When a remote `\\computer` target is already present, the completer does **not** pretend to enumerate remote process names or PIDs.
 
-Instead it returns placeholder-style suggestions for the final slot:
-
-- `<process-name>`
-- `<pid>`
+Instead it returns a placeholder-style suggestion for the final slot, `<process-name-or-pid>`, which inserts `''`.
 
 If the user has already started typing a remote target value, the completer echoes that token back as a value completion so PowerShell does not fall back to filesystem suggestions.
 

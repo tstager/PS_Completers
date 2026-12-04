@@ -56,8 +56,9 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
+- A settled `--` ends option parsing: after it a dash-leading word is a file name, so `uptime -- --h` completes files (as `.\--h...`) instead of `--help`. A quoted `'--'` counts like a bare one.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
-- The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
+- Help is read only from the resolved Application, with standard input closed, a 3-second deadline and a 256 KB output cap. Only the first tool found on `PATH` is asked, once per attempt. A tool that hangs or floods is killed with its process tree; when the capture fails in any way (hang, flood, launch error, or output with no option in it, such as a non-zero exit with empty stdout), the static fallback is used for one minute before help is asked again. The cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Representative validation scenarios
 

@@ -6,13 +6,22 @@ Set-StrictMode -Version 2.0
 function Get-UnexpandCompletionCache {
     $cache = Get-Variable -Name 'UnexpandCompletionCache' -Scope Script -ErrorAction Ignore
     $path = [string]$env:PATH
+    $now = [datetime]::UtcNow
     $hasCache = $null -ne $cache -and $null -ne $cache.Value
     $resolve = -not ($hasCache -and $cache.Value.Path -ceq $path)
     if (-not $resolve) {
+        # A found binary is re-resolved when it disappears; a missing one is looked up again
+        # once 30 seconds have passed, so an install on the unchanged PATH is picked up.
         $sources = @($cache.Value.Sources)
-        $resolve = $sources.Count -gt 0 -and -not [System.IO.File]::Exists($sources[0])
+        $resolvedAt = $cache.Value.ResolvedAt
+        $resolve = if ($sources.Count -gt 0) {
+            -not [System.IO.File]::Exists($sources[0])
+        } else {
+            ($now - $resolvedAt).TotalSeconds -ge 30
+        }
     }
     if ($resolve) {
+        $resolvedAt = $now
         $sources = @(foreach ($candidate in @('unexpand.exe', 'unexpand')) {
             $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
             if ($null -ne $command) {
@@ -30,6 +39,7 @@ function Get-UnexpandCompletionCache {
     if ($hasCache -and $cache.Value.Key -ceq $key) {
         $cache.Value.Path = $path
         $cache.Value.Sources = $sources
+        $cache.Value.ResolvedAt = $resolvedAt
         return $cache.Value
     }
 
@@ -45,36 +55,42 @@ function Get-UnexpandCompletionCache {
             continue
         }
 
+        # Options come only from declaration rows: an indented line that starts with the option
+        # spellings ('-c, --no-create', '-d, --date=STRING', '-t STAMP') followed by two spaces
+        # and the description, or by nothing. Prose, notes and diagnostics that merely mention
+        # an option are not rows.
         $options = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $descriptions = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+        $spelling = '-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:\[?=[^\s,\]]+\]?|\s<[^>]+>|\s[A-Z][A-Z_]*)?'
         foreach ($line in ([regex]::Split($helpOutput, '\r?\n'))) {
-            foreach ($match in [regex]::Matches($line, '(?<!\S)(--?[A-Za-z0-9][A-Za-z0-9-]*)(?=(\s|,|=|\[|$))')) {
-                $rawOption = $match.Groups[1].Value
-                $normalized = $rawOption.Trim()
-                if ($normalized.StartsWith('--')) {
-                    $normalized = $normalized -replace '\[.*$', ''
-                    $normalized = $normalized -replace '=.*$', ''
-                }
-                if ($normalized -match '^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$') {
-                    [void]$options.Add($normalized)
-                if (-not $descriptions.ContainsKey($normalized)) {
-                    $description = ($line -replace '^\s*(?:-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:[=\[]\S*)?[,\s]+)+', '').Trim()
-                    if ($description -and $description -ne $line.Trim()) {
-                        $descriptions[$normalized] = $description
-                    }
-                }
+            $row = [regex]::Match($line, "^\s{1,8}(?<decl>$spelling(?:,\s*$spelling)*)(?:\s{2,}(?<desc>\S.*?))?\s*$")
+            if (-not $row.Success) {
+                continue
+            }
+
+            # The spellings are the declaration's comma-separated names plus any marked alias
+            # field in the description ('[alias: -C]').
+            $names = @([regex]::Matches($row.Groups['decl'].Value, '(?:^|,\s*)(?<name>-{1,2}[A-Za-z0-9][A-Za-z0-9-]*)') | ForEach-Object { $_.Groups['name'].Value })
+            foreach ($aliasField in [regex]::Matches($row.Groups['desc'].Value, '\[(?:short )?alias(?:es)?: (?<list>[^\]]+)\]')) {
+                $names += @([regex]::Matches($aliasField.Groups['list'].Value, '(?<![\w-])-{1,2}[A-Za-z0-9][A-Za-z0-9-]*') | ForEach-Object { $_.Value })
+            }
+
+            foreach ($normalized in $names) {
+                [void]$options.Add($normalized)
+                if ($row.Groups['desc'].Success -and -not $descriptions.ContainsKey($normalized)) {
+                    $descriptions[$normalized] = $row.Groups['desc'].Value
                 }
             }
         }
 
         if ($options.Count -gt 0) {
-            $entry = @{ Path = $path; Sources = $sources; Key = $key; Options = @($options | Sort-Object); Descriptions = $descriptions }
+            $entry = @{ Path = $path; Sources = $sources; ResolvedAt = $resolvedAt; Key = $key; Options = @($options | Sort-Object); Descriptions = $descriptions }
             Set-Variable -Name 'UnexpandCompletionCache' -Value $entry -Scope Script
             return $entry
         }
     }
 
-    $entry = @{ Path = $path; Sources = $sources; Key = $key; Options = $fallbackOptions; Descriptions = @{} }
+    $entry = @{ Path = $path; Sources = $sources; ResolvedAt = $resolvedAt; Key = $key; Options = $fallbackOptions; Descriptions = @{} }
     Set-Variable -Name 'UnexpandCompletionCache' -Value $entry -Scope Script
     $entry
 }
@@ -104,17 +120,23 @@ function New-UnexpandCompletionResult {
 }
 
 function ConvertFrom-UnexpandTypedWord {
-    # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
-    # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes.
+    # The value of a typed word. A word opened with a quote (ASCII or typographic), or a bare
+    # word with backtick escapes ('a` b'), is read by the PowerShell tokenizer, which drops the
+    # quotes and undoes the escapes without evaluating anything. A word that does not read as
+    # one string (a variable such as $x`y) is kept as typed.
     param([string]$Value)
 
-    if ($Value -notmatch '^[''"\u2018-\u201E]') {
+    if ($Value -notmatch '^[''"\u2018-\u201E]' -and -not ($Value.Contains('`') -and $Value -notmatch '^[-\u2013-\u2015]')) {
         return $Value
     }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens[0] -isnot [System.Management.Automation.Language.StringToken]) {
+        return $Value
+    }
+
     $tokens[0].Value
 }
 
@@ -219,60 +241,92 @@ function Get-UnexpandPathCompletions {
     }
 }
 
-function Get-UnexpandOptionValueCompletions {
+function Get-UnexpandWordState {
+    # Reads the elements that end before the active word: a separate -t/--tabs leaves its value
+    # slot pending, and a '--' that is not such a value ends option parsing. A quoted or
+    # escaped element counts by the argument unexpand receives. Text right of the cursor is
+    # never read.
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
     )
 
-    $option = $null
-    $prefix = $CurrentWord
-    $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
-        $option = $Matches['option']
-        $prefix = $Matches['value']
-        $attached = $option + '='
-    } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
+    $pendingOption = $null
+    $optionsEnded = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($null -ne $pendingOption) {
+            $pendingOption = $null
+        } elseif ($optionsEnded) {
+            continue
+        } elseif ($text -ceq '--') {
+            $optionsEnded = $true
+        } elseif ($text -cin @('-t', '--tabs')) {
+            $pendingOption = $text
         }
     }
 
+    [pscustomobject]@{
+        PendingOption = $pendingOption
+        OptionsEnded  = $optionsEnded
+    }
+}
+
+function Get-UnexpandOptionValueCompletions {
+    param(
+        [System.Management.Automation.Language.CommandAst]$commandAst,
+        [string]$CurrentWord,
+        [int]$CursorPosition,
+        [AllowNull()][string]$PendingOption
+    )
+
+    $option = $PendingOption
+    $prefix = $CurrentWord
+    $attached = ''
+    if ([string]::IsNullOrEmpty($option) -and $CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+        $option = $Matches['option']
+        $prefix = $Matches['value']
+        $attached = $option + '='
+    }
+
+    # The list form is offered as an editable example; '<list>' stays notation in the tooltip.
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
     $table['-t'] = @(
         @{ Text = '4'; Tip = 'Tabs every 4 columns.' }
         @{ Text = '8'; Tip = 'Tabs every 8 columns, the default.' }
-        @{ Text = '<list>'; Tip = 'Comma-separated tab positions.' }
+        @{ Text = '4,8'; Tip = 'Comma-separated tab positions (<list>).' }
     )
-    $table['--tabs'] = @(
-        @{ Text = '4'; Tip = 'Tabs every 4 columns.' }
-        @{ Text = '8'; Tip = 'Tabs every 8 columns, the default.' }
-        @{ Text = '<list>'; Tip = 'Comma-separated tab positions.' }
-    )
+    $table['--tabs'] = $table['-t']
     if ([string]::IsNullOrEmpty($option) -or -not $table.ContainsKey($option)) {
         return @()
     }
 
-    $spec = $table[$option]
-    if ($spec -is [string] -and $spec -eq 'path') {
-        return @(
-            Get-UnexpandPathCompletions -InputPath $prefix -Attached $attached
-        )
-    }
-
-    $values = if ($spec -is [scriptblock]) { @(& $spec) } else { @($spec) }
-    @(
-        foreach ($entry in $values) {
-            if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-UnexpandCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+    $quote = if ($prefix -match '^[''"\u2018-\u201E]') { $prefix.Substring(0, 1) } else { '' }
+    $typed = ConvertFrom-UnexpandTypedWord -Value $prefix
+    $results = @(
+        foreach ($entry in $table[$option]) {
+            if ($entry.Text.StartsWith($typed, [System.StringComparison]::Ordinal)) {
+                New-UnexpandCompletionResult -CompletionText ($attached + (ConvertTo-UnexpandQuotedValue -Value $entry.Text -QuoteChar $quote)) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
+    if ($results.Count -gt 0) {
+        return $results
+    }
+
+    # The slot belongs to the option: echo the whole typed word so PowerShell's filename
+    # fallback cannot offer a file in its place.
+    foreach ($element in $commandAst.CommandElements) {
+        if ($element.Extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $element.Extent.EndOffset) {
+            return @(New-UnexpandCompletionResult -CompletionText $element.Extent.Text -ResultType 'ParameterValue' -ToolTip 'Tab width N or a comma-separated list of tab positions.')
+        }
+    }
+
+    @()
 }
 
 function Get-UnexpandOptionDescription {
@@ -297,8 +351,26 @@ function Complete-Unexpand {
     )
 
     $currentWord = Get-UnexpandCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $wordState = Get-UnexpandWordState -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-UnexpandOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+    # After '--' every word is a FILE operand, a dash-leading one too.
+    if ($wordState.OptionsEnded) {
+        return Get-UnexpandPathCompletions -InputPath $currentWord
+    }
+
+    # A bare comma makes PowerShell read the tab list as an array and replace only the text
+    # after the last comma, so a whole list cannot be completed there. PowerShell 7.7+ reads a
+    # null result as "no completions"; older versions fall back to file names.
+    $listValue = if ($null -ne $wordState.PendingOption) { $currentWord } elseif ($currentWord -cmatch '^(?:-t|--tabs)=(?<value>.*)$') { $Matches['value'] } else { '' }
+    if ($listValue.Contains(',') -and $listValue -notmatch '^[''"\u2018-\u201E]') {
+        if ($PSVersionTable.PSVersion -ge [version]'7.7') {
+            return $null
+        }
+
+        return @()
+    }
+
+    $optionValues = @(Get-UnexpandOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -CursorPosition $cursorPosition -PendingOption $wordState.PendingOption)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }

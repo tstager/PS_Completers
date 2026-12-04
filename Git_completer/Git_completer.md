@@ -44,6 +44,8 @@ For non-root commands, `$getCommandMetadata` runs `git <command path> -h`, parse
 
 A user alias is **never** passed to `git ... -h`. git has no help to print for a shell alias (`!cmd ...`) and would run the alias body instead, so the alias table is read once per session with `git config --get-regexp "^alias."`; an alias that expands to a git command reuses that command's metadata, and a shell alias gets an empty metadata object.
 
+Only a command that answers `-h` with usage and nothing else is passed to `git ... -h`: a command compiled into git (`git --list-cmds=builtins`), or one of the scripts git ships whose leading `-h` reaches `git-sh-setup` or `rev-parse --parseopt` before any other work (`mergetool`, `quiltimport`, `request-pull`, `send-email`, `submodule`, `subtree`). A script qualifies only while git's exec-path holds it (`git --list-cmds=main`), because otherwise git would run a `git-<name>` found on `PATH`. Both lists are read once per session. Every other command is still offered by name but never run to read its options, and gets an empty metadata object. That covers an external `git-<name>` program on `PATH` (`git lfs`, `git credential-manager`), which need not treat `-h` as a request for help, and scripts that act before they read `-h`: `git gui` and `git citool` start `wish`, `git update` runs `update-git-for-windows`, and `git filter-branch` waits 10 seconds.
+
 git deliberately prints an abbreviated `-h` for its revision-walking commands, so `log`, `show`, `diff`, and `whatchanged` are supplemented from the `git-completion.bash` that ships with the installed git (`<root>\mingw64\share\git\completion\git-completion.bash` on Git for Windows). The install root is not assumed from a fixed number of directory hops: `git.exe` may resolve from `<root>\cmd`, `<root>\bin` or `<root>\mingw64\bin`, so the lookup walks upward from the resolved directory and from `git --exec-path`, probing `share\git\completion`, `mingw64\share\...`, `mingw32\share\...` and `usr\share\...` at each level. Its `__git_*` option variables and the option tokens inside the matching completion function are parsed once and cached, which is where `--oneline`, `--graph`, `--stat`, and `--pretty` come from. The same file supplies the value lists for `--pretty`, `--format`, `--date`, `--diff-algorithm`, `--submodule`, `--ws-error-highlight`, `--color-moved`, `--color-moved-ws`, and `--diff-merges`.
 
 A hardcoded `$documentedNestedSubcommands` map supplements help parsing for command groups whose help output does not fully expose their subcommands.
@@ -124,7 +126,7 @@ Examples from the built-in nested map include:
 - `git push`, `pull`, and `fetch` complete remotes in the first slot; later slots are refspecs: local branches and tags for `push`, the chosen remote's branches (from `refs/remotes/<remote>`) for `fetch` and `pull`.
 - `git tag` completes existing tag names (`git for-each-ref refs/tags`), which is what `-d`, `-v`, `-f` and `--contains` take.
 - `git stash apply|pop|drop|show` complete stash entries from `git stash list --format=%gd`; `git stash branch` takes a new branch name first and a stash entry second.
-- After a `--` separator every command completes pathspecs: tracked and untracked files for `add`, `restore`, `rm` and `mv`, the filesystem for everything else (`git log -- <path>`).
+- After a `--` separator every command completes pathspecs: tracked and untracked files for `add`, `restore`, `rm` and `mv`, the filesystem for everything else (`git log -- <path>`). No option name or `--option=value` form is offered there. A quoted or escaped `--` (`'--'`, `"--"`) is a separator too. A `--` that is the value of the option before it is not a separator: `git commit -m -- `, `git commit -am -- ` (the cluster ends in `-m`), `git checkout -b -- ` (the slot after the new branch name). Short options are matched case-sensitively, so `git add -u -- ` is a separator although `-U` takes a value.
 - `git add`, `restore`, `rm`, and `mv` complete tracked and untracked file paths from `git ls-files`.
 
 ### `git init` special handling
@@ -162,9 +164,10 @@ The completer expects a working `git` executable in `PATH`.
 It shells out to Git for completion data, including:
 - `git --list-cmds=main,others,alias,nohelpers`
 - `git --list-cmds=list-guide`
+- `git --list-cmds=builtins` and `git --list-cmds=main`
 - `git config --get-regexp "^alias."`
 - `git help --config-for-completion`
-- `git <command path> -h` (never for a user alias)
+- `git <command path> -h` (built-in commands and the six git-shipped scripts above only, never for a user alias or an external command)
 - `git for-each-ref --format='%(refname:short)' refs/heads refs/remotes refs/tags`
 - `git rev-parse --short HEAD`
 - `git remote`

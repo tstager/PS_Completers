@@ -21,7 +21,7 @@ The script ends with:
 Register-ArgumentCompleter -Native -CommandName @('code-insiders', 'code-insiders.cmd') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
-    Complete-CodeInsidersNative -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition
+    Complete-CodeInsidersNative -CommandAst $commandAst -CursorPosition $cursorPosition
 }
 ```
 
@@ -72,6 +72,8 @@ When completing extension-oriented switches, the completer lazily captures and c
 code-insiders.cmd --list-extensions
 ```
 
+The call runs with standard input closed and one five-second deadline that covers both the end of its output and its exit, so a descendant that keeps the output pipe open after the launcher exits cannot stretch the wait. Output is captured into a fixed 1 MB buffer; a child that writes more, or has not finished by the deadline, is killed with its process tree. The empty result is cached like any other, so the next Tab within the cache lifetime (two minutes) does not wait again.
+
 That local cache is used for:
 
 - `--uninstall-extension`
@@ -94,7 +96,7 @@ Real path completion is used for switches such as:
 - `agent --connection-token-file`, `--server-data-dir`, `--user-data-dir`
 - `tunnel --server-data-dir`
 
-Attached `--option=value` completion keeps the `--option=` prefix on every result, including the `--log=`, `--goto=` and `--install-extension=` slots. After the `--` end-of-options marker only paths are offered. Where a slot has real values (log levels, chat modes, installed extension IDs) they are listed first and the placeholder last; once text has been typed into a free-form slot the completer returns nothing rather than echoing the typed text.
+Attached `--option=value` completion keeps the `--option=` prefix on every result, including the `--log=`, `--goto=` and `--install-extension=` slots. After the `--` end-of-options marker only paths are offered, also for a word shaped like an attached option (`-- --sync=o`). Where a slot has real values (log levels, chat modes, installed extension IDs) they are listed first and the placeholder last; once text has been typed into a free-form slot the completer returns nothing rather than echoing the typed text.
 
 Free-form slots intentionally use placeholders (for an empty value) to suppress noisy filesystem fallback, including:
 
@@ -103,6 +105,10 @@ Free-form slots intentionally use placeholders (for an empty value) to suppress 
 - `--category`
 - `--add-mcp`
 - `tunnel rename <name>`
+
+A placeholder is menu text: accepting one inserts it single-quoted (`'<name>'`), one literal argument to replace, never redirection syntax.
+
+Path completion enumerates local directories only. A UNC path in either slash spelling (`\\host\share`, `//host/share`) or a path on a network drive is echoed unchanged and never looked up. A provider-qualified path (`FileSystem::\\host\share`) is treated like its bare form, and a UNC word in a slot with no path completion of its own (`tunnel \\host\share`) is echoed too, so PowerShell's own file completion never looks the host up.
 
 ## Usage examples
 

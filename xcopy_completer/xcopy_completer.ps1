@@ -12,20 +12,55 @@ if (-not (Get-Variable -Name XcopyCompletionCatalog -Scope Script -ErrorAction I
     }
 }
 
+function Get-XcopyApplicationPath {
+    # The resolved native xcopy.exe; a function or alias of the same name never qualifies.
+    $command = Get-Command -Name xcopy.exe -CommandType Application -ErrorAction Ignore | Select-Object -First 1
+    if ($command) { $command.Source } else { $null }
+}
+
 function Test-XcopyCommandAvailable {
-    [bool](Get-Command -Name xcopy.exe -ErrorAction SilentlyContinue)
+    [bool](Get-XcopyApplicationPath)
 }
 
 function Invoke-XcopyHelpText {
-    if (-not (Test-XcopyCommandAvailable)) {
+    # Starts the resolved application path with stdin closed, waits at most 5 s and kills it
+    # past that, so a substituted or stalled binary cannot hold the prompt.
+    $path = Get-XcopyApplicationPath
+    if (-not $path) {
         return @()
     }
 
     try {
-        @(& xcopy.exe '/?' 2>$null)
+        $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+        $startInfo.FileName = $path
+        [void]$startInfo.ArgumentList.Add('/?')
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardInput = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+
+        $process = [System.Diagnostics.Process]::Start($startInfo)
+        try {
+            $process.StandardInput.Close()
+            $outputTask = $process.StandardOutput.ReadToEndAsync()
+            [void]$process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(5000)) {
+                try { $process.Kill($true) } catch { Write-Debug -Message $_.Exception.Message }
+                return @()
+            }
+
+            if ($outputTask.Wait(1000)) {
+                return @($outputTask.Result -split '\r?\n')
+            }
+        } finally {
+            $process.Dispose()
+        }
     } catch {
-        @()
+        Write-Debug -Message "xcopy /? probe failed: $($_.Exception.Message)"
     }
+
+    @()
 }
 
 function New-XcopyCompletionResult {
@@ -313,13 +348,14 @@ function Initialize-XcopyCompletionCatalog {
 function Get-XcopyCurrentToken {
     param(
         [System.Management.Automation.Language.CommandAst]$CommandAst,
-        [int]$CursorPosition
+        [int]$CursorPosition,
+        [switch]$WholeWord
     )
 
-    # The typed text of the word at the cursor, quotes included. The parser keeps an
-    # unterminated quoted word as one element running to the cursor. Like PowerShell's own
-    # replacement span, a quoted string followed directly by a \ or / piece ('sub dir'\x) is
-    # one path word.
+    # The typed text of the word at the cursor, quotes included, up to the cursor (or to the
+    # end of the word with -WholeWord). The parser keeps an unterminated quoted word as one
+    # element running to the cursor. Like PowerShell's own replacement span, a quoted string
+    # followed directly by a \ or / piece ('sub dir'\x) is one path word.
     $elements = $CommandAst.CommandElements
     for ($index = 1; $index -lt $elements.Count; $index++) {
         $extent = $elements[$index].Extent
@@ -332,7 +368,8 @@ function Get-XcopyCurrentToken {
                 $start = $previous.Extent.StartOffset
             }
 
-            return $CommandAst.Extent.Text.Substring($start - $CommandAst.Extent.StartOffset, $CursorPosition - $start)
+            $end = if ($WholeWord) { $extent.EndOffset } else { $CursorPosition }
+            return $CommandAst.Extent.Text.Substring($start - $CommandAst.Extent.StartOffset, $end - $start)
         }
     }
 
@@ -417,12 +454,50 @@ function Get-XcopyUniqueCompletions {
     @($unique.ToArray())
 }
 
+function Test-XcopyLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-XcopyPathCompletions {
     param(
         [string]$InputPath,
         [string]$Kind,
         [string]$CompletionPrefix = '',
-        [string]$QuoteChar = ''
+        [string]$QuoteChar = '',
+        [string]$EchoText = ''
     )
 
     # InputPath is the unquoted value; the whole word (CompletionPrefix + path) is quoted as
@@ -431,6 +506,16 @@ function Get-XcopyPathCompletions {
     $directoryText = if ($InputPath -match '^(.*[\\/]|[A-Za-z]:)') { $Matches[1] } else { '' }
     $leaf = $InputPath.Substring($directoryText.Length)
     $parent = if ($directoryText) { $directoryText } else { '.' }
+
+    # Only a local file system directory is enumerated. A typed nonlocal parent gets the typed
+    # word (EchoText) back unchanged, so PowerShell's own file completion does not retry it.
+    if (-not (Test-XcopyLocalDirectory -Path $parent)) {
+        if ($EchoText) {
+            New-XcopyCompletionResult -CompletionText $EchoText -ListItemText $EchoText -ResultType 'ParameterValue' -ToolTip $EchoText
+        }
+
+        return
+    }
 
     # Filter during enumeration and cap the result: a completion menu past a few hundred
     # entries is unusable, and %TEMP%-sized directories (30k entries) must not take seconds.
@@ -491,7 +576,8 @@ function Get-XcopyChainedPathCompletions {
         [string]$Prefix,
         [string]$CurrentValue,
         [string]$Kind,
-        [string]$QuoteChar = ''
+        [string]$QuoteChar = '',
+        [string]$EchoText = ''
     )
 
     $valuePrefix = ''
@@ -503,13 +589,14 @@ function Get-XcopyChainedPathCompletions {
         $currentSegment = $CurrentValue.Substring($lastPlusIndex + 1)
     }
 
-    @(Get-XcopyPathCompletions -InputPath $currentSegment -Kind $Kind -CompletionPrefix ($Prefix + $valuePrefix) -QuoteChar $QuoteChar)
+    @(Get-XcopyPathCompletions -InputPath $currentSegment -Kind $Kind -CompletionPrefix ($Prefix + $valuePrefix) -QuoteChar $QuoteChar -EchoText $EchoText)
 }
 
 function Get-XcopyInlineValueCompletions {
     param(
         [string]$Value,
-        [string]$QuoteChar = ''
+        [string]$QuoteChar = '',
+        [string]$EchoText = ''
     )
 
     Initialize-XcopyCompletionCatalog
@@ -542,7 +629,7 @@ function Get-XcopyInlineValueCompletions {
         'PathChain' {
             # The value is a path to an exclude-list file; directories are offered (with a
             # trailing backslash) so the user can navigate to a file outside the current directory.
-            return @(Get-XcopyChainedPathCompletions -Prefix $prefix -CurrentValue $currentValue -Kind 'Any' -QuoteChar $QuoteChar)
+            return @(Get-XcopyChainedPathCompletions -Prefix $prefix -CurrentValue $currentValue -Kind 'Any' -QuoteChar $QuoteChar -EchoText $EchoText)
         }
     }
 
@@ -590,9 +677,13 @@ function Complete-Xcopy {
     $currentWord = Get-XcopyCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
     $currentValue = ConvertFrom-XcopyTypedWord -Value $currentWord
     $quoteChar = Get-XcopyTypedQuote -Value $currentWord
+    # A nonlocal path gets the whole typed word back, text after the cursor included.
+    $echoText = Get-XcopyCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -WholeWord
 
-    if (-not [string]::IsNullOrEmpty($currentValue) -and $currentValue.StartsWith('/')) {
-        $inlineValueCompletions = @(Get-XcopyInlineValueCompletions -Value $currentValue -QuoteChar $quoteChar)
+    # A word starting with two separators in any spelling ('//', '/\') is a UNC path, not a
+    # switch: it takes the path route, where a nonlocal parent is echoed instead of enumerated.
+    if ($currentValue -match '^/(?![\\/])') {
+        $inlineValueCompletions = @(Get-XcopyInlineValueCompletions -Value $currentValue -QuoteChar $quoteChar -EchoText $echoText)
         if ($inlineValueCompletions.Count -gt 0) {
             return $inlineValueCompletions
         }
@@ -603,26 +694,24 @@ function Complete-Xcopy {
     $arguments = @(Get-XcopyArgumentList -CommandAst $commandAst -WordStart ($cursorPosition - $currentWord.Length))
     $context = Get-XcopyCompletionContext -Arguments $arguments
 
-    if ($context.Positionals.Count -lt 2) {
-        $results = [System.Collections.Generic.List[System.Management.Automation.CompletionResult]]::new()
-        foreach ($result in @(Get-XcopyPathCompletions -InputPath $currentValue -Kind 'Any' -QuoteChar $quoteChar)) {
-            $results.Add($result)
-        }
-
-        if ([string]::IsNullOrWhiteSpace($currentWord)) {
-            foreach ($result in @(Get-XcopyOptionCompletions -Value $currentValue)) {
-                $results.Add($result)
-            }
-        }
-
-        return @(Get-XcopyUniqueCompletions -Results $results.ToArray())
-    }
-
-    if ([string]::IsNullOrWhiteSpace($currentWord)) {
+    if ($context.Positionals.Count -ge 2 -and [string]::IsNullOrWhiteSpace($currentWord)) {
         return @(Get-XcopyOptionCompletions -Value $currentValue)
     }
 
-    @()
+    # A typed word takes the path route in every position (a third word is usually the rest of
+    # an unquoted path with spaces): a local parent is listed, a nonlocal one is echoed.
+    $results = [System.Collections.Generic.List[System.Management.Automation.CompletionResult]]::new()
+    foreach ($result in @(Get-XcopyPathCompletions -InputPath $currentValue -Kind 'Any' -QuoteChar $quoteChar -EchoText $echoText)) {
+        $results.Add($result)
+    }
+
+    if ([string]::IsNullOrWhiteSpace($currentWord)) {
+        foreach ($result in @(Get-XcopyOptionCompletions -Value $currentValue)) {
+            $results.Add($result)
+        }
+    }
+
+    @(Get-XcopyUniqueCompletions -Results $results.ToArray())
 }
 
 Register-ArgumentCompleter -Native -CommandName 'xcopy', 'xcopy.exe' -ScriptBlock {

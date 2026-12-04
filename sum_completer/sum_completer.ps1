@@ -3,26 +3,80 @@
 
 Set-StrictMode -Version 2.0
 
+function Invoke-SumHelp {
+    # Runs '<sum> --help' with stdin closed, one deadline for the output and the exit, and a
+    # fixed-size output buffer, so a write past the cap faults the copy instead of growing
+    # memory. A tool that hangs, floods or fails yields $null and the static fallback.
+    param([string]$Path)
+
+    $timeoutMs = 3000
+    $text = $null
+    $started = $false
+    $errorCountBefore = $Error.Count
+    $process = [System.Diagnostics.Process]::new()
+    $bytes = [byte[]]::new(256KB)
+    $buffer = [System.IO.MemoryStream]::new($bytes, $true)
+    try {
+        $process.StartInfo = [System.Diagnostics.ProcessStartInfo]::new($Path)
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardInput = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        [void]$process.StartInfo.ArgumentList.Add('--help')
+
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $started = $process.Start()
+        $process.StandardInput.Close()
+        $copy = $process.StandardOutput.BaseStream.CopyToAsync($buffer)
+        [void]$process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        if ($copy.Wait($timeoutMs) -and
+            $process.WaitForExit([int][math]::Max(0, $timeoutMs - $clock.ElapsedMilliseconds))) {
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes, 0, [int]$buffer.Position)
+        }
+    } catch {
+        $text = $null
+    } finally {
+        if ($started) {
+            try {
+                if (-not $process.HasExited) {
+                    $process.Kill($true)
+                }
+            } catch {
+                $text = $null
+            }
+        }
+
+        $process.Dispose()
+        $buffer.Dispose()
+        # A help run that fails, hangs or floods is a fallback, not a fault to leave in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+    }
+
+    if ($null -eq $text) {
+        return $null
+    }
+
+    $text -replace '\e\[[0-9;?]*[ -/]*[@-~]', ''
+}
+
 function Get-SumCompletionOptions {
+    # A parsed help list is kept for the session; the static fallback only until its retry time,
+    # so a slow first launch or a tool installed later is asked again.
     $cache = Get-Variable -Name 'SumCompletionOptions' -Scope Script -ErrorAction Ignore
-    if ($null -ne $cache -and $null -ne $cache.Value) {
+    $retryAt = Get-Variable -Name 'SumCompletionRetryAt' -Scope Script -ErrorAction Ignore
+    if ($null -ne $cache -and $null -ne $cache.Value -and
+        ($null -eq $retryAt -or $null -eq $retryAt.Value -or [datetime]::UtcNow -lt $retryAt.Value)) {
         return $cache.Value
     }
 
-    $fallbackOptions = @('-r', '--sysv', '--help', '--version')
-    $commandCandidates = @('sum.exe', 'sum')
-    foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
-        if ($null -eq $command) {
-            continue
-        }
-
-        try {
-            $helpOutput = $null | & $command.Source --help 2>&1 | ForEach-Object { $_ -replace '\e\[[0-9;?]*[ -/]*[@-~]', '' } | Out-String
-        } catch {
-            continue
-        }
-
+    $fallbackOptions = @('-r', '-s', '--sysv', '--help', '--version')
+    # Only the first resolved application is asked, so one help run bounds the whole lookup.
+    $commandCandidates = @(Get-Command -Name 'sum.exe', 'sum' -CommandType Application -ErrorAction Ignore | Select-Object -First 1)
+    foreach ($command in $commandCandidates) {
+        $helpOutput = Invoke-SumHelp -Path $command.Source
         if ([string]::IsNullOrWhiteSpace($helpOutput)) {
             continue
         }
@@ -52,11 +106,13 @@ function Get-SumCompletionOptions {
         if ($options.Count -gt 0) {
             Set-Variable -Name 'SumCompletionOptions' -Value (@($options | Sort-Object)) -Scope Script
             Set-Variable -Name 'SumCompletionDescriptions' -Value $descriptions -Scope Script
+            Set-Variable -Name 'SumCompletionRetryAt' -Value $null -Scope Script
             return (Get-Variable -Name 'SumCompletionOptions' -Scope Script).Value
         }
     }
 
     Set-Variable -Name 'SumCompletionOptions' -Value $fallbackOptions -Scope Script
+    Set-Variable -Name 'SumCompletionRetryAt' -Value ([datetime]::UtcNow.AddSeconds(60)) -Scope Script
     return (Get-Variable -Name 'SumCompletionOptions' -Scope Script).Value
 }
 
@@ -153,6 +209,66 @@ function Get-SumCurrentToken {
     ''
 }
 
+function Test-SumOptionsEnded {
+    # True when a '--' left of the active word ends option parsing. sum has no option that
+    # takes a separate value, so every settled '--' is the terminator.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        # A constant word is compared by the value sum receives, so '--' and "--" count too.
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        if ($text -ceq '--') {
+            return $true
+        }
+    }
+
+    $false
+}
+
+function Test-SumLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-SumPathCompletions {
     param([string]$InputPath)
 
@@ -171,6 +287,16 @@ function Get-SumPathCompletions {
     } else {
         $parent = '.'
         $leaf = $cleanInput
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-SumLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return New-SumCompletionResult -CompletionText $InputPath -ListItemText $InputPath -ResultType 'ParameterValue' -ToolTip $InputPath
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
@@ -226,7 +352,7 @@ function Complete-Sum {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if ($currentWord.StartsWith('-') -and -not (Test-SumOptionsEnded -CommandAst $commandAst -CursorPosition $cursorPosition)) {
         return @(
             foreach ($option in Get-SumCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {

@@ -110,14 +110,11 @@ function Get-ShellRunasProgramCompletions {
             $leaf = Split-Path -Path $trimmed -Leaf
             $filter = if ([string]::IsNullOrWhiteSpace($leaf)) { '*' } else { "$leaf*" }
         }
+        # The typed directory text (through the last separator, or a bare drive) is kept verbatim,
+        # so an explicit .\ or ./ stays a local path instead of becoming a search name.
+        $typedDirectory = if ($trimmed -match '^(.*[\\/]|[A-Za-z]:)') { $Matches[1] } else { '' }
         foreach ($item in @(Get-ChildItem -LiteralPath $parent -Filter $filter -ErrorAction Ignore)) {
-            $completionPath = if ($trimmed -and -not [System.IO.Path]::IsPathRooted($trimmed) -and $parent -ne '.') {
-                Join-Path -Path $parent -ChildPath $item.Name
-            } elseif ($parent -eq '.') {
-                $item.Name
-            } else {
-                $item.FullName
-            }
+            $completionPath = $typedDirectory + $item.Name
             if ($item.PSIsContainer -and -not $completionPath.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
                 $completionPath += [System.IO.Path]::DirectorySeparatorChar
             }
@@ -179,8 +176,10 @@ function Complete-ShellRunas {
         }
     }
 
+    # Words after the program are its own arguments, which ShellRunas passes through: they are
+    # left to PowerShell's default file completion rather than filled with a placeholder.
     if ($program) {
-        return @(New-ShellRunasCompletionResult -CompletionText $(if ([string]::IsNullOrWhiteSpace($currentWord)) { '<argument>' } else { $currentWord }) -ResultType 'ParameterValue' -ToolTip 'ShellRunas passes later arguments through without local enumeration.')
+        return @()
     }
 
     if (-not $mode -and -not [string]::IsNullOrWhiteSpace($currentWord) -and -not $currentWord.StartsWith('/')) {

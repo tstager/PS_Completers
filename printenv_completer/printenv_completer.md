@@ -49,7 +49,7 @@ The top level stays compatible with `CompleterActions` `Import-CompleterScript` 
 
 - Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
-- Operand slots return nothing, so PowerShell's default filename completion applies.
+- Operand slots complete environment-variable names from the current PowerShell process, matched by prefix (an empty slot lists them all). A name containing whitespace or PowerShell metacharacters, or starting with a dash (`-`, U+2013-U+2015), is inserted as one quoted literal argument, in the quote the user typed (single quotes by default), so PowerShell does not read it as a parameter. The tooltip is the fixed text `Environment variable.`: variable values never appear in the menu. Filenames are not offered: when no variable matches, the completer returns `$null`, which stops PowerShell's filename fallback.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
@@ -58,10 +58,11 @@ The top level stays compatible with `CompleterActions` `Import-CompleterScript` 
 ```powershell
 printenv -
 printenv --
+printenv PA
 ```
 
 Expected behavior:
 
 - `-` and `--` prefixes show matching option suggestions with descriptions taken from the tool's help
-- operand slots fall back to PowerShell's default filename completion
+- `PA` offers environment-variable names such as `PATH`, each with the tooltip `Environment variable.` and never its value
 - the completer remains importable through `Import-CompleterScript`

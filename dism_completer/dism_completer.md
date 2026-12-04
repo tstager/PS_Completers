@@ -29,7 +29,7 @@ Every switch carries a kind:
 - `File` - `/Option:` followed by a file (optionally filtered by extension) or a directory to descend into
 - `Value` - `/Option:` followed by free text; a `<placeholder>` is offered
 
-Tokens that end before the cursor form the context and the element under the cursor (cut at the cursor) is the word being completed, so editing an earlier token mid-line works. The first context token that matches a command (case-insensitively, including value-taking commands such as `/Set-Edition:Pro`) selects that command's switch set.
+Tokens that end before the cursor form the context and the element under the cursor (cut at the cursor) is the word being completed, so editing an earlier token mid-line works. The first context token that matches a command (case-insensitively, including value-taking commands such as `/Set-Edition:Pro`) selects that command's switch set. Context tokens are read by value, so a quoted or backtick-escaped command (`'/Mount-Image'`, `"/Mount-Image"`) selects the same switch set as the bare one; a token that would need evaluating is never run. A token names a command or switch only when the name ends the token or meets its `:` value, so `'/Mount-Image$x'` selects no switch set.
 
 ## Key completion behaviors / supported values
 
@@ -51,7 +51,7 @@ Tokens that end before the cursor form the context and the element under the cur
 ## Dependencies or external command expectations
 
 - Works without `dism` being runnable: the static catalog covers the documented surface.
-- Live enrichment only runs from an elevated shell and never blocks the prompt (stdin closed, timed out).
+- Live enrichment only runs from an elevated shell and never blocks the prompt (stdin closed, timed out). Empty or failed help output leaves the static catalog in place without an error, and is not requested again in the session.
 - Feature, capability and package names are placeholders: the read-only Dism PowerShell cmdlets also require elevation.
 
 ## Usage / loading example

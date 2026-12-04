@@ -149,14 +149,20 @@ function Invoke-SbxCompleteCommand {
             $startInfo.WorkingDirectory = $location.ProviderPath
         }
 
+        # One five-second budget covers the exit and the read: a process sbx leaves behind
+        # can hold the output pipe open after sbx itself has exited.
+        $deadline = [System.Diagnostics.Stopwatch]::StartNew()
         $process = [System.Diagnostics.Process]::Start($startInfo)
         try {
             $process.StandardInput.Close()
             $outputTask = $process.StandardOutput.ReadToEndAsync()
             [void]$process.StandardError.ReadToEndAsync()
-            if (-not $process.WaitForExit(5000)) {
+            if (-not $process.WaitForExit([Math]::Max(0, 5000 - [int]$deadline.ElapsedMilliseconds)) -or
+                -not $outputTask.Wait([Math]::Max(0, 5000 - [int]$deadline.ElapsedMilliseconds))) {
                 Write-Verbose 'sbx __complete timed out.'
-                $process.Kill($true)
+                if (-not $process.HasExited) {
+                    $process.Kill($true)
+                }
                 return $null
             }
 
@@ -267,12 +273,18 @@ function Get-SbxFlagValueSlot {
         return $null
     }
 
+    # A fully quoted value ("linux/amd64") compares without its closing quote.
     $quote = if ($valueText.Length -gt 0 -and $valueText[0] -in "'", '"') { [string]$valueText[0] } else { '' }
+    $value = $valueText.Substring($quote.Length)
+    if ($quote -and $value.EndsWith($quote)) {
+        $value = $value.Substring(0, $value.Length - 1)
+    }
+
     [pscustomobject]@{
         Attached = $attached
         Prefix   = $prefix
         Quote    = $quote
-        Value    = $valueText.Substring($quote.Length)
+        Value    = $value
         Values   = $values
     }
 }

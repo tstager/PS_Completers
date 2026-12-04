@@ -26,9 +26,13 @@ function Resolve-SevenZipHelpCommand {
         return $script:SevenZipCompletionCatalog.HelpCommand
     }
 
-    $command = Get-Command -Name 7z.exe, 7z -ErrorAction Ignore | Select-Object -First 1
+    # A native executable only, started by its resolved path: a 7z function, alias, 7z.ps1,
+    # 7z.cmd or 7z.bat (the last two are Applications to PowerShell too) is never started on Tab.
+    $command = Get-Command -Name 7z.exe, 7z -CommandType Application -ErrorAction Ignore |
+        Where-Object { $_.Extension -eq '.exe' -or -not $_.Extension } |
+        Select-Object -First 1
     if ($command) {
-        $script:SevenZipCompletionCatalog.HelpCommand = $command.Name
+        $script:SevenZipCompletionCatalog.HelpCommand = $command.Source
     }
 
     $script:SevenZipCompletionCatalog.HelpCommand
@@ -302,8 +306,9 @@ function Get-SevenZipSyntaxCandidateList {
                     }
                 }
                 'File' {
+                    # '<listfile>' is menu text only; accepting it inserts the sigil to type after.
                     if ($Extended -and [string]::IsNullOrEmpty($Typed)) {
-                        [void]$Sink.Add(@{ Kind = 'Value'; Text = ($Prefix + '<' + $item.Name + '>') })
+                        [void]$Sink.Add(@{ Kind = 'Value'; Text = $Prefix; List = ($Prefix + '<' + $item.Name + '>') })
                     } elseif (-not $Extended) {
                         [void]$Sink.Add(@{ Kind = 'File'; Prefix = $Prefix; Typed = $Typed })
                     }
@@ -452,16 +457,21 @@ function New-SevenZipCompletionResult {
     param(
         [string]$CompletionText,
         [string]$ResultType,
-        [string]$ToolTip
+        [string]$ToolTip,
+        [string]$ListItemText
     )
 
     if ([string]::IsNullOrWhiteSpace($ToolTip)) {
         $ToolTip = $CompletionText
     }
 
+    if ([string]::IsNullOrWhiteSpace($ListItemText)) {
+        $ListItemText = $CompletionText
+    }
+
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
-        $CompletionText,
+        $ListItemText,
         $ResultType,
         $ToolTip
     )
@@ -511,31 +521,66 @@ function Get-SevenZipLineTokens {
     }
 }
 
-function Get-SevenZipReplacementStart {
+function Get-SevenZipReplacementSpan {
     param(
         [string]$Line,
         [int]$CursorPosition
     )
 
-    # PowerShell replaces only its own token under the cursor, and it ends a parameter token at a
-    # colon ('-oC:' then '\Users') and a word at a leading '@'. Right after such a colon it
-    # inserts at the cursor instead.
+    # PowerShell replaces only its own token under the cursor (Start to End). It ends a
+    # parameter token at a colon ('-oC:' then '\Users') or a dot ('-o//host' then
+    # '.domain/share'), and a word at a leading '@' unless a separator follows it ('@.\list'
+    # is '@' then '.\list', while '@/list' and '@\\host\share' are replaced whole). Right after
+    # such a colon it inserts at the cursor instead.
     $parseTokens = $null
     $parseErrors = $null
     $null = [System.Management.Automation.Language.Parser]::ParseInput($Line, [ref]$parseTokens, [ref]$parseErrors)
-    foreach ($token in $parseTokens) {
+    for ($index = 0; $index -lt $parseTokens.Count; $index++) {
+        $token = $parseTokens[$index]
         $extent = $token.Extent
         if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
             if ($token.Kind -eq [System.Management.Automation.Language.TokenKind]::Parameter -and
                 $token.Text.EndsWith(':') -and $CursorPosition -eq $extent.EndOffset) {
-                return $CursorPosition
+                return [pscustomobject]@{ Start = $CursorPosition; End = $CursorPosition }
             }
 
-            return $extent.StartOffset
+            $start = $extent.StartOffset
+            if ($index -gt 0 -and $token.Text -match '^[\\/]') {
+                $previous = $parseTokens[$index - 1]
+                if ($previous.Text -eq '@' -and $previous.Extent.EndOffset -eq $start) {
+                    $start = $previous.Extent.StartOffset
+                }
+            }
+
+            return [pscustomobject]@{ Start = $start; End = $extent.EndOffset }
         }
     }
 
-    $CursorPosition
+    [pscustomobject]@{ Start = $CursorPosition; End = $CursorPosition }
+}
+
+function Test-SevenZipWordAfterQuote {
+    # True when PowerShell's token under the cursor starts where a quoted string ends ('a'zf).
+    # PowerShell passes that word as a separate argument glued to the quote, and a candidate
+    # led by '.' ('.\zfile.txt') would turn the pair into member access on the string.
+    param(
+        [string]$Line,
+        [int]$CursorPosition
+    )
+
+    $parseTokens = $null
+    $parseErrors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseInput($Line, [ref]$parseTokens, [ref]$parseErrors)
+    for ($index = 1; $index -lt $parseTokens.Count; $index++) {
+        $extent = $parseTokens[$index].Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            $previous = $parseTokens[$index - 1]
+            return $previous.Extent.EndOffset -eq $extent.StartOffset -and
+                $previous.Kind -in @([System.Management.Automation.Language.TokenKind]::StringLiteral, [System.Management.Automation.Language.TokenKind]::StringExpandable)
+        }
+    }
+
+    $false
 }
 
 function Test-SevenZipHasOptionTerminator {
@@ -679,6 +724,44 @@ function ConvertFrom-SevenZipCompletedPath {
     $CompletionText
 }
 
+function Test-SevenZipLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it. The root
+    # comes from GetPathRoot, so a local path on Linux or macOS ('/home/me') passes too.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-SevenZipDirectoryCompletions {
     param(
         [string]$InputPath,
@@ -716,6 +799,17 @@ function Get-SevenZipDirectoryCompletions {
         }
 
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is listed. Anything else (a typed UNC path in either
+    # spelling included) echoes the typed word, so PowerShell's own file completion does not
+    # retry the same location.
+    if ($cleanInput -match '^[\\/]{2}' -or -not (Test-SevenZipLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return
+        }
+
+        return New-SevenZipCompletionResult -CompletionText ($SwitchPrefix + $InputPath) -ResultType 'ParameterValue' -ToolTip ($SwitchPrefix + $InputPath)
     }
 
     $filter = if ([string]::IsNullOrWhiteSpace($leaf)) { '*' } else { "$leaf*" }
@@ -764,6 +858,26 @@ function Get-SevenZipFileCompletionList {
     $cleanInput = $keptValue + (ConvertFrom-SevenZipTypedWord -Value $typedText)
     $head = $Prefix + $keptText
     $afterSwitch = $head.StartsWith('-') -and -not $head.EndsWith(':')
+
+    # Only a local file system directory is listed. Anything else (a typed UNC path in either
+    # spelling included) echoes the typed word, so PowerShell's own file completion does not
+    # retry the same location.
+    $separatorIndex = $cleanInput.LastIndexOfAny([char[]]'\/')
+    $parent = if ($separatorIndex -ge 0) {
+        $cleanInput.Substring(0, $separatorIndex + 1)
+    } elseif ($cleanInput -match '^[A-Za-z]:') {
+        $cleanInput.Substring(0, 2)
+    } else {
+        '.'
+    }
+
+    if ($cleanInput -match '^[\\/]{2}' -or -not (Test-SevenZipLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return
+        }
+
+        return New-SevenZipCompletionResult -CompletionText ($Prefix + $InputPath) -ResultType 'ParameterValue' -ToolTip ($Prefix + $InputPath)
+    }
 
     foreach ($item in @([System.Management.Automation.CompletionCompleters]::CompleteFilename($cleanInput))) {
         $path = ConvertFrom-SevenZipCompletedPath -CompletionText $item.CompletionText
@@ -914,7 +1028,8 @@ function Get-SevenZipValueHintCompletionList {
         }
 
         $seen[$completionText] = $true
-        New-SevenZipCompletionResult -CompletionText $completionText -ResultType 'ParameterValue' -ToolTip ($completionText + ' : ' + $description)
+        $listText = if ($candidate.ContainsKey('List')) { $SwitchToken + $candidate.List } else { $completionText }
+        New-SevenZipCompletionResult -CompletionText $completionText -ResultType 'ParameterValue' -ToolTip ($listText + ' : ' + $description) -ListItemText $listText
     }
 }
 
@@ -953,6 +1068,12 @@ function Get-SevenZipCompletionResultList {
         if ($inlineValueSwitch) {
             $typedValue = $currentWord.Substring($inlineValueSwitch.Length)
             $switchKey = $inlineValueSwitch.ToLowerInvariant()
+
+            # A typed password (-pSecret) is never put into a completion; the null result is a
+            # handled no-result, so PowerShell's filename fallback cannot run in its place.
+            if ($switchKey -eq '-p' -and -not [string]::IsNullOrEmpty($typedValue)) {
+                return $null
+            }
 
             if ($script:SevenZipCompletionCatalog.PathLikeSwitches -contains $switchKey) {
                 return Get-SevenZipDirectoryCompletions -InputPath $typedValue -SwitchPrefix $inlineValueSwitch -KeptLength ($keptLength - $inlineValueSwitch.Length)
@@ -1005,6 +1126,12 @@ function Get-SevenZipCompletionResultList {
             return Get-SevenZipFileCompletionList -InputPath $currentWord.Substring(1) -Prefix '@' -KeptLength ($keptLength - 1)
         }
 
+        # A UNC path in either spelling is no command: it is kept as typed, so PowerShell's own
+        # file completion never looks it up.
+        if ((ConvertFrom-SevenZipTypedWord -Value $currentWord) -match '^[\\/]{2}') {
+            return New-SevenZipCompletionResult -CompletionText $currentWord -ResultType 'ParameterValue' -ToolTip $currentWord
+        }
+
         return Get-SevenZipCommandCompletionList -CurrentWord $currentWord
     }
 
@@ -1040,7 +1167,18 @@ function Complete-SevenZip {
     $line = $commandAst.Extent.Text
     $relativeCursor = $cursorPosition - $commandAst.Extent.StartOffset
     $lineTokens = Get-SevenZipLineTokens -Line $line -CursorPosition $relativeCursor
-    $tokensBeforeCurrent = @($lineTokens.Before | Select-Object -Skip 1)
+
+    # No candidate fits a word glued to a closing quote without changing how the line parses;
+    # echo it so PowerShell's own file completion does not glue a path onto the string either.
+    if (-not $lineTokens.AfterWhitespace -and (Test-SevenZipWordAfterQuote -Line $line -CursorPosition $relativeCursor)) {
+        $span = Get-SevenZipReplacementSpan -Line $line -CursorPosition $relativeCursor
+        $typedText = $line.Substring($span.Start, $span.End - $span.Start)
+        return [System.Management.Automation.CompletionResult]::new($typedText, $typedText, 'ParameterValue', 'Separate this word from the quoted text with a space to complete it.')
+    }
+
+    # Settled words route by their decoded value ('a' and "--" are the command a and the
+    # terminator); the current word keeps its raw text for the replacement span.
+    $tokensBeforeCurrent = @($lineTokens.Before | Select-Object -Skip 1 | ForEach-Object { ConvertFrom-SevenZipTypedWord -Value $_ })
     $currentWord = if ($lineTokens.AfterWhitespace) {
         ''
     } elseif (-not [string]::IsNullOrEmpty($lineTokens.Current)) {
@@ -1049,22 +1187,33 @@ function Complete-SevenZip {
         $wordToComplete
     }
 
-    # PowerShell replaces only the tail of a word it splits ('-oC:' then '\Users\Tr'); that kept
-    # head comes off every completion so it is not typed twice.
+    # PowerShell replaces only its own token in a word it splits: the head before it ('-oC:'
+    # then '\Users\Tr') comes off every completion so it is not typed twice, and the tail after
+    # it ('-o//host' then '.domain/share') stays on the line, so a completion that ends with
+    # that tail (the typed word echoed back) drops it.
     $keptLength = 0
+    $keptTail = ''
     if (-not $lineTokens.AfterWhitespace) {
-        $replacementStart = Get-SevenZipReplacementStart -Line $line -CursorPosition $relativeCursor
-        $keptLength = [Math]::Min([Math]::Max($replacementStart - $lineTokens.CurrentStart, 0), $currentWord.Length)
+        $span = Get-SevenZipReplacementSpan -Line $line -CursorPosition $relativeCursor
+        $keptLength = [Math]::Min([Math]::Max($span.Start - $lineTokens.CurrentStart, 0), $currentWord.Length)
+        $tailStart = $span.End - $lineTokens.CurrentStart
+        if ($tailStart -gt $keptLength -and $tailStart -lt $currentWord.Length) {
+            $keptTail = $currentWord.Substring($tailStart)
+        }
     }
 
     $results = @(Get-SevenZipCompletionResultList -currentWord $currentWord -tokensBeforeCurrent $tokensBeforeCurrent -keptLength $keptLength)
-    if ($keptLength -eq 0) {
+    if (($keptLength -eq 0 -and -not $keptTail) -or ($results.Count -eq 1 -and $null -eq $results[0])) {
         return $results
     }
 
     $keptText = $currentWord.Substring(0, $keptLength)
     foreach ($result in $results) {
         $text = $result.CompletionText
+        if ($keptTail -and $text.Length -gt $keptTail.Length -and $text.EndsWith($keptTail, [System.StringComparison]::Ordinal)) {
+            $text = $text.Substring(0, $text.Length - $keptTail.Length)
+        }
+
         if ($text.Length -gt $keptLength -and $text.StartsWith($keptText, [System.StringComparison]::OrdinalIgnoreCase)) {
             [System.Management.Automation.CompletionResult]::new($text.Substring($keptLength), $result.ListItemText, $result.ResultType, $result.ToolTip)
         }

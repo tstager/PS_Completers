@@ -68,7 +68,11 @@ Command-path parsing resolves known aliases to their canonical npm command paths
 
 That state is then used to decide whether to suggest subcommands, options, option values, or positional values.
 
-Tokens are split at the cursor, so editing an earlier word (`npm instal| --json`) completes that word against the root command list instead of treating it as a consumed path segment. A partially quoted token (`npm install "lod`) is matched without its quotes and the results are re-quoted, because the engine hands the token over with the quote auto-closed.
+Tokens are split at the cursor, so editing an earlier word (`npm instal| --json`) completes that word against the root command list instead of treating it as a consumed path segment. Within the word, only the text left of the cursor is matched (`npm vers|zzz` offers `version`), and the accepted candidate replaces the whole word. A partially quoted token (`npm install "lod`) is matched without its quotes and the results are re-quoted in the typed quote. PowerShell's typographic quotes count too: U+2018-U+201B open a single-quoted word and U+201C-U+201E a double-quoted one.
+
+Every candidate is inserted as one PowerShell literal argument. A value holding whitespace or an argument-mode metacharacter (``{ } ( ) ; , | & < > ' " ` $ @ #`` or a typographic quote) is single-quoted, or rendered in the quote the user typed with that quote's escapes, so a script named `build docs` completes to `'build docs'` and `test;x` to `'test;x'`. The list shows the raw name.
+
+npm has no path completion of its own, so a word it does not answer falls to PowerShell's file completion. A UNC word (`\\host\share`, `//host/share`, quoted, after `--opt=` as in `--prefix=\\host\share`, or `FileSystem::\\host\share`) is the exception: it is echoed unchanged, so that file completion never looks the host up.
 
 ### 4. Help-driven completion
 
@@ -267,5 +271,5 @@ npm install --workspace <TAB>
 - Package name suggestions come from local `node_modules`, not from the registry.
 - `npm pkg` property-path suggestions only recurse four levels deep and only sample the first few array entries.
 - Workspace, installed-package, and config-key suggestions reflect local filesystem and local npm command output, so they may be empty outside a project or before dependencies are installed.
-- After `--`, everything is an operand to npm, so the completer offers no options, subcommands, or positional values there.
+- After `--`, everything is an operand to npm (`npm run build -- --loglevel=s` forwards the text to the script), so the completer offers no options, `--option=value` values, subcommands, or positional values there.
 - On an empty word, subcommands and operand values are listed first and options last; typing `-` lists only options.

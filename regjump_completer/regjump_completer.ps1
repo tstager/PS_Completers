@@ -65,46 +65,56 @@ function Remove-RegJumpOuterQuotes {
 }
 
 function ConvertTo-RegJumpQuotedValue {
-    param(
-        [string]$Value,
-        [bool]$AlwaysQuote = $false
-    )
+    # One literal double-quoted argument: backtick, '"', '$' and the typographic double quotes
+    # PowerShell also reads as '"' (U+201C-U+201E) are escaped with a backtick.
+    param([string]$Value)
 
-    if ([string]::IsNullOrWhiteSpace($Value)) {
-        return $Value
+    $special = '[`"$' + [char]0x201C + '-' + [char]0x201E + ']'
+    '"' + ($Value -replace $special, '`$0') + '"'
+}
+
+function ConvertFrom-RegJumpTypedWord {
+    # The value of a typed word, read by the PowerShell tokenizer in argument mode: quotes
+    # dropped and escapes undone ("a`$b", 'It''s'), nothing evaluated. Quoted is true for a
+    # word opened with a quote (typographic quotes included). Value is $null for a word with
+    # a variable or subexpression, which has no constant value.
+    param([string]$Word)
+
+    $quoteChars = "'" + '"' + [char]0x2018 + '-' + [char]0x201E
+    $quoted = $Word -match ('^[' + $quoteChars + ']')
+    if ($Word -notmatch ('[' + $quoteChars + '`$]')) {
+        return [pscustomobject]@{ Value = $Word; Quoted = $quoted }
     }
 
-    if (($AlwaysQuote -or $Value -match '\s') -and -not ($Value.StartsWith('"') -and $Value.EndsWith('"'))) {
-        $escaped = $Value.Replace('`', '``').Replace('"', '`"').Replace('$', '`$')
-        return '"' + $escaped + '"'
+    $tokens = $null
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput('x ' + $Word, [ref]$tokens, [ref]$parseErrors)
+    $token = $tokens[1]
+    $value = $null
+    if ($tokens[2].Kind -eq [System.Management.Automation.Language.TokenKind]::EndOfInput -and
+        $token -is [System.Management.Automation.Language.StringToken] -and
+        -not ($token -is [System.Management.Automation.Language.StringExpandableToken] -and $token.NestedTokens)) {
+        $value = $token.Value
     }
 
-    $Value
+    [pscustomobject]@{ Value = $value; Quoted = $quoted }
 }
 
 function Get-RegJumpCurrentToken {
+    # The active word is the command element under the cursor, sliced at the cursor, so a
+    # space inside an open quote ("HKCU\Some Key) stays part of the key being completed.
     param(
-        [string]$Line,
-        [int]$CursorPosition,
-        [string]$Fallback
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
     )
 
-    if ([string]::IsNullOrWhiteSpace($Line)) {
-        return $Fallback
+    foreach ($element in $CommandAst.CommandElements | Select-Object -Skip 1) {
+        if ($element.Extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $element.Extent.EndOffset) {
+            return $element.Extent.Text.Substring(0, $CursorPosition - $element.Extent.StartOffset)
+        }
     }
 
-    $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
-    $prefix = $Line.Substring(0, $safeCursor)
-    if ($prefix -match '\s$') {
-        return ''
-    }
-
-    $parts = @([regex]::Matches($prefix, '"[^"]*"?|''[^'']*''?|\S+') | ForEach-Object { $_.Value })
-    if ($parts.Count -gt 0) {
-        return $parts[-1]
-    }
-
-    $Fallback
+    ''
 }
 
 function Get-RegJumpArgumentTokens {
@@ -202,10 +212,13 @@ function Get-RegJumpChildName {
 }
 
 function Get-RegJumpRegistryPathCompletions {
-    param([string]$CurrentValue)
+    # $CurrentValue is the decoded typed path; $AlwaysQuote is set when the word was quoted.
+    param(
+        [string]$CurrentValue,
+        [bool]$AlwaysQuote
+    )
 
-    $cleanCurrent = Remove-RegJumpOuterQuotes -Value $CurrentValue
-    $alwaysQuote = -not [string]::IsNullOrEmpty($CurrentValue) -and ($CurrentValue.StartsWith('"') -or $CurrentValue.StartsWith("'"))
+    $cleanCurrent = $CurrentValue
 
     if ([string]::IsNullOrWhiteSpace($cleanCurrent)) {
         return @(Get-RegJumpRootSuggestions -CurrentValue '')
@@ -267,9 +280,11 @@ function Get-RegJumpRegistryPathCompletions {
         # PSReadLine inserts the separator before the closing quote and parks the
         # cursor there, exactly as it does for a quoted directory. Braces (every
         # CLSID/GUID key), parentheses and the other argument-mode metacharacters
-        # would end or split the bare word, so those keys are quoted as well.
-        $completionText = if ($alwaysQuote -or $candidate -match '[\s{}();,|&<>''"`$]') {
-            ConvertTo-RegJumpQuotedValue -Value $candidate.TrimEnd('\') -AlwaysQuote $true
+        # would end or split the bare word, so those keys are quoted as well, and so are
+        # typographic quotes (U+2018-U+201E), which PowerShell reads as string delimiters.
+        $needsQuote = '[\s{}();,|&<>''"`$' + [char]0x2018 + '-' + [char]0x201E + ']'
+        $completionText = if ($AlwaysQuote -or $candidate -match $needsQuote) {
+            ConvertTo-RegJumpQuotedValue -Value $candidate.TrimEnd('\')
         } else {
             $candidate
         }
@@ -285,11 +300,7 @@ function Complete-RegJump {
         [int]$cursorPosition
     )
 
-    $currentWord = if ($cursorPosition -gt $commandAst.Extent.EndOffset) {
-        ''
-    } else {
-        Get-RegJumpCurrentToken -Line $commandAst.ToString() -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
-    }
+    $currentWord = Get-RegJumpCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
     $arguments = @(Get-RegJumpArgumentTokens -CommandAst $commandAst -CursorPosition $cursorPosition)
     $clipboardMode = $false
@@ -336,7 +347,10 @@ function Complete-RegJump {
     if ('-c'.StartsWith($currentWord, [System.StringComparison]::OrdinalIgnoreCase)) {
         $results += New-RegJumpCompletionResult -CompletionText '-c' -ListItemText '-c' -ResultType 'ParameterName' -ToolTip 'Copy the path from the clipboard.'
     }
-    $results += @(Get-RegJumpRegistryPathCompletions -CurrentValue $currentWord)
+    $typed = ConvertFrom-RegJumpTypedWord -Word $currentWord
+    if ($null -ne $typed.Value) {
+        $results += @(Get-RegJumpRegistryPathCompletions -CurrentValue $typed.Value -AlwaysQuote $typed.Quoted)
+    }
     @($results)
 }
 

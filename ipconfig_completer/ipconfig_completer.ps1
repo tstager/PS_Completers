@@ -20,51 +20,85 @@ function New-IpconfigCompletionResult {
     param(
         [string]$CompletionText,
         [string]$ResultType,
-        [string]$ToolTip
+        [string]$ToolTip,
+        [string]$ListItemText
     )
 
     if ([string]::IsNullOrWhiteSpace($ToolTip)) {
         $ToolTip = $CompletionText
     }
 
+    if ([string]::IsNullOrEmpty($ListItemText)) {
+        $ListItemText = $CompletionText
+    }
+
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
-        $CompletionText,
+        $ListItemText,
         $ResultType,
         $ToolTip
     )
 }
 
 function ConvertTo-IpconfigQuotedValue {
+    # Renders an adapter name as one literal PowerShell argument in the quote style the user
+    # typed. Double-quoted, backtick, $ and every double-quote character are escaped;
+    # single-quoted, ' and the typographic single quotes are doubled. With no quote typed it
+    # is bare only when every character is inert, else single-quoted.
     param(
         [string]$Value,
-        [bool]$AlwaysQuote = $false
+        [string]$Quote = ''
     )
 
     if ([string]::IsNullOrWhiteSpace($Value)) {
         return $Value
     }
 
-    if (($AlwaysQuote -or $Value -match '\s') -and -not ($Value.StartsWith('"') -and $Value.EndsWith('"'))) {
-        $escaped = $Value.Replace('`', '``').Replace('"', '`"')
-        return '"' + $escaped + '"'
+    if ($Quote -eq '"') {
+        return '"' + ($Value -replace "[``$`"$([char]0x201C)-$([char]0x201E)]", '`$0') + '"'
     }
 
-    $Value
+    if ($Quote -ne "'" -and $Value -match '^[\w.*?][\w.\\/:+=*?-]*$') {
+        return $Value
+    }
+
+    "'" + ($Value -replace "['$([char]0x2018)-$([char]0x201B)]", '$0$0') + "'"
+}
+
+function Get-IpconfigTypedQuote {
+    # The ASCII quote of the style a typed word opens with; PowerShell reads the typographic
+    # single and double quotes as ' and ".
+    param([string]$Word)
+
+    if ($Word -match "^['$([char]0x2018)-$([char]0x201B)]") {
+        return "'"
+    }
+
+    if ($Word -match "^[`"$([char]0x201C)-$([char]0x201E)]") {
+        return '"'
+    }
+
+    ''
 }
 
 function Remove-IpconfigOuterQuotes {
+    # The value of a typed word: the tokenizer drops either quote style, an unterminated
+    # opening quote included, and undoes '' doubling and backtick escapes, without
+    # evaluating anything.
     param([string]$Value)
 
     if ([string]::IsNullOrEmpty($Value)) {
         return ''
     }
 
-    if ($Value.Length -ge 2 -and $Value.StartsWith('"') -and $Value.EndsWith('"')) {
-        return $Value.Substring(1, $Value.Length - 2)
+    $tokens = $null
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens.Count -gt 0 -and $tokens[0] -is [System.Management.Automation.Language.StringToken]) {
+        return $tokens[0].Value
     }
 
-    $Value.TrimStart('"')
+    $Value
 }
 
 function Test-IpconfigCommandAvailable {
@@ -81,36 +115,6 @@ function Invoke-IpconfigHelpText {
     } catch {
         @()
     }
-}
-
-function Get-IpconfigCurrentToken {
-    param(
-        [string]$Line,
-        [int]$CursorPosition,
-        [string]$Fallback
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Line)) {
-        return $Fallback
-    }
-
-    $safeCursor = [Math]::Min([Math]::Max($CursorPosition, 0), $Line.Length)
-    $prefix = $Line.Substring(0, $safeCursor)
-    if (([regex]::Matches($prefix, '"').Count % 2) -eq 1) {
-        # Inside an unterminated quote: the token runs from that quote to the cursor.
-        return $prefix.Substring($prefix.LastIndexOf('"'))
-    }
-
-    if ($prefix -match '\s$') {
-        return ''
-    }
-
-    $parts = @([regex]::Matches($prefix, '"[^"]*"|\S+') | ForEach-Object { $_.Value })
-    if ($parts.Count -gt 0) {
-        return $parts[-1]
-    }
-
-    $Fallback
 }
 
 function Get-IpconfigFallbackSwitchInfo {
@@ -318,7 +322,7 @@ function Get-IpconfigAdapterCompletions {
 
     $adapterNames = Get-IpconfigAdapterNames
     $typedValue = Remove-IpconfigOuterQuotes -Value $CurrentWord
-    $alwaysQuote = -not [string]::IsNullOrEmpty($CurrentWord) -and $CurrentWord.StartsWith('"')
+    $quote = Get-IpconfigTypedQuote -Word $CurrentWord
     $suggestions = New-Object System.Collections.Generic.List[object]
 
     # ipconfig accepts * and ? in the adapter operand ('/renew EL*'), so a typed
@@ -333,12 +337,12 @@ function Get-IpconfigAdapterCompletions {
         }
 
         $suggestions.Add((New-IpconfigCompletionResult `
-                -CompletionText (ConvertTo-IpconfigQuotedValue -Value $typedValue -AlwaysQuote:$alwaysQuote) `
+                -CompletionText (ConvertTo-IpconfigQuotedValue -Value $typedValue -Quote $quote) -ListItemText $typedValue `
                 -ResultType 'ParameterValue' `
                 -ToolTip ('Wildcard adapter selector matching ' + $matched.Count + ' adapter(s).')))
         foreach ($name in $matched) {
             $suggestions.Add((New-IpconfigCompletionResult `
-                    -CompletionText (ConvertTo-IpconfigQuotedValue -Value $name -AlwaysQuote:$alwaysQuote) `
+                    -CompletionText (ConvertTo-IpconfigQuotedValue -Value $name -Quote $quote) -ListItemText $name `
                     -ResultType 'ParameterValue' `
                     -ToolTip 'Adapter name.'))
         }
@@ -360,9 +364,15 @@ function Get-IpconfigAdapterCompletions {
         }
 
         $suggestions.Add((New-IpconfigCompletionResult `
-                -CompletionText (ConvertTo-IpconfigQuotedValue -Value $candidate -AlwaysQuote:$alwaysQuote) `
+                -CompletionText (ConvertTo-IpconfigQuotedValue -Value $candidate -Quote $quote) -ListItemText $candidate `
                 -ResultType 'ParameterValue' `
                 -ToolTip $toolTip))
+    }
+
+    # The adapter slot is owned: a prefix that matches no adapter is echoed unchanged so
+    # PowerShell's filename completion does not fill it.
+    if ($suggestions.Count -eq 0 -and -not [string]::IsNullOrEmpty($CurrentWord)) {
+        $suggestions.Add((New-IpconfigCompletionResult -CompletionText $CurrentWord -ResultType 'ParameterValue' -ToolTip 'No adapter matches this prefix.'))
     }
 
     @($suggestions.ToArray())
@@ -400,12 +410,14 @@ function Complete-Ipconfig {
     Initialize-IpconfigCompletionCatalog
 
     # Tokens are split at the cursor rather than at the end of the line, so a
-    # cursor inside an earlier token completes that token and ignores the rest.
-    $line = $commandAst.ToString()
-    $currentWord = if ($cursorPosition -gt $commandAst.Extent.EndOffset) {
-        ''
-    } else {
-        Get-IpconfigCurrentToken -Line $line -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
+    # cursor inside an earlier token completes that token and ignores the rest. The
+    # current word is the parser's element under the cursor, cut at the cursor, so an
+    # open quote of either style ("West De, 'West De) stays one word.
+    $currentWord = ''
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.StartOffset -lt $cursorPosition -and $element.Extent.EndOffset -ge $cursorPosition) {
+            $currentWord = $element.Extent.Text.Substring(0, $cursorPosition - $element.Extent.StartOffset)
+        }
     }
 
     $tokensBeforeCurrent = @(
@@ -422,7 +434,8 @@ function Complete-Ipconfig {
 
     if ($valueContext -eq 'classid') {
         if ([string]::IsNullOrEmpty($currentWord)) {
-            return @(New-IpconfigCompletionResult -CompletionText '<class-id>' -ResultType 'ParameterValue' -ToolTip 'DHCP class ID value; omit it to clear the class ID.')
+            # A bare '<class-id>' would be redirection; the placeholder goes in as a quoted literal to edit.
+            return @(New-IpconfigCompletionResult -CompletionText "'<class-id>'" -ListItemText '<class-id>' -ResultType 'ParameterValue' -ToolTip 'DHCP class ID value; omit it to clear the class ID.')
         }
 
         return @(New-IpconfigCompletionResult -CompletionText $currentWord -ResultType 'ParameterValue' -ToolTip 'Class ID value.')

@@ -28,9 +28,16 @@ function New-ApmCompletionResult {
         [System.Management.Automation.CompletionResultType]$ResultType = [System.Management.Automation.CompletionResultType]::ParameterValue
     )
 
+    $listItemText = $CompletionText
+    # A '<name>' placeholder is menu text only: '<' is a redirection, so it inserts an empty
+    # quoted value to fill in, or just the option prefix typed before it.
+    if ($CompletionText -match '^(?<lead>[^<>]*)<[^<>]+>$') {
+        $CompletionText = if ($Matches.lead) { $Matches.lead } else { "''" }
+    }
+
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
-        $CompletionText,
+        $listItemText,
         $ResultType,
         $ToolTip
     )
@@ -1372,38 +1379,21 @@ function Get-ApmOptionLookup {
 }
 
 function Get-ApmArgsBeforeCursor {
+    # The settled arguments: elements that end before the cursor. Extents and the
+    # cursor are both absolute offsets, so a preceding statement shifts neither. The
+    # element holding the cursor (an unquoted a,b list is one array-literal element)
+    # is the active word, and elements right of the cursor are not read. A quoted or
+    # escaped constant counts by the value apm receives ('--' is --); nothing is evaluated.
     param(
         [System.Management.Automation.Language.CommandAst]$CommandAst,
-        [string]$WordToComplete,
         [int]$CursorPosition
     )
 
-    $elements = @($CommandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-    if ($elements.Count -le 1) {
-        return @()
-    }
-
-    $arguments = @($elements[1..($elements.Count - 1)])
-    $line = $CommandAst.ToString()
-    $hasTrailingSpace = ($line -match '\s$') -or ($CursorPosition -gt $line.Length)
-    if ($hasTrailingSpace) {
-        return $arguments
-    }
-
-    # The last element is the word being completed when it holds the cursor. An
-    # unquoted a,b list is one array-literal element while $WordToComplete is
-    # only its last segment, so text equality alone would miss it.
-    $lastExtent = $CommandAst.CommandElements[-1].Extent
-    $cursorInLast = $lastExtent.StartOffset -lt $CursorPosition -and $lastExtent.EndOffset -ge $CursorPosition
-    if ($arguments.Count -gt 0 -and ($arguments[-1] -eq $WordToComplete -or $cursorInLast)) {
-        if ($arguments.Count -eq 1) {
-            return @()
-        }
-
-        return @($arguments[0..($arguments.Count - 2)])
-    }
-
-    $arguments
+    @($CommandAst.CommandElements | Select-Object -Skip 1 | Where-Object {
+        $_.Extent.EndOffset -lt $CursorPosition
+    } | ForEach-Object {
+        if ($_ -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $_.Value } else { $_.Extent.Text }
+    })
 }
 
 function Get-ApmCommandContext {
@@ -1508,19 +1498,20 @@ function Get-ApmArgumentAnalysis {
             continue
         }
 
-        if ($arg -eq '--') {
-            $afterDoubleDash = $true
-            continue
-        }
-
         if ($null -ne $pendingOption) {
             # Click gives an optional value ('--registry [NAME]') the next word
-            # unless that word is an option.
+            # unless that word is an option. A required value takes the next word
+            # whatever it is, '--' included.
             $leavesValueOut = $optionLookup[$pendingOption].OptionalValue -and $arg -match '^-.'
             $pendingOption = $null
             if (-not $leavesValueOut) {
                 continue
             }
+        }
+
+        if ($arg -eq '--') {
+            $afterDoubleDash = $true
+            continue
         }
 
         if ($arg -match '^(?<option>-{1,2}[^=]+)=') {
@@ -1860,7 +1851,7 @@ function Complete-Apm {
 
     $null = Get-ApmCompletionCatalog
 
-    $argsBeforeCursor = @(Get-ApmArgsBeforeCursor -CommandAst $CommandAst -WordToComplete $WordToComplete -CursorPosition $CursorPosition)
+    $argsBeforeCursor = @(Get-ApmArgsBeforeCursor -CommandAst $CommandAst -CursorPosition $CursorPosition)
     $context = Get-ApmCommandContext -ArgsBeforeCursor $argsBeforeCursor
     $argsAfterPath = @(Get-ApmArgsAfterPath -ArgsBeforeCursor $argsBeforeCursor -LastPathIndex $context.LastPathIndex)
     $analysis = Get-ApmArgumentAnalysis -ArgsAfterPath $argsAfterPath -Entry $context.Entry
@@ -1874,6 +1865,12 @@ function Complete-Apm {
     } | Select-Object -First 1
     if ($null -ne $cursorElement) {
         $elementText = $cursorElement.Extent.Text.Substring(0, $CursorPosition - $cursorElement.Extent.StartOffset)
+    }
+
+    # A committed '--' ends option parsing: later words, dash-leading or not, are
+    # operands, so neither option names nor attached option values are offered.
+    if ($analysis.AfterDoubleDash) {
+        return Get-ApmUniqueResults @(Get-ApmPositionalResults -CommandKey $context.Key -Analysis $analysis -WordToComplete $WordToComplete)
     }
 
     if ($WordToComplete -match '^(?<option>-{1,2}[^=]+)=(?<value>.*)$') {

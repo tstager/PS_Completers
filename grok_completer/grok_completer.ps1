@@ -29,7 +29,9 @@ function New-GrokCompletionResult {
 
 function Get-GrokCommandPath {
     foreach ($candidate in @('grok', 'grok.exe')) {
+        # A native executable only: a grok.cmd or grok.bat is an Application to PowerShell too.
         $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore |
+            Where-Object { $_.Extension -eq '.exe' -or -not $_.Extension } |
             Select-Object -First 1
 
         if ($null -ne $command) {
@@ -402,7 +404,8 @@ function Get-GrokCurrentToken {
     param(
         [System.Management.Automation.Language.CommandAst]$CommandAst,
         [int]$CursorPosition,
-        [string]$Fallback
+        [string]$Fallback,
+        [switch]$WholeWord
     )
 
     if ($null -eq $CommandAst) {
@@ -410,12 +413,26 @@ function Get-GrokCurrentToken {
     }
 
     # The parser's element under the cursor is the word, quotes included; an
-    # unterminated quote is one element running to the end of the input.
+    # unterminated quote is one element running to the end of the input. The word
+    # is cut at the cursor; -WholeWord returns all of it, the text PowerShell replaces.
+    # The parser splits '@//host/share' into '@' and '//host/share', while PowerShell
+    # replaces both.
+    $previous = $null
     foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
         $extent = $element.Extent
         if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            if ($WholeWord) {
+                if ($null -ne $previous -and $previous.Extent.Text -eq '@' -and $previous.Extent.EndOffset -eq $extent.StartOffset -and $extent.Text -match '^[\\/]') {
+                    return '@' + $extent.Text
+                }
+
+                return $extent.Text
+            }
+
             return $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
         }
+
+        $previous = $element
     }
 
     return ''
@@ -472,22 +489,73 @@ function Get-GrokCommandTokens {
     }
 
     # Only elements that end strictly before the cursor precede the current
-    # word; the element the cursor touches is the word being completed.
+    # word; the element the cursor touches is the word being completed. Each
+    # settled word is read as the value grok receives: quotes and backtick
+    # escapes are decoded, nothing is evaluated.
     $tokens = New-Object System.Collections.Generic.List[string]
     foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
         if ($element.Extent.EndOffset -lt $CursorPosition) {
-            [void]$tokens.Add($element.Extent.Text.Trim())
+            if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                [void]$tokens.Add($element.Value)
+            } elseif ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and @($element.NestedExpressions).Count -eq 0) {
+                [void]$tokens.Add($element.Value)
+            } else {
+                [void]$tokens.Add($element.Extent.Text.Trim())
+            }
         }
     }
 
     return (ConvertTo-GrokArray -Value $tokens)
 }
 
+function Test-GrokLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it. The root
+    # comes from GetPathRoot, so a local path on Linux or macOS ('/home/me') passes too.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-GrokPathCompletions {
+    # InputPath is the unquoted value up to the cursor. A listed path is inserted after Prefix
+    # ('--cwd='); an echo returns EchoText, the whole word PowerShell replaces, so the text
+    # after the cursor is kept.
     param(
         [string]$InputPath,
         [switch]$DirectoryOnly,
-        [string]$QuoteChar = ''
+        [string]$QuoteChar = '',
+        [string]$Prefix = '',
+        [string]$EchoText
     )
 
     $cleanInput = $InputPath
@@ -498,7 +566,9 @@ function Get-GrokPathCompletions {
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
         $parent = '.'
         $leaf = ''
-    } elseif ($cleanInput -match '[\\/]+$') {
+    } elseif ($cleanInput -match '[\\/]+$' -or $cleanInput -match '^[A-Za-z]:$') {
+        # A trailing separator, or a bare drive ('C:', that drive's current directory), names
+        # the directory to list; Split-Path would throw on a bare drive.
         $parent = $cleanInput
         $leaf = ''
     } else {
@@ -508,6 +578,17 @@ function Get-GrokPathCompletions {
         }
 
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else (a typed UNC path in
+    # either spelling included) keeps the typed value, so PowerShell's own file completion
+    # does not retry the same location.
+    if ($cleanInput -match '^[\\/]{2}' -or -not (Test-GrokLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($cleanInput)) {
+            return @()
+        }
+
+        return New-GrokCompletionResult -CompletionText $EchoText -ListItemText $EchoText -ResultType 'ParameterValue' -ToolTip $EchoText
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
@@ -544,7 +625,7 @@ function Get-GrokPathCompletions {
 
         # Keep the quote the user opened; otherwise single-quote paths that
         # hold whitespace or an argument-mode metacharacter.
-        $quotedPath = ConvertTo-GrokQuotedValue -Value $pathText -QuoteChar $QuoteChar
+        $quotedPath = $Prefix + (ConvertTo-GrokQuotedValue -Value $pathText -QuoteChar $QuoteChar)
 
         if ($item.PSIsContainer) {
             New-GrokCompletionResult -CompletionText $quotedPath -ListItemText $pathText -ResultType 'ProviderContainer' -ToolTip $item.FullName
@@ -607,9 +688,11 @@ function Complete-GrokOptionValue {
         [psobject]$OptionSpec,
         [string]$ValueText,
         [string]$Prefix = '',
-        [string]$QuoteChar = ''
+        [string]$QuoteChar = '',
+        [string]$EchoText
     )
 
+    # EchoText is the whole word PowerShell replaces, the option prefix included.
     $results = New-Object System.Collections.Generic.List[object]
 
     switch ($OptionSpec.ValueKind) {
@@ -621,17 +704,36 @@ function Complete-GrokOptionValue {
             }
         }
         'Directory' {
-            foreach ($result in @(Get-GrokPathCompletions -InputPath $ValueText -DirectoryOnly -QuoteChar $QuoteChar)) {
-                [void]$results.Add((New-GrokCompletionResult -CompletionText ($Prefix + $result.CompletionText) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip))
+            foreach ($result in @(Get-GrokPathCompletions -InputPath $ValueText -DirectoryOnly -QuoteChar $QuoteChar -Prefix $Prefix -EchoText $EchoText)) {
+                [void]$results.Add($result)
             }
         }
         'Path' {
-            foreach ($result in @(Get-GrokPathCompletions -InputPath $ValueText -QuoteChar $QuoteChar)) {
-                [void]$results.Add((New-GrokCompletionResult -CompletionText ($Prefix + $result.CompletionText) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip))
+            foreach ($result in @(Get-GrokPathCompletions -InputPath $ValueText -QuoteChar $QuoteChar -Prefix $Prefix -EchoText $EchoText)) {
+                [void]$results.Add($result)
             }
         }
         default {
-            [void]$results.Add((New-GrokCompletionResult -CompletionText ($Prefix + '<value>') -ListItemText '<value>' -ResultType 'ParameterValue' -ToolTip $OptionSpec.Description))
+            # Free text: `<value>` is only the menu label. Accepting it keeps the
+            # typed text as one literal argument, or inserts an empty quoted one.
+            # A bare word with backtick escapes is read as PowerShell reads it
+            # (a`;b is a;b); nothing is evaluated.
+            $typedValue = $ValueText
+            if (-not $QuoteChar -and $typedValue.Contains('`')) {
+                $command = [System.Management.Automation.Language.Parser]::ParseInput("grok $typedValue", [ref]$null, [ref]$null).Find(
+                    { $args[0] -is [System.Management.Automation.Language.CommandAst] }, $false)
+                if ($command -and $command.CommandElements.Count -eq 2 -and $command.CommandElements[1].Extent.Text -ceq $typedValue) {
+                    $element = $command.CommandElements[1]
+                    if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+                        ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and @($element.NestedExpressions).Count -eq 0)) {
+                        $typedValue = $element.Value
+                    }
+                }
+            }
+
+            $textQuote = if (-not $QuoteChar -and -not $typedValue) { "'" } else { $QuoteChar }
+            $literal = ConvertTo-GrokQuotedValue -Value $typedValue -QuoteChar $textQuote
+            [void]$results.Add((New-GrokCompletionResult -CompletionText ($Prefix + $literal) -ListItemText '<value>' -ResultType 'ParameterValue' -ToolTip $OptionSpec.Description))
         }
     }
 
@@ -652,7 +754,15 @@ function Complete-Grok {
     # The engine hands over the whole token when the cursor sits inside it;
     # re-derive the word from the element text before the cursor.
     $currentToken = Get-GrokCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -Fallback $currentWord
+    $wholeWord = Get-GrokCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -Fallback $currentWord -WholeWord
     $quoteChar, $currentToken = Split-GrokQuotedWord -Word $currentToken
+
+    # A UNC path in either spelling is never a subcommand, option or value name. Every slot
+    # keeps it as typed, the slots modelled as paths and the free operands alike (clone's
+    # [DIR], export's [OUTPUT]), so PowerShell's own file completion never looks it up.
+    if ($currentToken -match '^[\\/]{2}') {
+        return New-GrokCompletionResult -CompletionText $wholeWord -ListItemText $wholeWord -ResultType 'ParameterValue' -ToolTip $wholeWord
+    }
 
     # Walk the command path greedily: every leading non-option token that
     # names a subcommand (or alias) of the current node descends one level.
@@ -661,6 +771,7 @@ function Complete-Grok {
     $positionalCount = 0
     $descending = $true
     $pendingOption = $null
+    $terminated = $false
 
     foreach ($token in $tokensBeforeCurrent) {
         if ($null -ne $pendingOption) {
@@ -668,7 +779,14 @@ function Complete-Grok {
             continue
         }
 
-        if ($token.StartsWith('-') -and $token.Length -gt 1) {
+        if (-not $terminated -and $token -ceq '--') {
+            # A settled `--` ends option parsing: every later word is an operand.
+            $terminated = $true
+            $descending = $false
+            continue
+        }
+
+        if (-not $terminated -and $token.StartsWith('-') -and $token.Length -gt 1) {
             if ($token.Contains('=')) {
                 continue
             }
@@ -693,15 +811,15 @@ function Complete-Grok {
     }
 
     if ($null -ne $pendingOption) {
-        return Complete-GrokOptionValue -OptionSpec $pendingOption -ValueText $currentToken -QuoteChar $quoteChar
+        return Complete-GrokOptionValue -OptionSpec $pendingOption -ValueText $currentToken -QuoteChar $quoteChar -EchoText $wholeWord
     }
 
-    if ($currentToken -match '^(--?[A-Za-z0-9][A-Za-z0-9-]*)=(.*)$') {
+    if (-not $terminated -and $currentToken -match '^(--?[A-Za-z0-9][A-Za-z0-9-]*)=(.*)$') {
         $optionName = $Matches[1]
         $valueQuote, $valueText = Split-GrokQuotedWord -Word $Matches[2]
         $spec = Get-GrokOptionSpec -Catalog $activeCatalog -OptionName $optionName
         if ($null -ne $spec -and $spec.TakesValue) {
-            return Complete-GrokOptionValue -OptionSpec $spec -ValueText $valueText -Prefix ($optionName + '=') -QuoteChar $valueQuote
+            return Complete-GrokOptionValue -OptionSpec $spec -ValueText $valueText -Prefix ($optionName + '=') -QuoteChar $valueQuote -EchoText $wholeWord
         }
 
         return @()
@@ -727,6 +845,10 @@ function Complete-Grok {
 
             return (ConvertTo-GrokArray -Value $results)
         }
+    }
+
+    if ($terminated) {
+        return @()
     }
 
     if ($currentToken.StartsWith('-')) {

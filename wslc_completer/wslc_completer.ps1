@@ -346,7 +346,6 @@ function ConvertFrom-WslcHelp {
             $section = ''
             if ($trimmed -match '^Usage:\s+(?<rest>.+)$') {
                 $rest = $Matches.rest
-                $skipCommandOperand = $rest -match '\[<command>\]' -and $rest -notmatch '<image>'
                 if ($rest -match '\[options\]\s*(?<tail>.*)$') {
                     $rest = $Matches.tail
                 }
@@ -354,10 +353,6 @@ function ConvertFrom-WslcHelp {
                 foreach ($match in [regex]::Matches($rest, '<(?<name>[A-Za-z0-9_-]+)>(?<repeat>\.\.\.)?')) {
                     $operandName = $match.Groups['name'].Value
                     if ($operandName -in @('options', 'global-options')) {
-                        continue
-                    }
-
-                    if ($skipCommandOperand -and $operandName -eq 'command') {
                         continue
                     }
 
@@ -429,7 +424,9 @@ function ConvertFrom-WslcHelp {
 
     $commandArray = @($commands.ToArray())
     $optionArray = @($options.ToArray())
-    $operandArray = @($operands.ToArray())
+    # In a dispatch group (a page with Commands:) <command> selects a subcommand; on a leaf page
+    # it is the child command tail, after which wslc stops parsing options.
+    $operandArray = @($operands.ToArray() | Where-Object { $commandArray.Count -eq 0 -or $_.Name -ne 'command' })
     return [pscustomobject]@{
         Commands = $commandArray
         Options  = $optionArray
@@ -762,9 +759,11 @@ function Get-WslcPropertyText {
 }
 
 function Get-WslcSessionNames {
+    param([switch]$Fresh)
+
     $cache = Get-WslcListCache
     $now = [datetime]::UtcNow
-    if ($cache.ContainsKey('list:session')) {
+    if (-not $Fresh -and $cache.ContainsKey('list:session')) {
         $entry = $cache['list:session']
         if ($entry.Expires -gt $now) {
             return @($entry.Values)
@@ -820,7 +819,8 @@ function Get-WslcDefaultSessionName {
 function Get-WslcDynamicNames {
     param(
         [string]$Kind,
-        [string]$Session
+        [string]$Session,
+        [hashtable]$RunningCheck
     )
 
     if ($Kind -eq 'session') {
@@ -834,15 +834,24 @@ function Get-WslcDynamicNames {
         $target = Get-WslcDefaultSessionName
     }
 
-    if (@(Get-WslcSessionNames) -cnotcontains $target) {
-        return @()
-    }
-
     $cache = Get-WslcListCache
     $key = 'list:' + $Kind + ':' + $Session
     $stallKey = 'stall:' + $target
     $now = [datetime]::UtcNow
     if ($cache.ContainsKey($stallKey) -and $cache[$stallKey] -gt $now) {
+        return @()
+    }
+
+    # The running check is a fresh 'system session list', never the session-name cache: a session
+    # that stopped since that cache was filled would be started by the list, and its cached names
+    # are stale. It runs once per Tab, shared by every kind through $RunningCheck. A session that
+    # is not running, or a check that fails or times out, skips every list for it for 4 s.
+    if (-not $RunningCheck.ContainsKey($target)) {
+        $RunningCheck[$target] = @(Get-WslcSessionNames -Fresh) -ccontains $target
+    }
+
+    if (-not $RunningCheck[$target]) {
+        $cache[$stallKey] = $now.AddSeconds(4)
         return @()
     }
 
@@ -1067,18 +1076,33 @@ function Add-WslcFilteredResults {
         [string]$Word,
         [string]$Prefix,
         [string]$ResultType,
-        [string]$ToolTip
+        [string]$ToolTip,
+        [string]$RawWord = '',
+        [switch]$Literal
     )
+
+    # Discovered names (-Literal) are matched on the decoded typed value and inserted as one
+    # literal argument, in the quote the user typed; the option prefix stays in front.
+    $quoteChar = ''
+    if ($Literal) {
+        $Word = ConvertFrom-WslcTypedWord -Value $RawWord
+        if ($RawWord -match '^[''"\u2018-\u201E]') {
+            $quoteChar = $RawWord.Substring(0, 1)
+        }
+    }
 
     foreach ($candidate in @($Candidates)) {
         if ([string]::IsNullOrWhiteSpace($candidate)) {
             continue
         }
 
-        $completion = $Prefix + $candidate
-        $typed = $Prefix + $Word
-        if (-not $completion.StartsWith($typed, [System.StringComparison]::Ordinal)) {
+        if (-not $candidate.StartsWith($Word, [System.StringComparison]::Ordinal)) {
             continue
+        }
+
+        $completion = $Prefix + $candidate
+        if ($Literal) {
+            $completion = $Prefix + (ConvertTo-WslcQuotedValue -Value $candidate -QuoteChar $quoteChar)
         }
 
         if (-not $Seen.Add($completion)) {
@@ -1105,38 +1129,39 @@ function Get-WslcKindValues {
         { $_ -in @('container', 'image', 'network', 'volume', 'session') } { $Kind }
     }
 
-    # A $null $kinds (no listable kind) iterates zero times.
+    # A $null $kinds (no listable kind) iterates zero times. One running check serves every kind.
+    $runningCheck = @{}
     foreach ($listKind in $kinds) {
-        foreach ($name in @(Get-WslcDynamicNames -Kind $listKind -Session $Session)) {
+        foreach ($name in @(Get-WslcDynamicNames -Kind $listKind -Session $Session -RunningCheck $runningCheck)) {
             [void]$values.Add($name)
         }
     }
 
-    if ($values.Count -eq 0 -and [string]::IsNullOrEmpty($Word)) {
-        $placeholder = switch ($Kind) {
-            'container' { '<container>' }
-            'image' { '<image>' }
-            'network' { '<network>' }
-            'volume' { '<volume>' }
-            'session' { '<session>' }
-            'inspect' { '<object-id>' }
-            'secret' { '<password>' }
-            'server' { '<server>' }
-            'publish' { '<host:container>' }
-            'keyvalue' { '<key=value>' }
-            'newname' { '<name>' }
-            'filter' { '<filter>' }
-            'command' { '<command>' }
-            'argument' { '<argument>' }
-            'placeholder' { '<value>' }
-            default { '' }
-        }
-        if (-not [string]::IsNullOrWhiteSpace($placeholder)) {
-            [void]$values.Add($placeholder)
-        }
+    return @($values)
+}
+
+function Get-WslcKindPlaceholder {
+    param([string]$Kind)
+
+    switch ($Kind) {
+        'container' { return '<container>' }
+        'image' { return '<image>' }
+        'network' { return '<network>' }
+        'volume' { return '<volume>' }
+        'session' { return '<session>' }
+        'inspect' { return '<object-id>' }
+        'secret' { return '<password>' }
+        'server' { return '<server>' }
+        'publish' { return '<host:container>' }
+        'keyvalue' { return '<key=value>' }
+        'newname' { return '<name>' }
+        'filter' { return '<filter>' }
+        'command' { return '<command>' }
+        'argument' { return '<argument>' }
+        'placeholder' { return '<value>' }
     }
 
-    return @($values)
+    return ''
 }
 
 function Get-WslcOptionValueCompletions {
@@ -1169,14 +1194,21 @@ function Get-WslcOptionValueCompletions {
     }
 
     $kind = [string]$Option.ValueKind
-    if ($kind -eq 'placeholder') {
-        $candidates = @((Get-WslcPlaceholder -Name @($Option.Names)[-1]))
-    }
-    else {
-        $candidates = @(Get-WslcKindValues -Kind $kind -Word $Word -Session $Session)
-        if ($candidates.Count -eq 0 -and [string]::IsNullOrEmpty($Word)) {
-            $candidates = @((Get-WslcPlaceholder -Name @($Option.Names)[-1]))
+    $candidates = @()
+    if ($kind -ne 'placeholder') {
+        $names = @(Get-WslcKindValues -Kind $kind -Word $Word -Session $Session)
+        if ($names.Count -gt 0) {
+            Add-WslcFilteredResults -Results $results -Seen $seen -Candidates $names -Word $Word -Prefix $Prefix -ResultType 'ParameterValue' -ToolTip $Option.Description -RawWord $RawWord -Literal
+            return @($results.ToArray())
         }
+
+        if ([string]::IsNullOrEmpty($Word)) {
+            $candidates = @(Get-WslcKindPlaceholder -Kind $kind | Where-Object { $_ })
+        }
+    }
+
+    if ($candidates.Count -eq 0 -and ($kind -eq 'placeholder' -or [string]::IsNullOrEmpty($Word))) {
+        $candidates = @((Get-WslcPlaceholder -Name @($Option.Names)[-1]))
     }
 
     Add-WslcFilteredResults -Results $results -Seen $seen -Candidates $candidates -Word $Word -Prefix $Prefix -ResultType 'ParameterValue' -ToolTip $Option.Description
@@ -1239,8 +1271,17 @@ function Get-WslcOperandCompletions {
     $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     $candidates = @()
     # network/volume create name a new object, so existing names are taken; offer the operand placeholder.
-    if (-not ($kind -in @('network', 'volume') -and $pathText -match '(^| )create$')) {
-        $candidates = @(Get-WslcKindValues -Kind $kind -Word $Word -Session $Session)
+    $newObject = $kind -in @('network', 'volume') -and $pathText -match '(^| )create$'
+    if (-not $newObject) {
+        $names = @(Get-WslcKindValues -Kind $kind -Word $Word -Session $Session)
+        if ($names.Count -gt 0) {
+            Add-WslcFilteredResults -Results $results -Seen $seen -Candidates $names -Word $Word -Prefix '' -ResultType 'ParameterValue' -ToolTip $operand.Name -RawWord $RawWord -Literal
+            return @($results.ToArray())
+        }
+
+        if ([string]::IsNullOrEmpty($Word)) {
+            $candidates = @(Get-WslcKindPlaceholder -Kind $kind | Where-Object { $_ })
+        }
     }
 
     if ($candidates.Count -eq 0 -and [string]::IsNullOrEmpty($Word)) {
@@ -1328,8 +1369,10 @@ function Complete-Wslc {
         }
     }
 
+    # A word that looks like a path gets no command or option names, but the operand slot still
+    # decides its kind: an image slot matches registry.example/team/demo, a path slot completes paths.
     if (Test-WslcPathLikeWord -Word $word) {
-        return @()
+        return @(Get-WslcOperandCompletions -Catalog $context.Catalog -OperandCount $context.OperandCount -Word $word -Path $context.Path -Session $context.Session -InspectType $context.InspectType -RawWord $rawWord)
     }
 
     if ($context.OperandCount -eq 0) {

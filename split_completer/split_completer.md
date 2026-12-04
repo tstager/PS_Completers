@@ -77,7 +77,9 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - A value typed inside quotes (`split -b '1`) is matched by its unquoted text, and its candidates keep the user's quote.
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped. A path is quoted when it contains whitespace, a PowerShell metacharacter or a quote character. The quote the user typed is kept, and single quotes are the default. Embedded single quotes, including the typographic ones, are doubled.
 - The current word is the command element under the cursor, read from the parsed command, so a quoted word that holds spaces stays one word and completion works when the command is not the first statement on the line. The option that owns a value slot is the word before the cursor, not the last word on the line, so `split -b <Tab> in.txt` still offers sizes.
-- The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
+- Only a local file system directory is enumerated: a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server/share` or `/\server\share`), a mapped network drive or another provider is echoed back as typed, so neither the completer nor PowerShell's own file completion touches it.
+- After a standalone `--` (other than a separate option value, as in `split -t -- in`) every word is an operand: `split -- --b` completes the file `.\--bytes.txt`, and `split -- --bytes <Tab>` offers files, not sizes.
+- Help is read only from a resolved `split` application, never from a function or alias of the same name. The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Option values
 

@@ -731,6 +731,13 @@ function New-QwenCompletion {
     )
 }
 
+# A value hint such as <value> or <name> is menu text only: '<' is a redirection to
+# PowerShell, so accepting the hint inserts an empty quoted argument to edit instead.
+function New-QwenPlaceholderCompletion {
+    param([string]$Placeholder, [string]$Tooltip)
+    New-QwenCompletion "''" -ListItemText $Placeholder -Tooltip $Tooltip
+}
+
 # The typed word under the cursor. PowerShell hands a quoted word over re-quoted
 # ('ti arrives as 'ti') and drops the quote inside an attached --flag='ti, so the
 # word is read from the element the cursor is in: all of it, because PowerShell
@@ -746,16 +753,23 @@ function Get-QwenCursorWord {
     ''
 }
 
-# The value of a typed word. A word opened with a quote (ASCII or typographic) is
-# read by the PowerShell tokenizer, which drops the quotes and undoes that quote
-# style's escapes.
+# The value of a typed word. A word with a quote (ASCII or typographic), backtick or
+# '$' is read by the PowerShell tokenizer in argument mode, which drops the quotes and
+# undoes the escapes without evaluating anything. A word that names a variable or
+# subexpression ($HOME\x, "$env:X) has no constant value: it returns $null.
 function ConvertFrom-QwenTypedWord {
     param([string]$Value)
-    if ($Value -notmatch '^[''"\u2018-\u201E]') { return $Value }
+    if ($Value -notmatch '[''"`$\u2018-\u201E]') { return $Value }
     $tokens = $null
     $parseErrors = $null
-    [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
-    $tokens[0].Value
+    [void][System.Management.Automation.Language.Parser]::ParseInput("x $Value", [ref]$tokens, [ref]$parseErrors)
+    $token = $tokens[1]
+    if ($tokens[2].Kind -ne [System.Management.Automation.Language.TokenKind]::EndOfInput -or
+        $token -isnot [System.Management.Automation.Language.StringToken] -or
+        ($token -is [System.Management.Automation.Language.StringExpandableToken] -and $token.NestedTokens)) {
+        return $null
+    }
+    $token.Value
 }
 
 # Renders a value as one PowerShell argument: bare when safe and no quote was typed,
@@ -780,11 +794,15 @@ function ConvertTo-QwenQuotedValue {
 # from its input, so a value that starts with one is handed over single-quoted. A
 # typed ./ or ../ keeps its separator. $Prefix is an attached '--flag=' part.
 function Get-QwenPathCompletions {
-    param([string]$TypedWord, [string]$Prefix = '')
+    param([string]$TypedWord, [string]$Prefix = '', [switch]$DirectoryOnly)
+    $emitted = $false
     $quoteChar = if ($TypedWord -match '^[''"\u2018-\u201E]') { $TypedWord.Substring(0, 1) } else { '' }
     $value = ConvertFrom-QwenTypedWord -Value $TypedWord
+    # A word with a variable is left to PowerShell's own file completion, which expands it.
+    if ($null -eq $value) { return }
     $search = if ($value -match '^[''"\u2018-\u201E]') { "'" + ($value -replace '([''\u2018-\u201B])', '$1$1') } else { $value }
     foreach ($item in [System.Management.Automation.CompletionCompleters]::CompleteFilename($search)) {
+        if ($DirectoryOnly -and $item.ResultType -ne [System.Management.Automation.CompletionResultType]::ProviderContainer) { continue }
         $path = $item.CompletionText
         if ($path -match '^[''"\u2018-\u201E]') {
             $ast = [System.Management.Automation.Language.Parser]::ParseInput($path, [ref]$null, [ref]$null)
@@ -797,6 +815,17 @@ function Get-QwenPathCompletions {
             -ListItemText $item.ListItemText `
             -ResultType   $item.ResultType `
             -Tooltip      $item.ToolTip
+        $emitted = $true
+    }
+
+    # A directory slot without a matching directory answers with the typed word itself,
+    # so PowerShell's file fallback cannot offer files there.
+    if ($DirectoryOnly -and -not $emitted) {
+        if ($Prefix + $TypedWord) {
+            New-QwenCompletion ($Prefix + $TypedWord) -ListItemText $TypedWord -Tooltip 'No matching directory'
+        } else {
+            New-QwenPlaceholderCompletion '<directory>' -Tooltip 'No directory here'
+        }
     }
 }
 
@@ -1074,7 +1103,7 @@ function Complete-QwenNative {
         if (-not (Get-QwenContextFlagKind -FlagName $resolved -ContextKeys $ctxKeys) -and
             ($script:QwenPathFlags -contains $resolved -or $script:QwenDirFlags -contains $resolved)) {
             $typedWord = Get-QwenCursorWord -CommandAst $CommandAst -CursorPosition $CursorPosition
-            Get-QwenPathCompletions -TypedWord $typedWord.Substring($typedWord.IndexOf('=') + 1) -Prefix "$flagPart="
+            Get-QwenPathCompletions -TypedWord $typedWord.Substring($typedWord.IndexOf('=') + 1) -Prefix "$flagPart=" -DirectoryOnly:($script:QwenDirFlags -contains $resolved)
         }
         return
     }
@@ -1097,21 +1126,21 @@ function Complete-QwenNative {
         # Path / dir completion.
         if ($isGlobal -and ($script:QwenPathFlags -contains $currentFlag -or
                             $script:QwenDirFlags  -contains $currentFlag)) {
-            Get-QwenPathCompletions -TypedWord (Get-QwenCursorWord -CommandAst $CommandAst -CursorPosition $CursorPosition)
+            Get-QwenPathCompletions -TypedWord (Get-QwenCursorWord -CommandAst $CommandAst -CursorPosition $CursorPosition) -DirectoryOnly:($script:QwenDirFlags -contains $currentFlag)
             return
         }
 
         # Number placeholder — suppresses filesystem fallback.
         if ($isGlobal -and $script:QwenNumberFlags -contains $currentFlag) {
             if (& $isWordPrefix '') {
-                New-QwenCompletion '<n>' -Tooltip "Numeric value for $currentFlag"
+                New-QwenPlaceholderCompletion '<n>' -Tooltip "Numeric value for $currentFlag"
             }
             return
         }
 
         # Generic placeholder — suppresses filesystem fallback for string/array flags.
         if (& $isWordPrefix '') {
-            New-QwenCompletion '<value>' -Tooltip "Value for $currentFlag"
+            New-QwenPlaceholderCompletion '<value>' -Tooltip "Value for $currentFlag"
         }
         return
     }
@@ -1175,7 +1204,7 @@ function Complete-QwenNative {
 
         $placeholder = Get-QwenPositionalPlaceholder -ContextKey $l3k -PositionIndex $positionalCount
         if ($placeholder -and (& $isWordPrefix $placeholder)) {
-            New-QwenCompletion $placeholder -Tooltip "Positional value for $l3k"
+            New-QwenPlaceholderCompletion $placeholder -Tooltip "Positional value for $l3k"
         }
 
         if ([string]::IsNullOrEmpty($WordToComplete)) {
@@ -1195,7 +1224,7 @@ function Complete-QwenNative {
         }
         $placeholder = Get-QwenPositionalPlaceholder -ContextKey $posKey -PositionIndex $positionalCount
         if ($placeholder -and (& $isWordPrefix $placeholder)) {
-            New-QwenCompletion $placeholder -Tooltip "Positional value for $posKey"
+            New-QwenPlaceholderCompletion $placeholder -Tooltip "Positional value for $posKey"
         }
         if ([string]::IsNullOrEmpty($WordToComplete)) {
             Write-QwenLongFlagResults -WordToComplete '' -ContextKeys $ctxKeys
@@ -1217,7 +1246,7 @@ function Complete-QwenNative {
 
         $placeholder = Get-QwenPositionalPlaceholder -ContextKey $sub -PositionIndex $positionalCount
         if ($placeholder -and (& $isWordPrefix $placeholder)) {
-            New-QwenCompletion $placeholder -Tooltip "Positional value for $sub"
+            New-QwenPlaceholderCompletion $placeholder -Tooltip "Positional value for $sub"
         }
         if ([string]::IsNullOrEmpty($WordToComplete)) {
             Write-QwenLongFlagResults -WordToComplete '' -ContextKeys $ctxKeys

@@ -44,7 +44,7 @@ Each pip child process runs through `System.Diagnostics.Process` with the follow
 
 ### Static fallback
 
-If no `pip` resolves, the completer falls back to a small static catalog: the 18 commands, the general options, and the `cache` and `config` actions.
+If no `pip` resolves, the completer falls back to a small static catalog: the 18 commands, the general options, the `cache` and `config` actions, and the `index versions` action.
 
 ## What it completes
 
@@ -59,6 +59,7 @@ If no `pip` resolves, the completer falls back to a small static catalog: the 18
 | `pip config set <key> <Tab>` | The key's values: choices, `true`/`false` for switches, or a `<metavar>` placeholder |
 | `pip list <Tab>` and other commands without operands | Options |
 | `pip install`, `download`, `wheel`, `lock`, `hash` operands | Nothing, so PowerShell's filesystem completion lists local projects, archives and wheels |
+| After a `--` that is not an option's value | Operands only: no option names, no `--opt=` values |
 
 The `[global]` config section applies to every command. For that section the completer offers the general options plus `install`'s options, which cover `index-url`, `trusted-host`, `timeout`, `progress-bar` and similar keys, without running every command's help.
 

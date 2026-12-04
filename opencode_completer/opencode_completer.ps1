@@ -348,6 +348,72 @@ function Read-OpencodeJsonFile {
     $entry.Root
 }
 
+function Read-OpencodeConfigFile {
+    param([string]$Path)
+
+    # A config file can hold provider API keys, so only the summary completion needs is cached, never the parsed document.
+    $stamp = Get-OpencodeFileStamp -Path $Path
+    if ($stamp -eq '-') {
+        return $null
+    }
+
+    $cache = Get-OpencodeDynamicCache
+    $key = 'config|' + $Path
+    $entry = $cache[$key]
+    if ($null -eq $entry -or $entry.Stamp -ne $stamp) {
+        $entry = @{ Stamp = $stamp; Summary = (ConvertTo-OpencodeConfigSummary -Root (ConvertFrom-OpencodeJson -Path $Path)) }
+        $cache[$key] = $entry
+    }
+
+    $entry.Summary
+}
+
+function ConvertTo-OpencodeConfigSummary {
+    param([object]$Root)
+
+    if ($null -eq $Root -or $Root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) {
+        return $null
+    }
+
+    $agents = @(foreach ($section in @('mode', 'agent')) {
+        $block = Get-OpencodeJsonMember -Element $Root -Name $section
+        foreach ($name in @(Get-OpencodeJsonName -Element $block)) {
+            [pscustomobject]@{ Section = $section; Name = $name; Disabled = (Test-OpencodeJsonTrue -Element (Get-OpencodeJsonMember -Element $block -Name $name) -Name 'disable') }
+        }
+    })
+
+    $providerBlock = Get-OpencodeJsonMember -Element $Root -Name 'provider'
+    $providers = @(foreach ($id in @(Get-OpencodeJsonName -Element $providerBlock)) {
+        $provider = Get-OpencodeJsonMember -Element $providerBlock -Name $id
+        $configModels = Get-OpencodeJsonMember -Element $provider -Name 'models'
+        $whitelist = Get-OpencodeJsonMember -Element $provider -Name 'whitelist'
+        [pscustomobject]@{
+            Id           = $id
+            Name         = @(Get-OpencodeJsonString -Element (Get-OpencodeJsonMember -Element $provider -Name 'name')) | Select-Object -First 1
+            HasApiKey    = $null -ne (Get-OpencodeJsonMember -Element (Get-OpencodeJsonMember -Element $provider -Name 'options') -Name 'apiKey')
+            Models       = @(foreach ($modelId in @(Get-OpencodeJsonName -Element $configModels)) {
+                [pscustomobject]@{ Id = $modelId; Name = @(Get-OpencodeJsonString -Element (Get-OpencodeJsonMember -Element (Get-OpencodeJsonMember -Element $configModels -Name $modelId) -Name 'name')) | Select-Object -First 1 }
+            })
+            HasWhitelist = $null -ne $whitelist
+            Whitelist    = @(Get-OpencodeJsonString -Element $whitelist)
+            Blacklist    = @(Get-OpencodeJsonString -Element (Get-OpencodeJsonMember -Element $provider -Name 'blacklist'))
+        }
+    })
+
+    $mcpBlock = Get-OpencodeJsonMember -Element $Root -Name 'mcp'
+    $enabledList = Get-OpencodeJsonMember -Element $Root -Name 'enabled_providers'
+    [pscustomobject]@{
+        Agents            = $agents
+        Providers         = $providers
+        DisabledProviders = @(Get-OpencodeJsonString -Element (Get-OpencodeJsonMember -Element $Root -Name 'disabled_providers'))
+        HasEnabledList    = $null -ne $enabledList
+        EnabledProviders  = @(Get-OpencodeJsonString -Element $enabledList)
+        Mcp               = @(foreach ($name in @(Get-OpencodeJsonName -Element $mcpBlock)) {
+            [pscustomobject]@{ Name = $name; Type = @(Get-OpencodeJsonString -Element (Get-OpencodeJsonMember -Element (Get-OpencodeJsonMember -Element $mcpBlock -Name $name) -Name 'type')) | Select-Object -First 1 }
+        })
+    }
+}
+
 function Get-OpencodeJsonMember {
     param([object]$Element, [string]$Name)
 
@@ -474,8 +540,8 @@ function Get-OpencodeConfigSource {
         Directories = @($directories.ToArray())
         Stamp       = ($files -join '|') + '#' + (Get-OpencodeFileStamp -Path $files.ToArray())
         Configs     = @(foreach ($file in $files) {
-            $root = Read-OpencodeJsonFile -Path $file
-            if ($null -ne $root -and $root.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) { $root }
+            $summary = Read-OpencodeConfigFile -Path $file
+            if ($null -ne $summary) { $summary }
         })
     }
 }
@@ -557,14 +623,11 @@ function Get-OpencodeAgentValue {
     }
 
     foreach ($config in $source.Configs) {
-        foreach ($section in @('mode', 'agent')) {
-            $block = Get-OpencodeJsonMember -Element $config -Name $section
-            foreach ($name in @(Get-OpencodeJsonName -Element $block)) {
-                if (Test-OpencodeJsonTrue -Element (Get-OpencodeJsonMember -Element $block -Name $name) -Name 'disable') {
-                    [void]$agents.Remove($name)
-                } elseif (-not $agents.ContainsKey($name)) {
-                    $agents[$name] = [pscustomobject]@{ Value = $name; ToolTip = "agent from the '$section' config block" }
-                }
+        foreach ($agent in $config.Agents) {
+            if ($agent.Disabled) {
+                [void]$agents.Remove($agent.Name)
+            } elseif (-not $agents.ContainsKey($agent.Name)) {
+                $agents[$agent.Name] = [pscustomobject]@{ Value = $agent.Name; ToolTip = "agent from the '$($agent.Section)' config block" }
             }
         }
     }
@@ -622,16 +685,14 @@ function Get-OpencodeProviderState {
     $enabled = $null
     $configured = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
     foreach ($config in $source.Configs) {
-        foreach ($id in @(Get-OpencodeJsonString -Element (Get-OpencodeJsonMember -Element $config -Name 'disabled_providers'))) {
+        foreach ($id in $config.DisabledProviders) {
             [void]$disabled.Add($id)
         }
-        $enabledList = Get-OpencodeJsonMember -Element $config -Name 'enabled_providers'
-        if ($null -ne $enabledList) {
-            $enabled = [System.Collections.Generic.HashSet[string]]::new([string[]]@(Get-OpencodeJsonString -Element $enabledList), [System.StringComparer]::Ordinal)
+        if ($config.HasEnabledList) {
+            $enabled = [System.Collections.Generic.HashSet[string]]::new([string[]]$config.EnabledProviders, [System.StringComparer]::Ordinal)
         }
-        $providerBlock = Get-OpencodeJsonMember -Element $config -Name 'provider'
-        foreach ($id in @(Get-OpencodeJsonName -Element $providerBlock)) {
-            $configured[$id] = Get-OpencodeJsonMember -Element $providerBlock -Name $id
+        foreach ($provider in $config.Providers) {
+            $configured[$provider.Id] = $provider
         }
     }
 
@@ -642,8 +703,7 @@ function Get-OpencodeProviderState {
     }
     foreach ($id in $configured.Keys) {
         if (-not $providers.ContainsKey($id)) {
-            $name = @(Get-OpencodeJsonString -Element (Get-OpencodeJsonMember -Element $configured[$id] -Name 'name')) | Select-Object -First 1
-            $providers[$id] = [pscustomobject]@{ Id = $id; Name = $name; Models = $null; HasEnv = $false; Config = $null }
+            $providers[$id] = [pscustomobject]@{ Id = $id; Name = $configured[$id].Name; Models = $null; HasEnv = $false; Config = $null }
         }
         $providers[$id].Config = $configured[$id]
     }
@@ -658,8 +718,7 @@ function Get-OpencodeProviderState {
         [void]$providerValues.Add($value)
 
         $allowed = -not $disabled.Contains($provider.Id) -and ($null -eq $enabled -or $enabled.Contains($provider.Id))
-        $apiKey = Get-OpencodeJsonMember -Element (Get-OpencodeJsonMember -Element $provider.Config -Name 'options') -Name 'apiKey'
-        $hasKey = $provider.HasEnv -or $credentials.Contains($provider.Id) -or $null -ne $apiKey
+        $hasKey = $provider.HasEnv -or $credentials.Contains($provider.Id) -or ($null -ne $provider.Config -and $provider.Config.HasApiKey)
         if (-not ($allowed -and ($hasKey -or $null -ne $provider.Config -or $provider.Id -eq 'opencode'))) {
             continue
         }
@@ -682,16 +741,20 @@ function Get-OpencodeProviderState {
             $models[$id] = @(Get-OpencodeJsonString -Element (Get-OpencodeJsonMember -Element $model -Name 'name')) | Select-Object -First 1
         }
 
-        $configModels = Get-OpencodeJsonMember -Element $provider.Config -Name 'models'
-        foreach ($id in @(Get-OpencodeJsonName -Element $configModels)) {
-            $models[$id] = @(Get-OpencodeJsonString -Element (Get-OpencodeJsonMember -Element (Get-OpencodeJsonMember -Element $configModels -Name $id) -Name 'name')) | Select-Object -First 1
+        $hasWhitelist = $false
+        $allowList = @()
+        $blockList = @()
+        if ($null -ne $provider.Config) {
+            foreach ($model in $provider.Config.Models) {
+                $models[$model.Id] = $model.Name
+            }
+            $hasWhitelist = $provider.Config.HasWhitelist
+            $allowList = $provider.Config.Whitelist
+            $blockList = $provider.Config.Blacklist
         }
 
-        $whitelist = Get-OpencodeJsonMember -Element $provider.Config -Name 'whitelist'
-        $allowList = @(Get-OpencodeJsonString -Element $whitelist)
-        $blockList = @(Get-OpencodeJsonString -Element (Get-OpencodeJsonMember -Element $provider.Config -Name 'blacklist'))
         foreach ($id in $models.Keys) {
-            if ($blockList -ccontains $id -or ($null -ne $whitelist -and $allowList -cnotcontains $id)) {
+            if ($blockList -ccontains $id -or ($hasWhitelist -and $allowList -cnotcontains $id)) {
                 continue
             }
             $modelLabel = if ($models[$id]) { $models[$id] } else { $id }
@@ -738,10 +801,8 @@ function Get-OpencodeCredentialValue {
 function Get-OpencodeMcpValue {
     $servers = [System.Collections.Generic.SortedDictionary[string, string]]::new([System.StringComparer]::Ordinal)
     foreach ($config in (Get-OpencodeConfigSource).Configs) {
-        $block = Get-OpencodeJsonMember -Element $config -Name 'mcp'
-        foreach ($name in @(Get-OpencodeJsonName -Element $block)) {
-            $type = @(Get-OpencodeJsonString -Element (Get-OpencodeJsonMember -Element (Get-OpencodeJsonMember -Element $block -Name $name) -Name 'type')) | Select-Object -First 1
-            $servers[$name] = if ($type) { "$type MCP server" } else { 'MCP server' }
+        foreach ($server in $config.Mcp) {
+            $servers[$server.Name] = if ($server.Type) { "$($server.Type) MCP server" } else { 'MCP server' }
         }
     }
 
@@ -882,6 +943,11 @@ function New-OpencodeCompletionResult {
 
     if ([string]::IsNullOrWhiteSpace($ListItemText)) { $ListItemText = $CompletionText }
     if ([string]::IsNullOrWhiteSpace($ToolTip)) { $ToolTip = $CompletionText }
+    # A '<name>' placeholder is menu text only: '<' is a redirection, so it inserts an empty
+    # quoted value to fill in, or just the option prefix typed before it.
+    if ($CompletionText -match '^(?<lead>[^<>]*)<[^<>]+>$') {
+        $CompletionText = if ($Matches.lead) { $Matches.lead } else { "''" }
+    }
     [System.Management.Automation.CompletionResult]::new($CompletionText, $ListItemText, $ResultType, $ToolTip)
 }
 
@@ -958,14 +1024,22 @@ function Get-OpencodeContext {
     $command = $catalog.Root
     $pendingOption = $null
     $positionalCount = 0
+    $terminated = $false
 
     foreach ($token in @($Tokens)) {
+        # yargs never takes '--' as an option value: it always ends option parsing, and later words are positionals.
+        if (-not $terminated -and $token -eq '--') {
+            $terminated = $true
+            $pendingOption = $null
+            continue
+        }
+
         if ($null -ne $pendingOption) {
             $pendingOption = $null
             continue
         }
 
-        if ($token.StartsWith('-')) {
+        if (-not $terminated -and $token.StartsWith('-')) {
             $optionToken = $token
             $attached = $false
             if ($token -match '^(--?[A-Za-z0-9][A-Za-z0-9-]*)=') {
@@ -995,6 +1069,7 @@ function Get-OpencodeContext {
         Command         = $command
         PendingOption   = $pendingOption
         PositionalCount = $positionalCount
+        Terminated      = $terminated
     }
 }
 
@@ -1038,9 +1113,11 @@ function Get-OpencodeValueCompletions {
 
     switch ($Option.Kind) {
         'Enum' {
+            # Match on the typed word's value and keep the user's opening quote character when emitting.
+            $typed = ConvertFrom-OpencodeTypedWord -Word $CurrentWord
             return @(foreach ($value in @($Option.Values)) {
-                if ($value.StartsWith($CurrentWord, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    New-OpencodeCompletionResult -CompletionText ($InlinePrefix + $value) -ListItemText $value -ResultType 'ParameterValue' -ToolTip $Option.Description
+                if ($value.StartsWith($typed.Value, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    New-OpencodeCompletionResult -CompletionText ($InlinePrefix + (ConvertTo-OpencodeQuotedValue -Value $value -QuoteCharacter $typed.Quote)) -ListItemText $value -ResultType 'ParameterValue' -ToolTip $Option.Description
                 }
             })
         }
@@ -1126,7 +1203,7 @@ function Complete-Opencode {
     $command = $context.Command
 
     # Attached --option=value form.
-    if ($currentWord -match '^(?<name>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+    if (-not $context.Terminated -and $currentWord -match '^(?<name>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
         $option = Find-OpencodeOption -Command $command -Token $matches.name
         if ($option -and $option.Kind -ne 'Flag') {
             return @(Get-OpencodeValueCompletions -Option $option -CurrentWord $matches.value -InlinePrefix ($matches.name + '='))
@@ -1139,7 +1216,7 @@ function Complete-Opencode {
         return @(Get-OpencodeValueCompletions -Option $context.PendingOption -CurrentWord $currentWord)
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if (-not $context.Terminated -and $currentWord.StartsWith('-')) {
         return @(Get-OpencodeOptionCompletions -Command $command -CurrentWord $currentWord)
     }
 
@@ -1165,7 +1242,7 @@ function Complete-Opencode {
         [void]$results.Add((New-OpencodeCompletionResult -CompletionText $positionals[-1].Placeholder -ResultType 'ParameterValue' -ToolTip $positionals[-1].Description))
     }
 
-    if ([string]::IsNullOrEmpty($currentWord) -and $command.Name -ne '') {
+    if (-not $context.Terminated -and [string]::IsNullOrEmpty($currentWord) -and $command.Name -ne '') {
         foreach ($item in @(Get-OpencodeOptionCompletions -Command $command -CurrentWord '')) {
             [void]$results.Add($item)
         }

@@ -43,10 +43,11 @@ The top level stays compatible with `CompleterActions` `Import-CompleterScript` 
 ## How completion works
 
 - `Complete-Jq` scans the completed tokens left to right; the element under the cursor is the word being completed and is left out, so `jq ke` offers `keys`/`keys_unsorted` and `jq --arg fo` still counts `fo` as the pending NAME slot. An option from the arity table reserves the next one or two slots; other `-` tokens are flags; anything else counts as an operand.
-- If a reserved slot is pending, its kind decides the answer: `path` slots use `Get-JqPathCompletions`, name and value slots offer a placeholder such as `<name>` when nothing is typed yet.
+- If a reserved slot is pending, its kind decides the answer: `path` slots use `Get-JqPathCompletions`, name and value slots offer a placeholder such as `<name>` when nothing is typed yet, inserted as a quoted literal to edit (`'<name>'`) so `<` is never read as redirection. A typed name, value or out-of-range `--indent` is echoed back unchanged, so PowerShell's filename fallback never fills a non-path slot.
+- Settled words are read by their literal value. A settled `--` that is not an option argument ends option parsing: later words are positionals (the filter first, then inputs) even when they start with `-`, and no option names are offered.
 - A word starting with `-` lists the parsed options, filtered ordinally.
-- With no operand seen yet, the word is the filter and the starter set is offered, filtered by the typed prefix (`jq to` offers `to_entries`, `tostring`, `tonumber`).
-- After the filter, operands are input files and use path completion.
+- With no operand seen yet, the word is the filter and the starter set is offered, filtered by the typed prefix (`jq to` offers `to_entries`, `tostring`, `tonumber`). A typed opening quote is matched by its value. Starters are inserted as one literal argument: `map(` becomes `'map('` (or keeps the quote you typed), because a bare `(` would open a PowerShell sub-expression.
+- After the filter, operands are input files and use path completion, except after `--args` or `--jsonargs`: there the positionals are strings or JSON texts, so the slot offers `<string>` or `<json>` (inserted quoted) and echoes a typed word instead of offering files.
 - With `-f`/`--from-file` anywhere before the cursor, the first operand is the program file and the rest are input files, so every operand slot uses path completion (`jq -f -r ` and `jq -f prog.jq ` both offer paths, matching `jq -f -r prog.jq data.json`).
 
 ## Representative validation scenarios
@@ -66,7 +67,7 @@ Expected behavior:
 
 - `-r` completes only `-r`, never `-R`
 - the bare command lists the filter starters
-- `--rawfile ` offers `<name>`; `--rawfile name ` offers files
+- `--rawfile ` offers `<name>` (inserted as `'<name>'`); `--rawfile name ` offers files
 - `jq . ` offers files for the input operand
 - `jq -f prog.jq ` offers files, not filter starters
 

@@ -36,6 +36,16 @@ Register-ArgumentCompleter -Native -CommandName 'grep', 'grep.exe' -ScriptBlock 
     $tokensBeforeCurrent = Get-GrepArgumentTokens -CommandAst $commandAst -CursorPosition $cursorPosition
     $context = Get-GrepCompletionContext -TokensBeforeCurrent $tokensBeforeCurrent
 
+    # A pending option owns the word whatever it looks like (`-e --color=a` is a pattern),
+    # and after a settled `--` every word is an operand.
+    if ($context.PendingOption) {
+        return @(Get-GrepValueCompletions -OptionSpec $context.PendingOption -CurrentValue $currentToken)
+    }
+
+    if ($context.EndOfOptions) {
+        return @(Get-GrepPositionalCompletions -CurrentWord $currentToken -Context $context)
+    }
+
     if ($currentToken -match '^(--[^=]+)=(.*)$') {
         $optionKey = Get-GrepCanonicalOptionKey -Token $matches[1]
         $valuePrefix = $matches[2]
@@ -54,11 +64,7 @@ Register-ArgumentCompleter -Native -CommandName 'grep', 'grep.exe' -ScriptBlock 
         }
     }
 
-    if ($context.PendingOption) {
-        return @(Get-GrepValueCompletions -OptionSpec $context.PendingOption -CurrentValue $currentToken)
-    }
-
-    if ($currentToken -match '^-\d+$' -and -not $context.EndOfOptions) {
+    if ($currentToken -match '^-\d+$') {
         # GNU's documented -NUM shortcut: keep the typed number, it is the same as --context=NUM.
         return @(New-GrepCompletionResult -CompletionText $currentToken -ResultType 'ParameterName' -ToolTip ('same as --context=' + $currentToken.Substring(1)))
     }
@@ -117,9 +123,11 @@ The completer tracks grep's main positional modes:
 - normal search mode expects a first positional pattern
 - `-e` / `--regexp` and `-f` / `--file` (separate, attached, or inline `--regexp=` / `--file=`) establish a pattern source, after which positionals become files to search
 - once any positional has been supplied, later positionals are files
+- a value-taking option with a pending value owns the next word whatever it looks like, so `grep -e --color=a` keeps `--color=a` as the pattern instead of completing a color
+- a settled `--` (outside a pending value) ends option parsing: later words get only pattern or file completion, never switches or `--option=value` forms, and a dash-leading file is completed as `.\-name` so PowerShell passes it as one argument. That applies to a bare `-`, a quoted word and a `./` or `.\` prefix. PowerShell itself never calls a native completer for a bare `-` plus letters after `--` (`grep -- x -d<TAB>`), so that word gets no completion.
 - the position right after any flag — including `-V` / `--version` and `--help` — is grammatically the pattern slot, so it offers the `<pattern>` placeholder like every other pre-operand position (note: `-h` is `--no-filename`, not help)
 
-PowerShell native completers cannot return "nothing": an empty result array makes PowerShell fall back to its default filename completion, dumping every entry in the current directory. Returning the standard `<pattern>` placeholder there is therefore both more useful and quieter than trying to suppress output, so the completer does not special-case `--version` / `--help` / `-V` into an empty result.
+An empty result array makes PowerShell fall back to its default filename completion, dumping every entry in the current directory, so the pattern slot offers the `<pattern>` menu label instead. `<` is a PowerShell redirection, so accepting it inserts an empty quoted value (`''`) to fill in, or keeps an inline `--regexp=` prefix.
 
 ### Placeholder-only slots
 

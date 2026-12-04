@@ -12,7 +12,7 @@ function Get-DfCompletionOptions {
     $fallbackOptions = @('-a', '--all', '-B', '--block-size', '--total', '-h', '--human-readable', '-H', '--si', '-i', '--inodes', '-k', '-l', '--local', '--no-sync', '--output', '-P', '--portability', '--sync', '-t', '--type', '-T', '--print-type', '-w', '-x', '--exclude-type', '-V', '--version', '--help')
     $commandCandidates = @('df.exe', 'df')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -86,17 +86,22 @@ function New-DfCompletionResult {
 }
 
 function ConvertFrom-DfTypedWord {
-    # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
-    # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes.
+    # The value of a typed word. A word opened with a quote (ASCII or typographic) or holding a
+    # backtick is read by the PowerShell tokenizer, which drops the quotes and undoes the
+    # escapes, so `\\host\share reads as the UNC path PowerShell passes on.
     param([string]$Value)
 
-    if ($Value -notmatch '^[''"\u2018-\u201E]') {
+    if ($Value -notmatch '^[''"\u2018-\u201E]|`') {
         return $Value
     }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens[0] -isnot [System.Management.Automation.Language.StringToken]) {
+        return $Value
+    }
+
     $tokens[0].Value
 }
 
@@ -145,8 +150,68 @@ function Get-DfCurrentToken {
     ''
 }
 
+function Get-DfCurrentTokenTail {
+    # The part of the word under the cursor that lies right of it. PowerShell replaces the whole
+    # word with a completion, so an echo that leaves the line unchanged ends with this text.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-DfLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    # Two leading separators make a UNC path on Windows only; elsewhere //usr is the path /usr.
+    if ($IsWindows -and $Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or ($IsWindows -and $resolved -match '^[\\/]{2}')) {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-DfPathCompletions {
-    param([string]$InputPath)
+    # $Tail is the part of the word right of the cursor, kept in the echo of a nonlocal word.
+    param(
+        [string]$InputPath,
+        [string]$Tail = ''
+    )
 
     $cleanInput = ConvertFrom-DfTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
@@ -160,6 +225,18 @@ function Get-DfPathCompletions {
     $leaf = $Matches['leaf']
     $parent = if ($dirText) { $dirText } else { '.' }
     $separator = if ($dirText -match '[\\/](?=[^\\/]*$)') { $Matches[0] } else { [string][System.IO.Path]::DirectorySeparatorChar }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-DfLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        # PowerShell replaces the whole word, so the echo keeps the text right of the cursor.
+        $echo = $InputPath + $Tail
+        return New-DfCompletionResult -CompletionText $echo -ListItemText $echo -ResultType 'ParameterValue' -ToolTip $echo
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -188,9 +265,47 @@ function Get-DfPathCompletions {
     }
 }
 
+function Get-DfCommandState {
+    # Settled state from the elements strictly left of the active word: the predecessor,
+    # and whether a '--' that is not a pending option's value has ended the options.
+    # Each element is read by the value df receives: a constant string (either quote
+    # style, backtick escapes) is decoded; anything that would need evaluating keeps its source text.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $separateValueOptions = @('-B', '--block-size', '-t', '--type', '-x', '--exclude-type')
+    $previous = $null
+    $pendingValue = $false
+    $endOfOptions = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        $previous = $text
+        if ($pendingValue) {
+            $pendingValue = $false
+        } elseif (-not $endOfOptions) {
+            if ($text -eq '--') {
+                $endOfOptions = $true
+            } else {
+                $pendingValue = $separateValueOptions -ccontains $text
+            }
+        }
+    }
+
+    [pscustomobject]@{
+        Previous     = $previous
+        EndOfOptions = $endOfOptions
+    }
+}
+
 function Get-DfOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
+        [AllowNull()][string]$Previous,
         [string]$CurrentWord,
         [string]$WordToComplete
     )
@@ -198,7 +313,8 @@ function Get-DfOptionValueCompletions {
     $option = $null
     $prefix = $CurrentWord
     $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+    # '=' separates an attached value only for long options; in '-B=M' it is part of the value.
+    if ($CurrentWord -match '^(?<option>--[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
         $option = $Matches['option']
         $prefix = $Matches['value']
         $attached = $option + '='
@@ -208,14 +324,7 @@ function Get-DfOptionValueCompletions {
         $prefix = $Matches['value']
         $attached = $option
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
+        $option = $Previous
 
         # --output[=FIELD_LIST] takes its argument only attached; a separate word is an operand.
         if ($option -ceq '--output') {
@@ -359,17 +468,21 @@ function Complete-Df {
     )
 
     $currentWord = Get-DfCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $tail = Get-DfCurrentTokenTail -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-DfOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -WordToComplete $wordToComplete)
-    if ($optionValues.Count -gt 0) {
-        return $optionValues
+    $state = Get-DfCommandState -CommandAst $commandAst -CursorPosition $cursorPosition
+    if (-not $state.EndOfOptions) {
+        $optionValues = @(Get-DfOptionValueCompletions -Previous $state.Previous -CurrentWord $currentWord -WordToComplete $wordToComplete)
+        if ($optionValues.Count -gt 0) {
+            return $optionValues
+        }
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
         return @()
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if (-not $state.EndOfOptions -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-DfCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
@@ -379,7 +492,7 @@ function Complete-Df {
         )
     }
 
-    Get-DfPathCompletions -InputPath $currentWord
+    Get-DfPathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'df', 'df.exe' -ScriptBlock {

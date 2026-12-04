@@ -33,6 +33,11 @@ function New-FindStrCompletionResult {
         $ToolTip = $ListItemText
     }
 
+    # A '<name>' placeholder is menu text only: '<' is a redirection, so it inserts an empty
+    # quoted value to fill in, or just the option prefix typed before it.
+    if ($CompletionText -match '^(?<lead>[^<>]*)<[^<>]+>$') {
+        $CompletionText = if ($Matches.lead) { $Matches.lead } else { "''" }
+    }
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
         $ListItemText,
@@ -219,8 +224,12 @@ function Get-FindStrTokenState {
     # the next character.
     $quoteClass = ''
     $escapeNext = $false
+    # Only an unquoted, unescaped whitespace character ends a word: a space inside an open quote
+    # or after a backtick belongs to the word at the cursor.
+    $endsWithSeparator = $false
 
     foreach ($character in $prefix.ToCharArray()) {
+        $endsWithSeparator = $false
         if ($escapeNext) {
             $escapeNext = $false
             [void]$builder.Append($character)
@@ -246,6 +255,7 @@ function Get-FindStrTokenState {
         }
 
         if ([char]::IsWhiteSpace($character) -and -not $quoteClass) {
+            $endsWithSeparator = $true
             if ($builder.Length -gt 0) {
                 $tokens.Add($builder.ToString())
                 [void]$builder.Clear()
@@ -257,7 +267,7 @@ function Get-FindStrTokenState {
         [void]$builder.Append($character)
     }
 
-    $hasTrailingSpace = $prefix -match '\s$'
+    $hasTrailingSpace = $endsWithSeparator
     if ($builder.Length -gt 0) {
         $tokens.Add($builder.ToString())
     }
@@ -483,17 +493,15 @@ function Get-FindStrSearchStringCompletions {
         'Literal search string.'
     }
 
+    # The placeholder is menu text only: an empty slot inserts '' (or keeps the typed /C: prefix),
+    # and an opened quote is kept as typed.
     if ([string]::IsNullOrEmpty($CurrentValue)) {
-        [void]$results.Add((New-FindStrCompletionResult -CompletionText ($Prefix + '<search-string>') -ResultType 'ParameterValue' -ToolTip $toolTip))
-        if (-not [string]::IsNullOrEmpty($Prefix)) {
-            [void]$results.Add((New-FindStrCompletionResult -CompletionText ($Prefix + '"<search-string>"') -ResultType 'ParameterValue' -ToolTip $toolTip))
-        }
-
+        [void]$results.Add((New-FindStrCompletionResult -CompletionText ($Prefix + '<search-string>') -ListItemText '<search-string>' -ResultType 'ParameterValue' -ToolTip $toolTip))
         return @($results.ToArray())
     }
 
     if ($CurrentValue -eq '"') {
-        [void]$results.Add((New-FindStrCompletionResult -CompletionText ($Prefix + '"<search-string>"') -ResultType 'ParameterValue' -ToolTip $toolTip))
+        [void]$results.Add((New-FindStrCompletionResult -CompletionText ($Prefix + '"') -ListItemText '"<search-string>"' -ResultType 'ParameterValue' -ToolTip $toolTip))
         return @($results.ToArray())
     }
 
@@ -615,6 +623,16 @@ function Complete-FindStr {
         [System.Management.Automation.Language.CommandAst]$commandAst,
         [int]$cursorPosition
     )
+
+    # A cursor inside a quoted word (/C:"a | b") completes that whole word: PowerShell replaces the
+    # whole element, so a result cut at the cursor would drop the tail and the closing quote.
+    foreach ($element in $commandAst.CommandElements) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $cursorPosition -and $cursorPosition -lt $extent.EndOffset -and $extent.Text -match '[''"\u2018-\u201E]') {
+            $cursorPosition = $extent.EndOffset
+            break
+        }
+    }
 
     $tokenState = Get-FindStrTokenState -Line $commandAst.ToString() -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset)
     $argumentState = Get-FindStrArgumentsFromTokenState -TokenState $tokenState

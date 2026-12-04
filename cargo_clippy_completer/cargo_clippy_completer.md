@@ -18,7 +18,7 @@ The implementation is help-driven and stays within the repo's importer-safe top-
 - the nearest `Cargo.toml`, found by walking up from the current directory (or the `-m`/`--manifest-path` already on the line), supplies profile, feature, package, and target names; its workspace root adds every `[workspace].members` package (globs expanded, `exclude` honoured), and targets are also auto-discovered from `src/main.rs`, `src/bin`, `examples`, `tests`, and `benches` the way Cargo does
 - manifest facts are file reads only (no process) and are cached for 10 seconds per manifest path
 
-Option tokens are keyed ordinally, so `-V` (`--version`) and `-v` (`--verbose`) stay distinct and `-F` keeps its `--features` meaning before `--`. A value slot with no known source echoes what has been typed rather than collapsing to nothing.
+Option tokens are keyed ordinally, so `-V` (`--version`) and `-v` (`--verbose`) stay distinct and `-F` keeps its `--features` meaning before `--`. Value-taking options are matched case-exactly too, so `-f`, `-P` or `--Features` opens no value slot. A value slot with no known source echoes what has been typed rather than collapsing to nothing.
 
 The word under the cursor comes from the parser, so an open-quoted value with spaces (`--target-dir "C:\Program F`) completes as one word. A path or echoed value that needs quoting is quoted exactly once, in the quote style the user typed (single quotes when none), including after `--opt=`. A relative `-m`/`--manifest-path` resolves against the session's FileSystem location, so it also works while the current location is another provider such as `HKCU:\`.
 
@@ -50,7 +50,7 @@ Representative value behavior:
 - `--package`, `-p`, `--exclude` -> the package plus every workspace member's package name
 - `--bin`, `--example`, `--test`, `--bench` -> explicit `[[bin]]`/`[[example]]`/`[[test]]`/`[[bench]]` names plus auto-discovered targets (respecting `autobins`-style keys, explicit `path` overrides, and the edition 2015 rule) for the package Cargo would select: the current package, or at a workspace root its `default-members` (all members when the root is virtual)
 - `--target` -> installed target triples
-- `--explain` and the lint flags after `--` -> lint and lint-group names from `clippy-driver -W help`
+- `--explain` and the lint flags after `--` -> lint and lint-group names from `clippy-driver -W help`; lint flags are matched case-exactly, so `-d` or `--Deny` gets no lint names
 
 ## Import-CompleterScript safety
 

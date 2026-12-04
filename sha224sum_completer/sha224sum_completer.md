@@ -64,8 +64,12 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 
 - Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. A static fallback list is used when the tool is not installed. The description text of each help line becomes the completion tooltip.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
+- Verify mode is on when another word on the line (before any `--`) is `-c`, a short cluster containing `c`, or `--check` or an unambiguous abbreviation of it. The tool rejects the hash-output options there, so `-c`/`--check`, `--tag`, `-z`/`--zero`, `-b`/`--binary` and `-t`/`--text` are not offered (`sha224sum --check --ta` offers nothing).
+- A settled `--` (quoted or not) ends option parsing: later words complete only as files, so `sha224sum -- --ch` offers `.\--check.txt` rather than `--check`, and a dash-leading file is offered as `.\-name`.
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
+- Only a local file system directory is enumerated. A word whose value starts with two slashes in any mix is a UNC path, a bare host included (`\\server`, `//server`, `\\server\share`, `/\server\share`, or the backtick-escaped `` `/`/server ``), and is recognised before the word is split; it, a mapped network drive and another provider are never tested or enumerated. The whole word under the cursor (also with the cursor inside it) is offered back unchanged, so neither the completer nor PowerShell's own file completion reaches the share. A bare word's backtick escapes are undone the same way before the path is matched, so ``.`\al`` completes the same names as `.\al`.
+- Help is read only from a resolved `sha224sum` application, never from a function, alias or script of the same name.
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Representative validation scenarios

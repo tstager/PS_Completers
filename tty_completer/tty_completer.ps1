@@ -9,10 +9,10 @@ function Get-TtyCompletionOptions {
         return $cache.Value
     }
 
-    $fallbackOptions = @('-s', '--silent', '--help', '--version')
+    $fallbackOptions = @('-s', '--silent', '--quiet', '--help', '--version')
     $commandCandidates = @('tty.exe', 'tty')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -27,24 +27,29 @@ function Get-TtyCompletionOptions {
             continue
         }
 
+        # Options come only from declaration rows: an indented line that starts with the option
+        # spellings ('-s, --silent, --quiet') followed by two spaces and the description, or by
+        # nothing. Prose, notes and diagnostics that merely mention an option are not rows.
         $options = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $descriptions = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+        $spelling = '-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:\[?=[^\s,\]]+\]?|\s<[^>]+>|\s[A-Z][A-Z_]*)?'
         foreach ($line in ([regex]::Split($helpOutput, '\r?\n'))) {
-            foreach ($match in [regex]::Matches($line, '(?<!\S)(--?[A-Za-z0-9][A-Za-z0-9-]*)(?=(\s|,|=|\[|$))')) {
-                $rawOption = $match.Groups[1].Value
-                $normalized = $rawOption.Trim()
-                if ($normalized.StartsWith('--')) {
-                    $normalized = $normalized -replace '\[.*$', ''
-                    $normalized = $normalized -replace '=.*$', ''
-                }
-                if ($normalized -match '^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$') {
-                    [void]$options.Add($normalized)
-                if (-not $descriptions.ContainsKey($normalized)) {
-                    $description = ($line -replace '^\s*(?:-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?:[=\[]\S*)?[,\s]+)+', '').Trim()
-                    if ($description -and $description -ne $line.Trim()) {
-                        $descriptions[$normalized] = $description
-                    }
-                }
+            $row = [regex]::Match($line, "^\s{1,8}(?<decl>$spelling(?:,\s*$spelling)*)(?:\s{2,}(?<desc>\S.*?))?\s*$")
+            if (-not $row.Success) {
+                continue
+            }
+
+            # The spellings are the declaration's comma-separated names plus any marked alias
+            # field in the description ('[alias: -C]').
+            $names = @([regex]::Matches($row.Groups['decl'].Value, '(?:^|,\s*)(?<name>-{1,2}[A-Za-z0-9][A-Za-z0-9-]*)') | ForEach-Object { $_.Groups['name'].Value })
+            foreach ($aliasField in [regex]::Matches($row.Groups['desc'].Value, '\[(?:short )?alias(?:es)?: (?<list>[^\]]+)\]')) {
+                $names += @([regex]::Matches($aliasField.Groups['list'].Value, '(?<![\w-])-{1,2}[A-Za-z0-9][A-Za-z0-9-]*') | ForEach-Object { $_.Value })
+            }
+
+            foreach ($normalized in $names) {
+                [void]$options.Add($normalized)
+                if ($row.Groups['desc'].Success -and -not $descriptions.ContainsKey($normalized)) {
+                    $descriptions[$normalized] = $row.Groups['desc'].Value
                 }
             }
         }
@@ -133,9 +138,21 @@ function Complete-Tty {
         Get-TtyCurrentToken -Line $commandAst.ToString() -CursorPosition ($cursorPosition - $commandAst.Extent.StartOffset) -Fallback $wordToComplete
     }
 
+    # A '--' left of the active word ends the options, and tty takes no operands after it.
+    # A quoted or escaped '--' counts by the argument tty receives.
+    $optionsEnded = $false
+    foreach ($element in ($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -lt $cursorPosition) {
+            $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+            if ($text -ceq '--') {
+                $optionsEnded = $true
+            }
+        }
+    }
+
     # tty takes no operands ('Usage: tty [OPTION]...'), so the empty slot offers the option
     # catalog and a typed non-option word gets nothing from this completer.
-    if ([string]::IsNullOrEmpty($currentWord) -or $currentWord.StartsWith('-')) {
+    if (-not $optionsEnded -and ([string]::IsNullOrEmpty($currentWord) -or $currentWord.StartsWith('-'))) {
         return @(
             foreach ($option in Get-TtyCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
@@ -143,6 +160,12 @@ function Complete-Tty {
                 }
             }
         )
+    }
+
+    # PowerShell 7.7+ reads a null result as "no completions" and skips its filename fallback;
+    # older versions cannot be stopped without inserting text.
+    if ($PSVersionTable.PSVersion -ge [version]'7.7') {
+        return $null
     }
 
     @()

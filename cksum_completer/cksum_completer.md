@@ -70,6 +70,9 @@ Expected behavior:
 - `-` and `--` prefixes show matching option suggestions with descriptions taken from the tool's help
 - `-a ` / `--algorithm=` offer the digest names and `-l ` offers the digest lengths
 - operand slots offer filesystem completion
+- after a standalone `--` (quoted or not), every word is an operand: a bare `-` and words that start with
+  `--` complete as file names, not options. After an unquoted `--`, PowerShell does not call the completer
+  for other single-dash words such as `-da`, so those get no completion
 - the completer remains importable through `Import-CompleterScript`
 
 ## Notes

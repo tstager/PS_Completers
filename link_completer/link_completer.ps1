@@ -34,16 +34,32 @@ function New-LinkCompletionResult {
 function ConvertFrom-LinkTypedWord {
     # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
     # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes.
+    # A bare word is decoded the same way (backtick escapes such as 'park` pl') when the
+    # tokenizer reads all of it as one string; otherwise it is kept as typed.
     param([string]$Value)
-
-    if ($Value -notmatch '^[''"\u2018-\u201E]') {
-        return $Value
-    }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
-    $tokens[0].Value
+    if ($Value -match '^[''"\u2018-\u201E]') {
+        return $tokens[0].Value
+    }
+
+    if ($tokens[0] -is [System.Management.Automation.Language.StringToken] -and $tokens[0].Extent.EndOffset -eq $Value.Length) {
+        return $tokens[0].Value
+    }
+
+    $Value
+}
+
+function Get-LinkElementValue {
+    param([System.Management.Automation.Language.Ast]$Element)
+
+    if ($Element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $Element.Value
+    }
+
+    $Element.Extent.Text
 }
 
 function ConvertTo-LinkQuotedValue {
@@ -145,11 +161,44 @@ function Complete-Link {
 
     $currentWord = Get-LinkCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
+    # Settled words are the elements that end before the cursor, read by literal value. A
+    # settled '--' ends option parsing; every other non-option word is one of the two FILEs.
+    $terminated = $false
+    $operandCount = 0
+    foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $cursorPosition) {
+            break
+        }
+
+        $value = Get-LinkElementValue -Element $element
+        if (-not $terminated -and $value -ceq '--') {
+            $terminated = $true
+        } elseif ($terminated -or -not $value.StartsWith('-') -or $value -eq '-') {
+            $operandCount++
+        }
+    }
+
+    if ($operandCount -ge 2) {
+        # link takes exactly FILE1 and FILE2: keep a typed word as it is, offer nothing new.
+        if ([string]::IsNullOrEmpty($currentWord)) {
+            # PowerShell 7.7+ reads a null result as "no completions" and skips its filename
+            # fallback; older versions cannot be stopped at an empty position without
+            # inserting text there.
+            if ($PSVersionTable.PSVersion -ge [version]'7.7') {
+                return $null
+            }
+
+            return @()
+        }
+
+        return @(New-LinkCompletionResult -CompletionText $currentWord -ListItemText $currentWord -ResultType 'ParameterValue' -ToolTip 'link takes exactly two operands.')
+    }
+
     if ([string]::IsNullOrEmpty($currentWord)) {
         return Get-LinkPathCompletions -InputPath ''
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if (-not $terminated -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-LinkCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::OrdinalIgnoreCase)) {

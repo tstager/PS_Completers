@@ -118,6 +118,8 @@ That means the completer uses these rules:
 - after one bare search string, later bare operands are treated as **filenames**
 - if `/C:` or `/G:` is present, later **bare** operands are treated as filenames, but later **slash-prefixed** arguments can still be switches until a filename operand actually starts
 - once filename mode starts, slash-prefixed input is treated as a file/path operand rather than a late switch
+- only unquoted, unescaped whitespace ends a word: in `findstr /C:"two ` the space belongs to the search string, so the open `/C:` word is still the word being completed and keeps its typed text instead of being replaced by switches or files
+- a cursor inside a quoted word (`findstr /C:"a <cursor>b"`) completes the whole word, because PowerShell replaces the whole element: the result keeps the text after the cursor and the closing quote rather than cutting the word at the cursor
 
 Examples:
 
@@ -133,7 +135,7 @@ The completer still avoids risky probing such as `Test-Path` or command executio
 
 ## Placeholder strategy
 
-To suppress noisy filesystem fallback in free-form slots, the completer emits explicit placeholder values such as:
+To suppress noisy filesystem fallback in free-form slots, the completer offers placeholders as menu labels. `<` is a PowerShell redirection, so accepting one inserts an empty quoted value (`''`) or keeps the typed `/X:` prefix. The labels include:
 
 - `<search-string>`
 - `/A:<hh>`

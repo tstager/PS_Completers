@@ -122,27 +122,30 @@ function Remove-RustfmtOuterQuotes {
 }
 
 function ConvertTo-RustfmtQuotedValue {
+    # Renders a value as one literal PowerShell argument: bare when no argument-mode
+    # metacharacter (typographic quotes included) is present and no quote was typed,
+    # otherwise single-quoted, or double-quoted with every expanding character escaped
+    # when the user typed a double quote.
     param(
         [string]$Value,
         [string]$OriginalToken = ''
     )
 
-    if ([string]::IsNullOrWhiteSpace($Value)) {
+    if ([string]::IsNullOrEmpty($Value)) {
         return $Value
     }
 
-    $needsQuote = $Value -match '\s'
-    $preferSingle = $OriginalToken.StartsWith("'")
-
-    if (-not $needsQuote -and -not $OriginalToken.StartsWith('"') -and -not $preferSingle) {
+    $typedDouble = $OriginalToken -match '^["\u201C-\u201E]'
+    if (-not $typedDouble -and -not ($OriginalToken -match '^[''\u2018-\u201B]') -and
+        $Value -notmatch '[\s{}();,|&<>''"`$@#\u2018-\u201E]') {
         return $Value
     }
 
-    if ($preferSingle -and -not $Value.Contains("'")) {
-        return "'" + $Value + "'"
+    if ($typedDouble) {
+        return '"' + ($Value -replace '([`"$\u201C-\u201E])', '`$1') + '"'
     }
 
-    '"' + $Value.Replace('`', '``').Replace('"', '`"') + '"'
+    "'" + ($Value -replace '([''\u2018-\u201B])', '$1$1') + "'"
 }
 
 function Split-RustfmtPathToken {
@@ -168,9 +171,50 @@ function Split-RustfmtPathToken {
     [pscustomobject]@{ Prefix = $prefix; Parent = $prefix; Leaf = $Value.Substring($index + 1) }
 }
 
+function Test-RustfmtLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it. The root
+    # comes from GetPathRoot, so a local path on Linux or macOS ('/home/me') passes too.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-RustfmtPathCompletions {
+    # CurrentToken is the word up to the cursor and RestOfWord the typed text after it: an
+    # echo returns both, the whole word PowerShell replaces.
     param(
         [string]$CurrentToken,
+        [string]$RestOfWord = '',
         [bool]$DirectoriesOnly = $false,
         [bool]$FilesOnly = $false,
         [bool]$RustSourceOnly = $false
@@ -181,6 +225,18 @@ function Get-RustfmtPathCompletions {
     $split = Split-RustfmtPathToken -Value $clean
     $leaf = $split.Leaf
     $results = New-Object System.Collections.Generic.List[System.Management.Automation.CompletionResult]
+
+    # Only a local file system directory is listed. Anything else (a typed UNC path in
+    # either spelling included) echoes the typed word, so PowerShell's own file
+    # completion does not retry the same location.
+    if ($clean -match '^[\\/]{2}' -or -not (Test-RustfmtLocalDirectory -Path $split.Parent)) {
+        if ([string]::IsNullOrEmpty($raw)) {
+            return @()
+        }
+
+        $typedWord = $raw + $RestOfWord
+        return @(New-RustfmtCompletionResult -CompletionText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord -ListItemText $typedWord)
+    }
 
     try {
         $items = Get-ChildItem -LiteralPath $split.Parent -Force -ErrorAction Stop
@@ -205,7 +261,13 @@ function Get-RustfmtPathCompletions {
             continue
         }
 
-        $completionPath = $split.Prefix + $item.Name
+        # A bare name led by a dash would parse as a parameter, and quoted it would reach
+        # rustfmt as an option: prefix it as PowerShell's own file completion does.
+        $completionPath = if (-not $split.Prefix -and $item.Name -match '^[-\u2013-\u2015]') {
+            '.' + [IO.Path]::DirectorySeparatorChar + $item.Name
+        } else {
+            $split.Prefix + $item.Name
+        }
         if ($item.PSIsContainer) {
             $completionPath += [IO.Path]::DirectorySeparatorChar
         }
@@ -222,7 +284,11 @@ function Get-RustfmtCommandPath {
         return $script:RustfmtCommandPath
     }
 
-    $command = Get-Command -Name rustfmt.exe, rustfmt -ErrorAction SilentlyContinue | Select-Object -First 1
+    # A native executable only: a rustfmt function, alias, rustfmt.ps1, rustfmt.cmd or
+    # rustfmt.bat (the last two are Applications to PowerShell too) is never started on Tab.
+    $command = Get-Command -Name rustfmt.exe, rustfmt -CommandType Application -ErrorAction Ignore |
+        Where-Object { $_.Extension -eq '.exe' -or -not $_.Extension } |
+        Select-Object -First 1
     $script:RustfmtCommandPath = if ($command) {
         if ($command.Source) { $command.Source } else { $command.Name }
     } else {
@@ -344,9 +410,11 @@ function Get-RustfmtCatalog {
 }
 
 function Get-RustfmtValueSuggestions {
+    # RestOfWord is the typed text after the cursor, which a path echo keeps.
     param(
         [string]$ValueKind,
-        [string]$CurrentToken
+        [string]$CurrentToken,
+        [string]$RestOfWord = ''
     )
 
     $catalog = Get-RustfmtCatalog
@@ -397,9 +465,9 @@ function Get-RustfmtValueSuggestions {
                 }
             }
         }
-        'ConfigPath' { return Get-RustfmtPathCompletions -CurrentToken $raw -DirectoriesOnly $true }
-        'PrintConfigPath' { return Get-RustfmtPathCompletions -CurrentToken $raw }
-        'InputFile' { return Get-RustfmtPathCompletions -CurrentToken $raw -RustSourceOnly $true }
+        'ConfigPath' { return Get-RustfmtPathCompletions -CurrentToken $raw -RestOfWord $RestOfWord -DirectoriesOnly $true }
+        'PrintConfigPath' { return Get-RustfmtPathCompletions -CurrentToken $raw -RestOfWord $RestOfWord }
+        'InputFile' { return Get-RustfmtPathCompletions -CurrentToken $raw -RestOfWord $RestOfWord -RustSourceOnly $true }
         'ConfigOverride' {
             # `--config` takes key1=val1,key2=val2...: only the segment after the
             # last comma is being completed, and every completion has to carry the
@@ -453,9 +521,10 @@ function Get-RustfmtConfigValueSuggestions {
 
     # A free-form key (an integer or a string) only gets a placeholder, and only
     # while the value is still empty, so a partly typed value is never replaced.
+    # `<value>` is menu text only: accepting it keeps the typed `key=` to fill in.
     if ($results.Count -eq 0 -and [string]::IsNullOrEmpty($ValuePrefix) -and -not [string]::IsNullOrWhiteSpace($Key)) {
         $toolTip = if ($null -eq $entry) { "rustfmt config value for $Key" } else { "$($entry.Name) $($entry.Type) Default: $($entry.Default)" }
-        [void]$results.Add((New-RustfmtCompletionResult -CompletionText ($Carried + $Key + '=<value>') -ToolTip $toolTip -ListItemText '<value>'))
+        [void]$results.Add((New-RustfmtCompletionResult -CompletionText ($Carried + $Key + '=') -ToolTip $toolTip -ListItemText '<value>'))
     }
 
     @($results.ToArray())
@@ -542,15 +611,35 @@ Register-ArgumentCompleter -Native -CommandName @('rustfmt', 'rustfmt.exe') -Scr
     $tokenState = Get-RustfmtTokenState -Line $commandAst.Extent.Text -CursorPosition $relativeCursor
     $currentToken = if ($null -eq $tokenState.CurrentToken) { $wordToComplete } else { $tokenState.CurrentToken }
     $tokensBeforeCurrent = @($tokenState.TokensBeforeCurrent)
+
+    # PowerShell replaces the whole word under the cursor, so an echo of the typed word keeps
+    # the text after the cursor too.
+    $restOfWord = ''
+    foreach ($element in $commandAst.CommandElements) {
+        if ($element.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -lt $element.Extent.EndOffset) {
+            $restOfWord = $element.Extent.Text.Substring($cursorPosition - $element.Extent.StartOffset)
+            break
+        }
+    }
+
+    # A UNC path in either spelling, bare or after an '@', is never a switch or a value name.
+    # Every slot keeps it as typed, the path slots and the others alike, so PowerShell's own
+    # file completion never looks it up.
+    if ((Remove-RustfmtOuterQuotes -Value $currentToken) -match '^@?[\\/]{2}') {
+        $typedWord = $currentToken + $restOfWord
+        return New-RustfmtCompletionResult -CompletionText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord -ListItemText $typedWord
+    }
+
     if ([string]::IsNullOrEmpty($wordToComplete) -and -not [string]::IsNullOrEmpty($currentToken)) {
         $tokensBeforeCurrent = @($tokensBeforeCurrent + $currentToken)
         $currentToken = ''
+        $restOfWord = ''
     }
     $tokensBeforeCurrent = @($tokensBeforeCurrent | Select-Object -Skip 1)
     $state = Get-RustfmtState -TokensBeforeCurrent $tokensBeforeCurrent
 
     if ($state.PendingKinds.Count -gt 0) {
-        return Get-RustfmtValueSuggestions -ValueKind $state.PendingKinds.Peek() -CurrentToken $currentToken
+        return Get-RustfmtValueSuggestions -ValueKind $state.PendingKinds.Peek() -CurrentToken $currentToken -RestOfWord $restOfWord
     }
 
     $cleanCurrent = Remove-RustfmtOuterQuotes -Value $currentToken
@@ -564,7 +653,7 @@ Register-ArgumentCompleter -Native -CommandName @('rustfmt', 'rustfmt.exe') -Scr
                 # Keep the "--opt=" prefix on every suggestion so accepting one
                 # does not delete the option name.
                 return @(
-                    Get-RustfmtValueSuggestions -ValueKind $spec.AttachedValueKind -CurrentToken $attachedValue |
+                    Get-RustfmtValueSuggestions -ValueKind $spec.AttachedValueKind -CurrentToken $attachedValue -RestOfWord $restOfWord |
                         ForEach-Object {
                             New-RustfmtCompletionResult -CompletionText ($optionName + '=' + $_.CompletionText) -ResultType $_.ResultType -ToolTip $_.ToolTip -ListItemText $_.ListItemText
                         }
@@ -584,9 +673,9 @@ Register-ArgumentCompleter -Native -CommandName @('rustfmt', 'rustfmt.exe') -Scr
         # the files rustfmt actually formats.
         return @(
             @(Get-RustfmtSwitchSuggestions -CurrentToken $currentToken) +
-            @(Get-RustfmtValueSuggestions -ValueKind 'InputFile' -CurrentToken $currentToken)
+            @(Get-RustfmtValueSuggestions -ValueKind 'InputFile' -CurrentToken $currentToken -RestOfWord $restOfWord)
         )
     }
 
-    Get-RustfmtValueSuggestions -ValueKind 'InputFile' -CurrentToken $currentToken
+    Get-RustfmtValueSuggestions -ValueKind 'InputFile' -CurrentToken $currentToken -RestOfWord $restOfWord
 }

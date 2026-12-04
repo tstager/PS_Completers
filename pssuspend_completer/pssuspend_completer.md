@@ -53,7 +53,7 @@ For local usage, the first positional process slot is completed from `Get-Proces
 - process names (alphabetical, offered first)
 - process IDs (numeric order, after the names)
 
-Names containing spaces or PowerShell metacharacters (`Docker Desktop`, `Wispr Flow`) are emitted quoted so they reach PsSuspend as one argument. A name you start with a quote (`pssuspend "Docker Des<TAB>` or `pssuspend 'Wispr F<TAB>`) is read as one word and completed in the quote style you typed; unquoted input gets single quotes when a name needs them.
+Names containing spaces, PowerShell metacharacters or a typographic quote (`Docker Desktop`, `Wispr Flow`) are emitted quoted so they reach PsSuspend as one argument. A name you start with a quote (`pssuspend "Docker Des<TAB>` or `pssuspend 'Wispr F<TAB>`) is read as one word and completed in the quote style you typed; unquoted input gets single quotes when a name needs them.
 
 ## Key completion behaviors / supported values
 
@@ -72,6 +72,7 @@ At `pssuspend -`, it returns PsSuspend switches instead of leaving completion em
 
 ### Remote placeholders
 
+- a word starting with `\\` -> `\\computer` while the typed text is still a prefix of it (`\\`, `\\co`); a host you typed (`\\example`) is kept as typed, never replaced
 - `-u` -> `<username>`
 - `-p` -> `<password>`
 - remote process slot -> `<process-or-pid>`

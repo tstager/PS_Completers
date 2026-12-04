@@ -62,12 +62,19 @@ reads all four parts of it:
 - Flags stop at the first operand, as they do in go's flag parsing:
   `go build . -` offers nothing (go would read `-race` as an import path), and
   everything after `go run`'s package belongs to the program. `go test` is the
-  exception and keeps offering its flags after packages.
+  exception and keeps offering its flags after packages. Once flags are closed
+  the attached `-flag=value` form is not completed either (`go build . -mod=v`
+  offers nothing), and a settled `--` closes them for every command, `go test`
+  included: `go build -- ` offers only operands.
+- When no variable name or tool name matches (`go env ZZZ`, `go env -- -`,
+  `go tool -- -`), the menu shows a `<NAME>` or `<tool-name>` label, but
+  accepting it keeps the typed word as one literal argument (an empty quoted
+  `''` when nothing is typed), so the label never reaches the command line.
 
 ## Runtime notes
 
 - The script is import-safe at top level: it contains only `Set-StrictMode`, function definitions, and one literal `Register-ArgumentCompleter -Native` call.
-- Executable discovery is lazy. It first tries `Get-Command` for `go` / `go.exe`, then falls back to `C:\Program Files\Go\bin\go.exe`.
+- Executable discovery is lazy. It resolves `go.exe`, then `go`, as an Application only, so a same-named function, alias or script never starts on Tab. When neither is on PATH the static catalog serves.
 - Command reconstruction uses `CommandAst.Extent.Text` with `$cursorPosition`
   rebased by `$commandAst.Extent.StartOffset`; it does not rely on
   `CommandAst.ToString()`.

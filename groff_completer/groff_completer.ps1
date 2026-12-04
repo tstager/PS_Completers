@@ -238,19 +238,14 @@ function Get-GroffExecutablePath {
         return $script:GroffCompletionCatalog.ExecutablePath
     }
 
+    # Only an application is started: a groff.ps1, function or alias of that name never runs on Tab.
     foreach ($candidate in @('groff.exe', 'groff')) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if (-not $command) {
             continue
         }
 
-        $script:GroffCompletionCatalog.ExecutablePath = if ($command.Path) {
-            $command.Path
-        } elseif ($command.Source) {
-            $command.Source
-        } else {
-            $command.Name
-        }
+        $script:GroffCompletionCatalog.ExecutablePath = $command.Source
 
         if (-not [string]::IsNullOrWhiteSpace($script:GroffCompletionCatalog.ExecutablePath)) {
             return $script:GroffCompletionCatalog.ExecutablePath
@@ -662,6 +657,44 @@ function Update-GroffParseState {
     }
 }
 
+function Test-GroffLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+        if ($provider.Name -ne 'FileSystem') {
+            return $false
+        }
+
+        # A drive-less rooted path ('FileSystem::\dir') names the current location's root.
+        $fullPath = [System.IO.Path]::GetFullPath($resolved, $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath)
+        $root = [System.IO.Path]::GetPathRoot($fullPath)
+        if ($fullPath -match '^[\\/]{2}' -or [string]::IsNullOrEmpty($root)) {
+            return $false
+        }
+
+        [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+    } catch {
+        # An unknown drive, provider or root is an expected miss while completing, not a fault
+        # to leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        $false
+    }
+}
+
 function Get-GroffPathCompletions {
     param(
         [string]$InputPath,
@@ -684,6 +717,16 @@ function Get-GroffPathCompletions {
     }
     $leaf = $cleanInput.Substring($typedDirectory.Length)
     $parentPath = if ($typedDirectory) { $typedDirectory } else { '.' }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-GroffLocalDirectory -Path $parentPath)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return @(New-GroffCompletionResult -CompletionText ($TokenPrefix + $InputPath) -ListItemText ($TokenPrefix + $InputPath) -ResultType 'ParameterValue' -ToolTip $InputPath)
+    }
 
     if (-not (Test-Path -LiteralPath $parentPath -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -752,7 +795,8 @@ function Get-GroffPlaceholderValueCompletions {
     }
 
     $hints = @($hintSource[$OptionToken])
-    $cleanValue = Remove-GroffOuterQuotes -InputText $CurrentValue
+    $quoteCharacter = if ($CurrentValue -match '^[''"\u2018-\u201E]') { $CurrentValue.Substring(0, 1) } else { '' }
+    $cleanValue = ConvertFrom-GroffTypedWord -Value $CurrentValue
     $results = New-Object System.Collections.Generic.List[object]
 
     foreach ($hint in $hints) {
@@ -760,16 +804,60 @@ function Get-GroffPlaceholderValueCompletions {
             continue
         }
 
-        $completionText = if ([string]::IsNullOrWhiteSpace($TokenPrefix)) { $hint } else { $TokenPrefix + $hint }
-        [void]$results.Add((New-GroffCompletionResult -CompletionText $completionText -ResultType 'ParameterValue' -ToolTip ($OptionToken + ' value')))
+        # An angle-bracketed hint is metasyntax: it stays the menu label and is never inserted.
+        if ($hint -match '^<.+>$') {
+            $completionText = Get-GroffTypedValueText -Value $cleanValue -QuoteCharacter $quoteCharacter -TokenPrefix $TokenPrefix
+            $listItemText = $hint
+        } else {
+            $completionText = $TokenPrefix + (ConvertTo-GroffQuotedValue -Value $hint -QuoteCharacter $quoteCharacter)
+            $listItemText = $TokenPrefix + $hint
+        }
+
+        [void]$results.Add((New-GroffCompletionResult -CompletionText $completionText -ListItemText $listItemText -ResultType 'ParameterValue' -ToolTip ($OptionToken + ' value')))
     }
 
     if ($results.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($cleanValue)) {
-        $completionText = if ([string]::IsNullOrWhiteSpace($TokenPrefix)) { $cleanValue } else { $TokenPrefix + $cleanValue }
-        [void]$results.Add((New-GroffCompletionResult -CompletionText $completionText -ResultType 'ParameterValue' -ToolTip ($OptionToken + ' value')))
+        $completionText = Get-GroffTypedValueText -Value $cleanValue -QuoteCharacter $quoteCharacter -TokenPrefix $TokenPrefix
+        [void]$results.Add((New-GroffCompletionResult -CompletionText $completionText -ListItemText ($TokenPrefix + $cleanValue) -ResultType 'ParameterValue' -ToolTip ($OptionToken + ' value')))
     }
 
     @($results.ToArray())
+}
+
+function Get-GroffTypedValueText {
+    # The typed value as one literal argument after its option. With nothing typed, the
+    # separate form gets an empty quoted argument and the attached form stays as typed. A
+    # bare value with backtick escapes is read as PowerShell reads it (`"hello is "hello) and
+    # single-quoted, so a decoded leading dash stays part of the value; nothing is evaluated.
+    param(
+        [string]$Value,
+        [string]$QuoteCharacter,
+        [string]$TokenPrefix
+    )
+
+    if (-not $QuoteCharacter -and $Value.Contains('`')) {
+        $command = [System.Management.Automation.Language.Parser]::ParseInput("groff $Value", [ref]$null, [ref]$null).Find(
+            { $args[0] -is [System.Management.Automation.Language.CommandAst] }, $false)
+        if ($command -and $command.CommandElements.Count -eq 2 -and $command.CommandElements[1].Extent.Text -ceq $Value) {
+            $element = $command.CommandElements[1]
+            if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+                ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and @($element.NestedExpressions).Count -eq 0)) {
+                $Value = $element.Value
+                $QuoteCharacter = "'"
+            }
+        }
+    }
+
+    if ([string]::IsNullOrEmpty($Value)) {
+        if ($TokenPrefix) {
+            return $TokenPrefix
+        }
+
+        $quote = if ($QuoteCharacter) { $QuoteCharacter } else { "'" }
+        return $quote + $quote
+    }
+
+    $TokenPrefix + (ConvertTo-GroffQuotedValue -Value $Value -QuoteCharacter $QuoteCharacter)
 }
 
 function Get-GroffDirectoryValueCompletions {
@@ -778,21 +866,20 @@ function Get-GroffDirectoryValueCompletions {
         [string]$TokenPrefix
     )
 
-    if ([string]::IsNullOrWhiteSpace($CurrentValue)) {
-        $completionText = if ([string]::IsNullOrWhiteSpace($TokenPrefix)) { '<directory>' } else { $TokenPrefix + '<directory>' }
-        return @(
-            New-GroffCompletionResult -CompletionText $completionText -ListItemText '<directory>' -ResultType 'ParameterValue' -ToolTip 'Directory path.'
-        )
+    $quoteCharacter = if ($CurrentValue -match '^[''"\u2018-\u201E]') { $CurrentValue.Substring(0, 1) } else { '' }
+    $cleanValue = ConvertFrom-GroffTypedWord -Value $CurrentValue
+
+    if (-not [string]::IsNullOrWhiteSpace($CurrentValue)) {
+        $results = @(Get-GroffPathCompletions -InputPath $CurrentValue -TokenPrefix $TokenPrefix -DirectoriesOnly)
+
+        if ($results.Count -gt 0) {
+            return $results
+        }
     }
 
-    $results = @(Get-GroffPathCompletions -InputPath $CurrentValue -TokenPrefix $TokenPrefix -DirectoriesOnly)
-
-    if ($results.Count -gt 0) {
-        return $results
-    }
-
-    # No matching subdirectory: suppress PowerShell's filename fallback, which would offer files here.
-    $completionText = if ([string]::IsNullOrWhiteSpace($TokenPrefix)) { '<directory>' } else { $TokenPrefix + '<directory>' }
+    # Empty slot or no matching subdirectory: suppress PowerShell's filename fallback, which would
+    # offer files here. `<directory>` is only the label; accepting it keeps the typed text.
+    $completionText = Get-GroffTypedValueText -Value $cleanValue -QuoteCharacter $quoteCharacter -TokenPrefix $TokenPrefix
     @(New-GroffCompletionResult -CompletionText $completionText -ListItemText '<directory>' -ResultType 'ParameterValue' -ToolTip 'Directory path.')
 }
 
@@ -907,15 +994,6 @@ function Get-GroffShortClusterCompletion {
     @($results.ToArray())
 }
 
-function Get-GroffTerminalCompletions {
-    param([string]$CurrentWord)
-
-    $completionText = if ([string]::IsNullOrEmpty($CurrentWord)) { ' ' } else { $CurrentWord }
-    @(
-        New-GroffCompletionResult -CompletionText $completionText -ResultType 'ParameterValue' -ToolTip 'No further arguments are valid after help.'
-    )
-}
-
 function Complete-Groff {
     param(
         [string]$wordToComplete,
@@ -963,8 +1041,10 @@ function Complete-Groff {
     $state = New-GroffParseState
     Update-GroffParseState -State $state -Tokens $tokensBeforeCurrent
 
+    # No argument is valid after help. An explicit $null is a handled no-result, so PowerShell's
+    # file completion does not run in its place.
     if ($state.HelpRequested) {
-        return @(Get-GroffTerminalCompletions -CurrentWord $currentWord)
+        return $null
     }
 
     if ($state.PendingSeparateOption) {

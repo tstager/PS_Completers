@@ -12,7 +12,7 @@ function Get-DateCompletionOptions {
     $fallbackOptions = @('-d', '--date', '-f', '--file', '-I', '--iso-8601', '-R', '--rfc-email', '--rfc-3339', '--debug', '-r', '--reference', '-s', '--set', '-u', '--universal', '--utc', '--resolution', '-h', '--help', '-V', '--version')
     $commandCandidates = @('date.exe', 'date')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -96,17 +96,22 @@ function New-DateCompletionResult {
 }
 
 function ConvertFrom-DateTypedWord {
-    # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
-    # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes.
+    # The value of a typed word. A word opened with a quote (ASCII or typographic) or holding a
+    # backtick is read by the PowerShell tokenizer, which drops the quotes and undoes the
+    # escapes, so `\\host\share reads as the UNC path PowerShell passes on.
     param([string]$Value)
 
-    if ($Value -notmatch '^[''"\u2018-\u201E]') {
+    if ($Value -notmatch '^[''"\u2018-\u201E]|`') {
         return $Value
     }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens[0] -isnot [System.Management.Automation.Language.StringToken]) {
+        return $Value
+    }
+
     $tokens[0].Value
 }
 
@@ -156,10 +161,68 @@ function Get-DateCurrentToken {
     ''
 }
 
+function Get-DateCurrentTokenTail {
+    # The part of the word under the cursor that lies right of it. PowerShell replaces the whole
+    # word with a completion, so an echo that leaves the line unchanged ends with this text.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-DateLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    # Two leading separators make a UNC path on Windows only; elsewhere //usr is the path /usr.
+    if ($IsWindows -and $Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or ($IsWindows -and $resolved -match '^[\\/]{2}')) {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-DatePathCompletions {
+    # $Tail is the part of the word right of the cursor, kept in the echo of a nonlocal word.
     param(
         [string]$InputPath,
-        [bool]$WholeWord = $true
+        [bool]$WholeWord = $true,
+        [string]$Tail = ''
     )
 
     $cleanInput = ConvertFrom-DateTypedWord -Value $InputPath
@@ -183,6 +246,18 @@ function Get-DatePathCompletions {
     }
 
     $parent = if ($dirText) { $dirText } else { '.' }
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-DateLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        # PowerShell replaces the whole word, so the echo keeps the text right of the cursor.
+        $echo = $InputPath + $Tail
+        return New-DateCompletionResult -CompletionText $echo -ListItemText $echo -ResultType 'ParameterValue' -ToolTip $echo
+    }
+
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
     }
@@ -235,8 +310,10 @@ function Get-DateOptionValueTable {
         @{ Text = 'seconds'; Tip = 'Date and time to seconds.' }
         @{ Text = 'ns'; Tip = 'Date and time to nanoseconds.' }
     )
+    # A bare <string> reparses as a redirection, so it is only the menu label (Text) of an
+    # editable example (Insert).
     $setValues = @(
-        @{ Text = '<string>'; Tip = 'Time to set.' }
+        @{ Text = '<string>'; Insert = "'12:00'"; Tip = "Time to set; inserts the example '12:00'." }
     )
 
     $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
@@ -250,10 +327,50 @@ function Get-DateOptionValueTable {
     $table
 }
 
+function Get-DateCommandState {
+    # Settled state from the elements strictly left of the active word: the predecessor,
+    # and whether a '--' that is not a pending option's value has ended the options.
+    # Each element is read by the value date receives: a constant string (either quote
+    # style, backtick escapes) is decoded; anything that would need evaluating keeps its source text.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    $table = Get-DateOptionValueTable
+    $previous = $null
+    $pendingValue = $false
+    $endOfOptions = $false
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        if ($element.Extent.EndOffset -ge $CursorPosition) {
+            break
+        }
+
+        $text = if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
+        $previous = $text
+        if ($pendingValue) {
+            $pendingValue = $false
+        } elseif (-not $endOfOptions) {
+            if ($text -eq '--') {
+                $endOfOptions = $true
+            } else {
+                # -I / --iso-8601 take only an attached value, so they never own the next word.
+                $pendingValue = $table.ContainsKey($text) -and $text -cne '-I' -and $text -cne '--iso-8601'
+            }
+        }
+    }
+
+    [pscustomobject]@{
+        Previous     = $previous
+        EndOfOptions = $endOfOptions
+    }
+}
+
 function Get-DateOptionValueCompletions {
     param(
-        [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
+        [AllowNull()][string]$Previous,
+        [string]$CurrentWord,
+        [string]$Tail
     )
 
     # -I / --iso-8601 declare an OPTIONAL argument ('-I[FMT], --iso-8601[=FMT]').
@@ -265,7 +382,8 @@ function Get-DateOptionValueCompletions {
     $option = $null
     $prefix = $CurrentWord
     $attached = ''
-    if ($CurrentWord -match '^(?<option>--?[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
+    # '=' separates an attached value only for long options; in '-I=s' it is part of the value.
+    if ($CurrentWord -match '^(?<option>--[A-Za-z0-9][A-Za-z0-9-]*)=(?<value>.*)$') {
         $option = $Matches['option']
         $prefix = $Matches['value']
         $attached = $option + '='
@@ -278,15 +396,7 @@ function Get-DateOptionValueCompletions {
         $prefix = ''
         $attached = $CurrentWord + '='
     } elseif (-not $CurrentWord.StartsWith('-')) {
-        $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        if ([string]::IsNullOrEmpty($CurrentWord)) {
-            if ($elements.Count -gt 1) {
-                $option = $elements[-1]
-            }
-        } elseif ($elements.Count -gt 2 -and $elements[-1] -eq $CurrentWord) {
-            $option = $elements[-2]
-        }
-
+        $option = $Previous
         if ($attachedOnly -contains $option) {
             return @()
         }
@@ -300,7 +410,7 @@ function Get-DateOptionValueCompletions {
     $spec = $table[$option]
     if ($spec -is [string] -and $spec -eq 'path') {
         return @(
-            foreach ($result in Get-DatePathCompletions -InputPath $prefix -WholeWord (-not $attached)) {
+            foreach ($result in Get-DatePathCompletions -InputPath $prefix -WholeWord (-not $attached) -Tail $Tail) {
                 New-DateCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip
             }
         )
@@ -310,7 +420,8 @@ function Get-DateOptionValueCompletions {
     @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-DateCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                $insert = if ($entry.ContainsKey('Insert')) { $entry.Insert } else { $entry.Text }
+                New-DateCompletionResult -CompletionText ($attached + $insert) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
@@ -402,7 +513,7 @@ function Get-DateFormatSpecifierTable {
   %z    +hhmm numeric time zone
   %:z   +hh:mm numeric time zone
   %::z  +hh:mm:ss numeric time zone
-  %:::z numeric time zone with : to necessary precision
+  %:::z  numeric time zone with : to necessary precision
   %Z    alphabetic time zone abbreviation
 '@)
     }
@@ -472,10 +583,14 @@ function Complete-Date {
     } else {
         Get-DateCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
     }
+    $tail = Get-DateCurrentTokenTail -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $optionValues = @(Get-DateOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
-    if ($optionValues.Count -gt 0) {
-        return $optionValues
+    $state = Get-DateCommandState -CommandAst $commandAst -CursorPosition $cursorPosition
+    if (-not $state.EndOfOptions) {
+        $optionValues = @(Get-DateOptionValueCompletions -Previous $state.Previous -CurrentWord $currentWord -Tail $tail)
+        if ($optionValues.Count -gt 0) {
+            return $optionValues
+        }
     }
 
     if ([string]::IsNullOrEmpty($currentWord)) {
@@ -486,7 +601,7 @@ function Complete-Date {
         return @(Expand-DateFormatToken -CurrentWord $currentWord)
     }
 
-    if ($currentWord.StartsWith('-')) {
+    if (-not $state.EndOfOptions -and $currentWord.StartsWith('-')) {
         return @(
             foreach ($option in Get-DateCompletionOptions) {
                 if ($option.StartsWith($currentWord, [System.StringComparison]::Ordinal)) {
@@ -496,7 +611,7 @@ function Complete-Date {
         )
     }
 
-    Get-DatePathCompletions -InputPath $currentWord
+    Get-DatePathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'date', 'date.exe' -ScriptBlock {

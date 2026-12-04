@@ -309,6 +309,38 @@ function Get-MarkItDownExpectedValueSpec {
     $null
 }
 
+function Resolve-MarkItDownLocalPath {
+    # The provider path of a typed folder, resolved against the current location without
+    # touching it, or $null when it is nonlocal: UNC in either spelling, a provider-qualified
+    # share (FileSystem::\\host\share), a drive whose root is a share, a network drive
+    # letter and non-filesystem providers (HKLM:, Env:, Function:).
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $null
+    }
+
+    try {
+        $provider = $null
+        $drive = $null
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        return $null
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $null
+    }
+
+    # The path root, not a drive letter, names the volume, so a Linux or macOS path qualifies too.
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root) -or [System.IO.DriveInfo]::new($root).DriveType -eq [System.IO.DriveType]::Network) {
+        return $null
+    }
+
+    $resolved
+}
+
 function Get-MarkItDownPathCompletions {
     param(
         [string]$InputPath,
@@ -340,7 +372,21 @@ function Get-MarkItDownPathCompletions {
     # materialized: directories first, then files markitdown can convert,
     # then everything else, capped at 200 entries in total.
     $limit = 200
-    $basePath = if (-not $parent) { $PWD.ProviderPath } elseif ([System.IO.Path]::IsPathRooted($parent)) { $parent } else { Join-Path -Path $PWD.ProviderPath -ChildPath $parent }
+    # The typed folder is classified as typed: Split-Path turns a bare '//host' into '\', and
+    # joining a provider-qualified word onto the current directory would hide its provider.
+    # A word with a drive or provider qualifier but no folder part ('Env:') names its drive.
+    $probe = if ($parent) { $parent } elseif ($typedValue -match '^[^\\/]*:') { $typedValue } else { '.' }
+    $basePath = if ($typedValue -match '^[\\/]{2}') { $null } else { Resolve-MarkItDownLocalPath -Path $probe }
+    if ([string]::IsNullOrEmpty($basePath)) {
+        # A nonlocal parent is never tested or listed; the typed word is echoed so
+        # PowerShell's own filename completion does not retry it.
+        if (-not [string]::IsNullOrEmpty($InputPath)) {
+            New-MarkItDownCompletionResult -CompletionText $InputPath -ToolTip 'Only local paths are completed.'
+        }
+
+        return
+    }
+
     try {
         $directory = [System.IO.DirectoryInfo]::new($basePath)
         if (-not $directory.Exists) {
@@ -441,6 +487,25 @@ function Get-MarkItDownValueCompletions {
     # Match on the unquoted value; a quote the user typed is kept below.
     $typed = ConvertFrom-MarkItDownTypedWord -Text $CurrentWord
     $pattern = [System.Management.Automation.WildcardPattern]::Escape($typed.Value) + '*'
+
+    # The endpoint and analyzer hints hold <metasyntax>: the menu shows it as written and
+    # accepting it inserts one quoted literal to edit, never redirection syntax.
+    if ([string]$Spec.ValueKind -in @('Endpoint', 'Analyzer')) {
+        if ($Spec.ValueKind -eq 'Endpoint') {
+            $hints = @(@('https://<resource>.cognitiveservices.azure.com/') | Where-Object { $_ -like $pattern })
+            $toolTip = 'Azure endpoint URL.'
+        } else {
+            $hints = if ([string]::IsNullOrWhiteSpace($typed.Value)) { @('<analyzer-id>') } else { @() }
+            $toolTip = 'Content Understanding analyzer ID.'
+        }
+
+        return @(
+            foreach ($hint in @($hints)) {
+                New-MarkItDownCompletionResult -CompletionText (ConvertTo-MarkItDownArgument -Value $hint -Quote ([string]$typed.Quote)) -ListItemText $hint -ToolTip $toolTip
+            }
+        )
+    }
+
     $results = @(
         switch ([string]$Spec.ValueKind) {
             'Extension' {
@@ -454,15 +519,6 @@ function Get-MarkItDownValueCompletions {
             'Charset' {
                 Get-MarkItDownCharsetSuggestions | Where-Object { $_ -like $pattern } |
                     ForEach-Object { New-MarkItDownCompletionResult -CompletionText $_ -ToolTip 'Input charset hint.' }
-            }
-            'Endpoint' {
-                @('https://<resource>.cognitiveservices.azure.com/') | Where-Object { $_ -like $pattern } |
-                    ForEach-Object { New-MarkItDownCompletionResult -CompletionText $_ -ToolTip 'Azure endpoint URL.' }
-            }
-            'Analyzer' {
-                if ([string]::IsNullOrWhiteSpace($typed.Value)) {
-                    New-MarkItDownCompletionResult -CompletionText '<analyzer-id>' -ToolTip 'Content Understanding analyzer ID.'
-                }
             }
             'FileTypes' {
                 Complete-MarkItDownCommaList -Candidates (Get-MarkItDownCuFileTypeTable) -CurrentWord $typed.Value -ToolTip 'File type routed to Content Understanding.'
@@ -499,10 +555,15 @@ function Complete-MarkItDownInput {
 
     # A URI operand (http:, https:, file:, data:) is never a local listing.
     if ($typedValue -match '^[A-Za-z][A-Za-z0-9+.-]*:(//|$)' -and $typedValue -notmatch '^[A-Za-z]:[\\/]?$') {
-        foreach ($scheme in Get-MarkItDownUriSchemeTable) {
-            if ($scheme -like ([System.Management.Automation.WildcardPattern]::Escape($typedValue) + '*')) {
-                New-MarkItDownCompletionResult -CompletionText $scheme -ToolTip 'Convert a remote or data URI.'
-            }
+        $schemes = @(Get-MarkItDownUriSchemeTable | Where-Object { $_ -like ([System.Management.Automation.WildcardPattern]::Escape($typedValue) + '*') })
+        foreach ($scheme in $schemes) {
+            New-MarkItDownCompletionResult -CompletionText $scheme -ToolTip 'Convert a remote or data URI.'
+        }
+
+        # Any other 'name:' is a provider drive (Env:, HKLM:) or a host; it is echoed so
+        # PowerShell's filename completion does not list it.
+        if ($schemes.Count -eq 0) {
+            New-MarkItDownCompletionResult -CompletionText $CurrentWord -ToolTip 'Only local paths are completed.'
         }
 
         return
@@ -519,7 +580,8 @@ function Complete-MarkItDownInput {
     }
 
     if ([string]::IsNullOrWhiteSpace($typedValue)) {
-        New-MarkItDownCompletionResult -CompletionText '<filename>' -ToolTip 'Input file to convert. Omit to read from stdin.'
+        # Bare <filename> would be input/output redirection; it is inserted as a quoted literal.
+        New-MarkItDownCompletionResult -CompletionText "'<filename>'" -ListItemText '<filename>' -ToolTip 'Input file to convert. Omit to read from stdin.'
     }
 }
 
@@ -583,6 +645,47 @@ function Get-MarkItDownWordCompletion {
         [string[]]$TokensBeforeCurrent
     )
 
+    # A settled '--' that is not an option's value ends option parsing: every later word is
+    # the input file, so no option or option value is offered after it.
+    $positionals = @()
+    $terminated = $false
+    $optionMap = Get-MarkItDownOptionMap
+    $skipNext = $false
+    foreach ($token in $TokensBeforeCurrent) {
+        if ($skipNext) {
+            $skipNext = $false
+            continue
+        }
+
+        if (-not $terminated) {
+            if ($token -ceq '--') {
+                $terminated = $true
+                continue
+            }
+
+            if ($optionMap.ContainsKey($token)) {
+                if ($optionMap[$token].ValueKind) {
+                    $skipNext = $true
+                }
+                continue
+            }
+
+            if (Split-MarkItDownAttachedOption -Token $token) {
+                continue
+            }
+        }
+
+        $positionals += $token
+    }
+
+    if ($terminated) {
+        if ($positionals.Count -eq 0) {
+            return @(Complete-MarkItDownInput -CurrentWord $CurrentWord)
+        }
+
+        return @()
+    }
+
     $expectedValue = Get-MarkItDownExpectedValueSpec -TokensBeforeCurrent $TokensBeforeCurrent
     if ($expectedValue) {
         return @(Get-MarkItDownValueCompletions -Spec $expectedValue -CurrentWord $CurrentWord)
@@ -600,29 +703,6 @@ function Get-MarkItDownWordCompletion {
 
     if (-not [string]::IsNullOrEmpty($CurrentWord) -and $CurrentWord.StartsWith('-')) {
         return @(Get-MarkItDownOptionCompletions -CurrentWord $CurrentWord)
-    }
-
-    $positionals = @()
-    $optionMap = Get-MarkItDownOptionMap
-    $skipNext = $false
-    foreach ($token in $TokensBeforeCurrent) {
-        if ($skipNext) {
-            $skipNext = $false
-            continue
-        }
-
-        if ($optionMap.ContainsKey($token)) {
-            if ($optionMap[$token].ValueKind) {
-                $skipNext = $true
-            }
-            continue
-        }
-
-        if (Split-MarkItDownAttachedOption -Token $token) {
-            continue
-        }
-
-        $positionals += $token
     }
 
     if ($positionals.Count -eq 0) {
@@ -672,6 +752,14 @@ function Complete-MarkItDown {
 
     $tokensBeforeCurrent = @(Get-MarkItDownArgumentTokens -CommandAst $CommandAst -CursorPosition $CursorPosition)
     $results = @(Get-MarkItDownWordCompletion -CurrentWord $currentWord -TokensBeforeCurrent $tokensBeforeCurrent)
+
+    # A typed UNC word that no slot answered gets a handled no-result, so PowerShell's
+    # filename fallback does not retry the host.
+    $typedValue = (ConvertFrom-MarkItDownTypedWord -Text $currentWord).Value
+    if ($results.Count -eq 0 -and -not [string]::IsNullOrEmpty($typedValue) -and [System.IO.Path]::GetPathRoot($typedValue) -match '^[\\/]{2}') {
+        return $null
+    }
+
     if (-not $segmentPrefix) {
         return $results
     }
