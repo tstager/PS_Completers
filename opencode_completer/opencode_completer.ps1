@@ -943,6 +943,11 @@ function New-OpencodeCompletionResult {
 
     if ([string]::IsNullOrWhiteSpace($ListItemText)) { $ListItemText = $CompletionText }
     if ([string]::IsNullOrWhiteSpace($ToolTip)) { $ToolTip = $CompletionText }
+    # A '<name>' placeholder is menu text only: '<' is a redirection, so it inserts an empty
+    # quoted value to fill in, or just the option prefix typed before it.
+    if ($CompletionText -match '^(?<lead>[^<>]*)<[^<>]+>$') {
+        $CompletionText = if ($Matches.lead) { $Matches.lead } else { "''" }
+    }
     [System.Management.Automation.CompletionResult]::new($CompletionText, $ListItemText, $ResultType, $ToolTip)
 }
 
