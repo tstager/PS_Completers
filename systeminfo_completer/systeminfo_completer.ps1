@@ -260,18 +260,6 @@ function Get-SysteminfoSwitchCompletions {
     @($results.ToArray())
 }
 
-function Get-SysteminfoTerminalCompletions {
-    param([string]$CurrentWord)
-
-    $completionText = if ([string]::IsNullOrEmpty($CurrentWord)) { ' ' } else { $CurrentWord }
-    @(
-        New-SysteminfoCompletionResult `
-            -CompletionText $completionText `
-            -ResultType 'ParameterValue' `
-            -ToolTip 'No further arguments are valid after /?.'
-    )
-}
-
 function Complete-Systeminfo {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'wordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; wordToComplete spans past the cursor and unescapes quotes.')]
     param(
@@ -305,8 +293,10 @@ function Complete-Systeminfo {
     $state = Get-SysteminfoCommandState -TokensBeforeCurrent $tokensBeforeCurrent.ToArray()
     $usedSwitchLookup = $state.UsedSwitchLookup
 
+    # Help ends the command line: systeminfo prints usage and ignores the rest. $null is a handled
+    # answer with no completions, so PowerShell's file fallback does not run either.
     if ($usedSwitchLookup.ContainsKey('/?')) {
-        return @(Get-SysteminfoTerminalCompletions -CurrentWord $currentWord)
+        return $null
     }
 
     if ($state.ValueContext -eq '/p' -and

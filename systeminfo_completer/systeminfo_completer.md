@@ -57,7 +57,7 @@ Behavior highlights:
 - `/U` is only suggested once `/S` is present, and `/P` only once `/U` is present, because runtime rejects them otherwise (`/U can be specified only when /S is specified.`, `/P can be specified only when /U is specified.`); within that dependency the order is free, because runtime checks presence rather than position
 - `/NH` is not suggested after `/FO LIST`
 - singleton switches are suppressed once already used
-- once `/?` is already present, the completer suppresses further filesystem fallback by returning a terminal no-more-arguments completion
+- once `/?` is already present, the completer returns `$null`, a handled answer with no completions, so filesystem fallback does not run either
 
 ### `/S` value completion
 For `/S`, the completer offers:
