@@ -120,7 +120,8 @@ A per-subcommand value-slot table (`Get-SchtasksValueOptionTable`) decides how e
 - `/I` as `<idle-minutes>` under `/Create` and as a bare switch under `/Run`
 - `/MO` modifiers parsed from the `Modifiers:` block of the `/Create` help and selected by the `/SC` value already on the line (`<1-1439>` for MINUTE, `FIRST`..`LASTDAY` for MONTHLY, the union when `/SC` has not been typed, `<no-modifier>` for ONCE/ONSTART/ONLOGON/ONIDLE)
 - the static enumerated value sets below
-- placeholders for the free-form slots (`<system>`, `<domain\user>`, `<password>`, `<HH:mm>`, `<mm/dd/yyyy>`, `<minutes>`, `<mmmm:ss>`, `<channel-name>`)
+- menu-label placeholders for the free-form slots (`<system>`, `<domain\user>`, `<HH:mm>`, `<mm/dd/yyyy>`, `<minutes>`, `<mmmm:ss>`, `<channel-name>`): `<` is a PowerShell redirection, so an empty slot inserts an empty quoted value (`''`) to fill in, and a typed value is kept
+- nothing for the `/P` and `/RP` password slots: typed or empty they return `$null`, a handled answer with no completions, so the secret is never echoed and file completion does not run
 
 `/P`, `/RP` and `/Query /XML` take optional values, so a `/`-prefixed word in their slot completes the next option instead.
 

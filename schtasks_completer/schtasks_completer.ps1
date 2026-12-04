@@ -94,9 +94,9 @@ function Get-SchtasksValueOptionTable {
         '*'      = @{
             '/s'     = @{ Kind = 'Placeholder'; Placeholder = '<system>'; ToolTip = 'Remote system to connect to.' }
             '/u'     = @{ Kind = 'Placeholder'; Placeholder = '<domain\user>'; ToolTip = 'User context under which schtasks.exe executes.' }
-            '/p'     = @{ Kind = 'Placeholder'; Placeholder = '<password>'; ToolTip = 'Password for the /U user; prompts if omitted.'; Optional = $true }
+            '/p'     = @{ Kind = 'Password'; Placeholder = '<password>'; ToolTip = 'Password for the /U user; prompts if omitted.'; Optional = $true }
             '/ru'    = @{ Kind = 'Hint'; ToolTip = 'Run-as user account.' }
-            '/rp'    = @{ Kind = 'Placeholder'; Placeholder = '<password>'; ToolTip = 'Password for the run-as user.'; Optional = $true }
+            '/rp'    = @{ Kind = 'Password'; Placeholder = '<password>'; ToolTip = 'Password for the run-as user.'; Optional = $true }
             '/tn'    = @{ Kind = 'TaskName'; Placeholder = '<path\taskname>'; ToolTip = 'Task path\name.' }
             '/tr'    = @{ Kind = 'Path'; Extensions = @(); ToolTip = 'Path and file name of the program to run.' }
             '/st'    = @{ Kind = 'Placeholder'; Placeholder = '<HH:mm>'; ToolTip = 'Start time in 24-hour HH:mm format.' }
@@ -542,7 +542,7 @@ function Get-SchtasksValueSlotCompletionList {
             }
 
             if ([string]::IsNullOrWhiteSpace($word)) {
-                return @(New-SchtasksCompletionResult -CompletionText $Slot.Placeholder -ResultType 'ParameterValue' -ToolTip $Slot.ToolTip)
+                return @(New-SchtasksCompletionResult -CompletionText "''" -ListItemText $Slot.Placeholder -ResultType 'ParameterValue' -ToolTip $Slot.ToolTip)
             }
 
             return @()
@@ -594,8 +594,18 @@ function Get-SchtasksValueSlotCompletionList {
                 ForEach-Object { New-SchtasksCompletionResult -CompletionText $_.Value -ResultType 'ParameterValue' -ToolTip $_.ToolTip })
         }
         'Placeholder' {
-            $text = if ([string]::IsNullOrWhiteSpace($word)) { $Slot.Placeholder } else { $word }
-            return @(New-SchtasksCompletionResult -CompletionText $text -ResultType 'ParameterValue' -ToolTip $Slot.ToolTip)
+            # A '<name>' placeholder is menu text only: '<' is a redirection, so an empty quoted
+            # value is inserted for the user to fill in.
+            if ([string]::IsNullOrWhiteSpace($word)) {
+                return @(New-SchtasksCompletionResult -CompletionText "''" -ListItemText $Slot.Placeholder -ResultType 'ParameterValue' -ToolTip $Slot.ToolTip)
+            }
+
+            return @(New-SchtasksCompletionResult -CompletionText $word -ResultType 'ParameterValue' -ToolTip $Slot.ToolTip)
+        }
+        'Password' {
+            # A password slot, typed or empty, is a handled no-result: nothing echoes the
+            # secret and filename fallback cannot run.
+            return $null
         }
     }
 
