@@ -127,7 +127,7 @@ The completer tracks grep's main positional modes:
 - a settled `--` (outside a pending value) ends option parsing: later words get only pattern or file completion, never switches or `--option=value` forms, and a dash-leading file is completed as `.\-name` so PowerShell passes it as one argument. That applies to a bare `-`, a quoted word and a `./` or `.\` prefix. PowerShell itself never calls a native completer for a bare `-` plus letters after `--` (`grep -- x -d<TAB>`), so that word gets no completion.
 - the position right after any flag — including `-V` / `--version` and `--help` — is grammatically the pattern slot, so it offers the `<pattern>` placeholder like every other pre-operand position (note: `-h` is `--no-filename`, not help)
 
-PowerShell native completers cannot return "nothing": an empty result array makes PowerShell fall back to its default filename completion, dumping every entry in the current directory. Returning the standard `<pattern>` placeholder there is therefore both more useful and quieter than trying to suppress output, so the completer does not special-case `--version` / `--help` / `-V` into an empty result.
+An empty result array makes PowerShell fall back to its default filename completion, dumping every entry in the current directory, so the pattern slot offers the `<pattern>` menu label instead. `<` is a PowerShell redirection, so accepting it inserts an empty quoted value (`''`) to fill in, or keeps an inline `--regexp=` prefix.
 
 ### Placeholder-only slots
 

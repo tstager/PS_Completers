@@ -23,6 +23,11 @@ function New-GrepCompletionResult {
         $ToolTip = $CompletionText
     }
 
+    # A '<name>' placeholder is menu text only: '<' is a redirection, so it inserts an empty
+    # quoted value to fill in, or just the option prefix typed before it.
+    if ($CompletionText -match '^(?<lead>[^<>]*)<[^<>]+>$') {
+        $CompletionText = if ($Matches.lead) { $Matches.lead } else { "''" }
+    }
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
         $ListItemText,
@@ -72,7 +77,7 @@ function Resolve-GrepCommandName {
         return $catalog.CommandName
     }
 
-    $command = Get-Command -Name grep.exe, grep -ErrorAction Ignore | Select-Object -First 1
+    $command = Get-Command -Name grep.exe, grep -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($command) {
         $catalog.CommandName = if ($command.Source) { $command.Source } else { $command.Name }
     }
