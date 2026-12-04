@@ -72,6 +72,8 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - After `-c`/`--check` (or a cluster containing `c`) the operand is a checksum manifest, so files named `SHA512SUMS`, `*.sha512`, `*.sum`, `*.txt` and similar are listed first with a manifest tooltip.
 - A single-dash word made only of known short flags (`-cw`) is treated as a getopt cluster and completed by appending each remaining short flag (`-cwz`, `-cwh`, ...).
 - The current word is cut from the command element at the cursor (the parser keeps an unterminated quoted word as one element), so completion works when the command is not the first statement on the line.
+- Only a local file system directory is enumerated. A word whose value starts with two slashes in any mix is a UNC path, a bare host included (`\\server`, `//server`, `\\server\share`, `/\server\share`, or the backtick-escaped `` `/`/server ``), and is recognised before the word is split; it, a mapped network drive and another provider are never tested or enumerated. The whole word under the cursor (also with the cursor inside it) is offered back unchanged, so neither the completer nor PowerShell's own file completion reaches the share. A bare word's backtick escapes are undone the same way before the path is matched, so ``.`\al`` completes the same names as `.\al`.
+- Help is read only from a resolved `sha512sum` application, never from a function, alias or script of the same name.
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Representative validation scenarios
