@@ -30,13 +30,11 @@ function Get-CodexCompletionExecutablePath {
     $script:CodexCompletionExecutablePathProbed = $true
     $script:CodexCompletionExecutablePath = $null
 
-    foreach ($candidate in @(
-            @{ Name = 'codex.cmd'; CommandType = 'Application' }
-            @{ Name = 'codex'; CommandType = 'Application' }
-            @{ Name = 'codex.ps1'; CommandType = 'ExternalScript' }
-        )) {
+    # Only an Application launcher is ever started on Tab; a codex.ps1 launcher, function or alias
+    # is not, so without one the completer keeps to its static and file-backed values.
+    foreach ($candidate in @('codex.cmd', 'codex')) {
         # A launcher name that is not installed is an expected miss; SilentlyContinue would still record it in $Error.
-        $command = Get-Command -Name $candidate.Name -CommandType $candidate.CommandType -ErrorAction Ignore |
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore |
             Select-Object -First 1
 
         if ($null -eq $command) {
@@ -72,15 +70,7 @@ function Invoke-CodexLauncherCapture {
     $bytes = [byte[]]::new($MaximumBytes)
     $buffer = [System.IO.MemoryStream]::new($bytes, $true)
     try {
-        if ($LauncherPath.EndsWith('.ps1', [System.StringComparison]::OrdinalIgnoreCase)) {
-            $info = [System.Diagnostics.ProcessStartInfo]::new([System.Environment]::ProcessPath)
-            foreach ($argument in @('-NoProfile', '-NonInteractive', '-File', $LauncherPath)) {
-                [void]$info.ArgumentList.Add($argument)
-            }
-        } else {
-            $info = [System.Diagnostics.ProcessStartInfo]::new($LauncherPath)
-        }
-
+        $info = [System.Diagnostics.ProcessStartInfo]::new($LauncherPath)
         foreach ($argument in $ArgumentList) {
             [void]$info.ArgumentList.Add($argument)
         }
@@ -396,6 +386,44 @@ function Get-CodexFeatureValue {
     $values
 }
 
+function Test-CodexLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+        if ($provider.Name -ne 'FileSystem') {
+            return $false
+        }
+
+        # A drive-less rooted path ('FileSystem::\dir') names the current location's root.
+        $fullPath = [System.IO.Path]::GetFullPath($resolved, $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath)
+        $root = [System.IO.Path]::GetPathRoot($fullPath)
+        if ($fullPath -match '^[\\/]{2}' -or [string]::IsNullOrEmpty($root)) {
+            return $false
+        }
+
+        [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+    } catch {
+        # An unknown drive, provider or root is an expected miss while completing, not a fault
+        # to leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        $false
+    }
+}
+
 function ConvertTo-CodexQuotedValue {
     param(
         [string]$Value,
@@ -575,6 +603,18 @@ function Get-CodexValueCompletion {
         }
 
         if ($directoryOptions.Contains($optionName)) {
+            # Only a local file system directory is enumerated. Anything else echoes the typed
+            # word, so PowerShell's own file completion does not retry the same location.
+            $pathText = $valueWord.Trim([char[]]@([char]34, [char]39))
+            $parent = $pathText.Substring(0, $pathText.LastIndexOfAny([char[]]'\/') + 1)
+            if (-not (Test-CodexLocalDirectory -Path $(if ($parent) { $parent } else { '.' }))) {
+                if (-not $valueWord) {
+                    return @()
+                }
+
+                return @([System.Management.Automation.CompletionResult]::new($valuePrefix + $valueWord, $valueWord, 'ParameterValue', $valueWord))
+            }
+
             return @(foreach ($item in [System.Management.Automation.CompletionCompleters]::CompleteFilename($valueWord)) {
                 if ($item.ResultType -ne [System.Management.Automation.CompletionResultType]::ProviderContainer) {
                     continue
@@ -648,8 +688,34 @@ function Invoke-CodexCompletion {
     & $completionInvoker $WordToComplete $CommandAst $CursorPosition
 }
 
+function Get-CodexUncEchoResult {
+    # PowerShell's own file completion runs on any word no slot answers, and on a UNC word it
+    # would contact the host. Such a word (bare, quoted, provider-qualified or after '--opt=') is
+    # echoed exactly as typed instead.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            if ($extent.Text -match '^(?:--?[^=]+=)?[''"\u2018-\u201E]?(?:(?:Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+                [System.Management.Automation.CompletionResult]::new($extent.Text, $extent.Text, 'ProviderItem', $extent.Text)
+            }
+
+            return
+        }
+    }
+}
+
 Register-ArgumentCompleter -Native -CommandName @('codex', 'codex.cmd', 'codex.ps1') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
-    Invoke-CodexCompletion -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition
+    $results = @(Invoke-CodexCompletion -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition)
+    if ($results.Count -gt 0) {
+        return $results
+    }
+
+    Get-CodexUncEchoResult -CommandAst $commandAst -CursorPosition $cursorPosition
 }
