@@ -94,6 +94,12 @@ Free-form slots intentionally use placeholders to suppress noisy filesystem fall
 - `scoop bucket add <name> `
 - `scoop shim add myshim target.exe -- `
 
+A placeholder is menu text: accepting one inserts it single-quoted (`'<app-or-manifest>'`), one literal argument to replace, never redirection syntax.
+
+Path completion enumerates local directories only. A UNC path in either slash spelling (`\\host\share`, `//host/share`, the bare host `//host` included) or a path on a network drive is echoed unchanged and never looked up; a `//` word is a path, not a `/?` switch prefix. A UNC word in a slot with no completion of its own (an operand past the last positional) is echoed too, so PowerShell's own file completion never looks the host up.
+
+The secret config values `gh_token` and `virustotal_api_key` complete to nothing at all: a typed value is never echoed into the menu, and PowerShell's file completion does not run in its place.
+
 ## Usage examples
 
 ```powershell
@@ -119,7 +125,7 @@ scoop shim add myshim .\
 
 - The completer does not call `scoop search` during completion, so remote or very broad app discovery is not attempted on every keypress.
 - The full set of local bucket manifest names is only offered after the user has started typing a prefix, to avoid dumping a very large list on empty input; on an empty word `install` and `download` offer the `<app-or-manifest>` placeholder plus the first 200 local manifest names (not the installed apps, which `scoop install` skips as already installed).
-- `app@version` completes the versions found under `<root>\apps\<app>\` (excluding `current`) plus the manifest's `version`; `bucket/app` scopes the manifest scan to that bucket.
+- `app@version` completes the versions found under `<root>\apps\<app>\` (excluding `current`) plus the manifest's `version`; with none found it offers the `app@<version>` placeholder, inserted as one quoted literal (`'app@<version>'`). `bucket/app` scopes the manifest scan to that bucket.
 - `--option=value` is deliberately not completed because scoop's `getopt` rejects that form (`Option --arch=64bit not recognized`); only the space-separated `--arch <value>` form is offered.
 - Every subcommand offers `-h`/`--help`/`/?`, and the root offers `-v`/`--version` too, mirroring `bin\scoop.ps1`'s dispatch.
 - `download` exposes exactly its own getopt surface (`-f`/`--force`, `-s`, `-u`, `-a`), `depends` takes `-a`/`--arch` and `reset` takes `-a`/`--all`.

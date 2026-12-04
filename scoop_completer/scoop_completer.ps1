@@ -805,6 +805,44 @@ function Get-ScoopCommandState {
     }
 }
 
+function Test-ScoopLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+        if ($provider.Name -ne 'FileSystem') {
+            return $false
+        }
+
+        # A drive-less rooted path ('FileSystem::\dir') names the current location's root.
+        $fullPath = [System.IO.Path]::GetFullPath($resolved, $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath)
+        $root = [System.IO.Path]::GetPathRoot($fullPath)
+        if ($fullPath -match '^[\\/]{2}' -or [string]::IsNullOrEmpty($root)) {
+            return $false
+        }
+
+        [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+    } catch {
+        # An unknown drive, provider or root is an expected miss while completing, not a fault
+        # to leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        $false
+    }
+}
+
 function Get-ScoopPathCompletions {
     param(
         [string]$InputPath,
@@ -836,6 +874,18 @@ function Get-ScoopPathCompletions {
             $parent = '.'
         }
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location. The typed word is tested
+    # too: Split-Path turns the parent of '//host' into '\'.
+    $typedLocation = if ([string]::IsNullOrWhiteSpace($cleanInput)) { '.' } else { $cleanInput }
+    if (-not (Test-ScoopLocalDirectory -Path $typedLocation) -or -not (Test-ScoopLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return New-ScoopCompletionResult -CompletionText ($Prefix + $InputPath) -ToolTip $InputPath -ListItemText $InputPath
     }
 
     $items = @(Get-ChildItem -LiteralPath $parent -ErrorAction Ignore | Where-Object { $_.Name -like ([System.Management.Automation.WildcardPattern]::Escape($leaf) + '*') })
@@ -870,9 +920,10 @@ function New-ScoopLiteralValueResults {
         [string]$Prefix = ''
     )
 
+    # A placeholder is shown as typed but inserted as one quoted literal, never as syntax.
     if ([string]::IsNullOrWhiteSpace($CurrentValue)) {
         return @(
-            New-ScoopCompletionResult -CompletionText ($Prefix + $Placeholder) -ToolTip $ToolTip -ListItemText $Placeholder
+            New-ScoopCompletionResult -CompletionText ($Prefix + (ConvertTo-ScoopQuotedValue -Value $Placeholder)) -ToolTip $ToolTip -ListItemText $Placeholder
         )
     }
 
@@ -917,7 +968,7 @@ function Get-ScoopStringValueResults {
 
     if ([string]::IsNullOrWhiteSpace($typedValue)) {
         if ($Placeholder) {
-            [void]$results.Add((New-ScoopCompletionResult -CompletionText ($Prefix + $Placeholder) -ToolTip $ToolTip -ListItemText $Placeholder))
+            [void]$results.Add((New-ScoopCompletionResult -CompletionText ($Prefix + (ConvertTo-ScoopQuotedValue -Value $Placeholder)) -ToolTip $ToolTip -ListItemText $Placeholder))
         }
 
         if ($SuggestWhenEmpty) {
@@ -1010,8 +1061,11 @@ function Get-ScoopAppAtVersionResult {
         }
     }
 
+    # With no installed version the placeholder is inserted as one quoted literal, like the
+    # other placeholder rows, never as a bare 'app@<version>' word.
     if ($results.Count -eq 0) {
-        [void]$results.Add((New-ScoopCompletionResult -CompletionText ($Prefix + $base + '@' + '<version>') -ToolTip $ToolTip -ListItemText ($base + '@<version>')))
+        $text = ConvertTo-ScoopQuotedValue -Value ($base + '@<version>') -QuoteChar $quoteChar
+        [void]$results.Add((New-ScoopCompletionResult -CompletionText ($Prefix + $text) -ToolTip $ToolTip -ListItemText ($base + '@<version>')))
     }
 
     @(Get-ScoopDistinctResults -Results @($results.ToArray()))
@@ -1085,6 +1139,12 @@ function Get-ScoopConfigValueResults {
         [string]$ConfigKey,
         [string]$CurrentValue
     )
+
+    # A secret value is never echoed into the menu. An explicit $null is a handled no-result,
+    # so PowerShell's file completion does not run in its place either.
+    if ($ConfigKey -in @('gh_token', 'virustotal_api_key')) {
+        return $null
+    }
 
     $spec = Get-ScoopConfigSpecs | Where-Object { $_.Name -eq $ConfigKey } | Select-Object -First 1
     if (-not $spec) {
@@ -1281,16 +1341,44 @@ function Complete-ScoopNative {
         return Get-ScoopValueResults -ValueKind $state.PendingOption.ValueKind -CurrentValue $state.CurrentToken -State $state
     }
 
-    if (-not $state.AfterDoubleDash -and ($state.CurrentToken.StartsWith('-') -or $state.CurrentToken.StartsWith('/'))) {
+    # '/?' is the only slash switch; a '//host/share' path goes to the operand slot, whose local
+    # guard echoes it, so the engine's file completion never resolves the host.
+    if (-not $state.AfterDoubleDash -and ($state.CurrentToken.StartsWith('-') -or ($state.CurrentToken.StartsWith('/') -and -not $state.CurrentToken.StartsWith('//')))) {
         return Write-ScoopOptionResults -PathKey $state.PathKey -CurrentToken $state.CurrentToken
     }
 
     Write-ScoopOperandResults -State $state
 }
 
+function Get-ScoopUncEchoResult {
+    # PowerShell's own file completion runs on any word no slot answers (an operand past the last
+    # positional), and on a UNC word it would contact the host. Such a word (bare, quoted or
+    # provider-qualified) is echoed exactly as typed instead.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            if ($extent.Text -match '^(?:--?[^=]+=)?[''"\u2018-\u201E]?(?:(?:Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+                New-ScoopCompletionResult -CompletionText $extent.Text -ToolTip $extent.Text -ListItemText $extent.Text
+            }
+
+            return
+        }
+    }
+}
+
 Register-ArgumentCompleter -Native -CommandName @('scoop', 'scoop.ps1', 'scoop.cmd') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
-    Complete-ScoopNative -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition
+    $results = @(Complete-ScoopNative -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition)
+    if ($results.Count -gt 0) {
+        return $results
+    }
+
+    Get-ScoopUncEchoResult -CommandAst $commandAst -CursorPosition $cursorPosition
 }
 
