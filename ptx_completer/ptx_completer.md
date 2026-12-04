@@ -87,7 +87,9 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - Value-bearing options complete their documented values in the separate form (`--opt value`), the attached form (`--opt=value`) and for a partially typed value. Path-valued options use the script's own path completion. See the table below. The option that owns a value slot is the last argument ending before the word being completed, so later arguments do not change it (`ptx --width 80 tail` with the cursor inside `80` still offers widths).
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
-- The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
+- Only a local file system directory is enumerated: a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server`, `//server/share` or `/\server\share`), a mapped network drive or another provider is echoed back as typed, so neither the completer nor PowerShell's own file completion touches it. The echo is the whole word, text right of the cursor included, because PowerShell replaces all of it.
+- A `<placeholder>` value is inserted as a quoted literal to edit (`'<regexp>'`, or in the quote you typed), never as bare `<` redirection; the menu still shows it unquoted.
+- Help is read only from an installed `ptx` application, so a `ptx.ps1` script, function or alias of that name is never run on Tab. The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Option values
 
