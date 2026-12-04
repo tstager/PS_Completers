@@ -12,7 +12,7 @@ function Get-Sha384sumCompletionOptions {
     $fallbackOptions = @('-b', '--binary', '-c', '--check', '-w', '--warn', '--status', '--quiet', '--strict', '--ignore-missing', '--tag', '-t', '--text', '-z', '--zero', '-h', '--help', '-V', '--version')
     $commandCandidates = @('sha384sum.exe', 'sha384sum')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -88,6 +88,8 @@ function ConvertFrom-Sha384sumTypedWord {
     # Splits the word typed so far into its value and the kind of opening quote the user
     # typed ('' when bare, else ' or "). PowerShell reads U+2018-U+201B as single quotes and
     # U+201C-U+201E as double quotes, so the tokenizer drops either kind and undoes its escapes.
+    # A bare word's backtick escapes (a` b, `/`/host) are undone the same way when the
+    # tokenizer reads it as one string.
     param([string]$Text)
 
     $quote = ''
@@ -97,11 +99,13 @@ function ConvertFrom-Sha384sumTypedWord {
         $quote = '"'
     }
 
-    if ($quote) {
+    if ($quote -or ($Text.Contains('`') -and $Text -notmatch '^[-\u2013-\u2015]')) {
         $tokens = $null
         $parseErrors = $null
         [void][System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$tokens, [ref]$parseErrors)
-        $Text = [string]$tokens[0].Value
+        if ($quote -or $tokens[0] -is [System.Management.Automation.Language.StringToken]) {
+            $Text = [string]$tokens[0].Value
+        }
     }
 
     [pscustomobject]@{ Value = $Text; Quote = $quote }
@@ -158,11 +162,60 @@ function Get-Sha384sumCurrentWord {
     $Fallback
 }
 
+function Test-Sha384sumLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-Sha384sumPathCompletions {
-    param([string]$InputPath)
+    # InputPath is the word cut at the cursor; WholeWord is the whole element, which the
+    # engine replaces.
+    param(
+        [string]$InputPath,
+        [string]$WholeWord
+    )
 
     $typed = ConvertFrom-Sha384sumTypedWord -Text $InputPath
     $cleanInput = $typed.Value
+
+    # A UNC path in any spelling (\\host, //host, /\host\share), a bare host included, gets the
+    # whole typed word back before the word is split, so neither this completer nor
+    # PowerShell's own file completion reaches the share.
+    if ($cleanInput -match '^[\\/]{2}') {
+        return New-Sha384sumCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
+    }
 
     # Bare names are emitted only when the user typed no directory part. A lone '.', '~' or a
     # trailing '..' segment names a directory itself; any other trailing segment, '.' included,
@@ -184,6 +237,16 @@ function Get-Sha384sumPathCompletions {
     } else {
         $parent = $cleanInput.Substring(0, $separator + 1)
         $leaf = $cleanInput.Substring($separator + 1)
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-Sha384sumLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($WholeWord)) {
+            return @()
+        }
+
+        return New-Sha384sumCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
@@ -311,7 +374,8 @@ function Complete-Sha384sum {
         )
     }
 
-    Get-Sha384sumPathCompletions -InputPath $currentWord
+    $wholeWord = @($commandAst.CommandElements | Where-Object { $_.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $_.Extent.EndOffset })[0].Extent.Text
+    Get-Sha384sumPathCompletions -InputPath $currentWord -WholeWord $wholeWord
 }
 
 Register-ArgumentCompleter -Native -CommandName 'sha384sum', 'sha384sum.exe' -ScriptBlock {
