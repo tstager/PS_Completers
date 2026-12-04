@@ -59,7 +59,7 @@ function Resolve-RegCommandName {
         return $script:RegCompletionCatalog.CommandName
     }
 
-    $command = Get-Command -Name reg.exe, reg -ErrorAction Ignore | Select-Object -First 1
+    $command = Get-Command -Name reg.exe, reg -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($command) {
         $script:RegCompletionCatalog.CommandName = if ($command.Source) { $command.Source } else { $command.Name }
     }
