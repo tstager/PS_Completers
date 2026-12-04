@@ -328,8 +328,13 @@ function Resolve-MarkItDownLocalPath {
         return $null
     }
 
-    if ($provider.Name -ne 'FileSystem' -or $resolved -notmatch '^[A-Za-z]:' -or
-        [System.IO.DriveInfo]::new($resolved.Substring(0, 1)).DriveType -eq [System.IO.DriveType]::Network) {
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $null
+    }
+
+    # The path root, not a drive letter, names the volume, so a Linux or macOS path qualifies too.
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root) -or [System.IO.DriveInfo]::new($root).DriveType -eq [System.IO.DriveType]::Network) {
         return $null
     }
 
@@ -747,6 +752,14 @@ function Complete-MarkItDown {
 
     $tokensBeforeCurrent = @(Get-MarkItDownArgumentTokens -CommandAst $CommandAst -CursorPosition $CursorPosition)
     $results = @(Get-MarkItDownWordCompletion -CurrentWord $currentWord -TokensBeforeCurrent $tokensBeforeCurrent)
+
+    # A typed UNC word that no slot answered gets a handled no-result, so PowerShell's
+    # filename fallback does not retry the host.
+    $typedValue = (ConvertFrom-MarkItDownTypedWord -Text $currentWord).Value
+    if ($results.Count -eq 0 -and -not [string]::IsNullOrEmpty($typedValue) -and [System.IO.Path]::GetPathRoot($typedValue) -match '^[\\/]{2}') {
+        return $null
+    }
+
     if (-not $segmentPrefix) {
         return $results
     }
