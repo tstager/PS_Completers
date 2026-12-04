@@ -14,15 +14,17 @@ The implementation is hybrid:
 
 ### Remote and auth preamble
 
-- `\\<computer>`
+- `\\<computer>`, which inserts `\\` to type the name after; a comma-separated list such as `\\a,b` is typed by hand
 - `\\localhost`
 - `\\*`
-- `@file`
-- `-u` -> `<username>`, `<domain\user>`
-- `-p` -> `<password>` for an empty word; a typed password is echoed whole, so Tab with the cursor mid-word (`-p SAM|PLE`) leaves it unchanged
+- `@file`, which inserts `'@.\'`: a bare `@file` would be PowerShell splatting, so the quoted start of a local `@file` path is inserted and a second Tab completes it
+- `-u` -> `<username>`, `<domain\user>` for an empty word; a typed user name is echoed whole
+- `-p` -> nothing: the password slot never offers, inserts or echoes anything, typed or not, and returns `$null`, which PowerShell reads as a handled answer with no completions, so the typed secret never appears in the menu and filesystem fallback does not run
+- a `<name>` placeholder (`<username>`, `<mm/dd/yy>`, `<event-id>`, `<source>*`, `<path>`) is only the menu label: `<` is a PowerShell redirection, so accepting one inserts an empty quoted value (`''`) to fill in; inside a comma list such placeholders are not offered
 - earlier words are read by the value PsLogList receives, so a quoted `'@hosts.txt'` or `'\\host'` is a remote target like the bare word
 - `-w` (wait for new events) is local only and is not offered once a remote target is on the line
-- after `-?` or `/?` nothing more is offered, because PsLogList prints its usage and ignores the rest of the line; an empty word gets a single space, so Tab does not fall back to file names
+- after `-?` or `/?` nothing more is offered, because PsLogList prints its usage and ignores the rest of the line; the completer returns `$null`, so Tab does not fall back to file names either
+- a typed UNC word (`\\server\share` or `//server/share`, bare or `FileSystem::`-qualified) that no slot answers also gets `$null`, so PowerShell's own file completion never enumerates the share
 
 ### Value-aware switches
 
@@ -50,7 +52,15 @@ When a remote target is present, those runtime hints are disabled and the comple
 ```powershell
 Register-ArgumentCompleter -Native -CommandName @('psloglist', 'psloglist.exe') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    Complete-PsLogList -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition
+    $results = @(Complete-PsLogList -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition)
+    # An empty answer hands the word to PowerShell's file completion, which enumerates a UNC word
+    # (\\host\share or //host/share, bare or FileSystem::-qualified) on the network; $null is a
+    # handled answer that stops it.
+    if ($results.Count -eq 0 -and [string]$wordToComplete -match '^[''"]?@?((Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+        return $null
+    }
+
+    $results
 }
 ```
 

@@ -84,11 +84,16 @@ function Get-PsLogListArgumentState {
     # Settled tokens are read by the value PsLogList receives, so a quoted '@hosts.txt' or "-u" counts like the
     # bare word. SpanText is the whole element the engine replaces, so an echo of it changes nothing.
     # A bare '@' is an unrecognized token, so '@\\host\share\x' parses as '@' and the path: StrandedAt marks a word
-    # right after such an '@', which stays in the line, and that '@' is not counted as a settled token.
+    # right after such an '@', which stays in the line, and that '@' is not counted as a settled token. The engine's
+    # word says what it replaces: when it keeps the '@' ('@\\host\x', '@//host/x') the span is the whole '@path'
+    # word, so the current word and span keep the '@' too and nothing is stranded. AtOnly marks a cursor right after
+    # such an '@', where the engine replaces only the '@'.
     $tokensBeforeCurrent = New-Object System.Collections.Generic.List[string]
     $currentWord = ''
     $spanText = ''
     $strandedAt = $false
+    $atOnly = $false
+    $listItem = $null
     $previous = $null
     foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
         $extent = $element.Extent
@@ -100,8 +105,27 @@ function Get-PsLogListArgumentState {
         if ($extent.StartOffset -le $CursorPosition) {
             $currentWord = $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
             $spanText = $extent.Text
+            # In an unquoted comma list ('\\a,\\b') the engine replaces only the item under the cursor: ListItem is
+            # that item cut at the cursor and ListItemSpan the whole item, so an echo of it changes nothing.
+            if ($element -is [System.Management.Automation.Language.ArrayLiteralAst]) {
+                $item = @($element.Elements | Where-Object { $_.Extent.StartOffset -le $CursorPosition -and $_.Extent.EndOffset -ge $CursorPosition }) | Select-Object -Last 1
+                if ($item) {
+                    $listItem = [pscustomobject]@{ Word = $item.Extent.Text.Substring(0, $CursorPosition - $item.Extent.StartOffset); Span = $item.Extent.Text }
+                }
+            } elseif ($element -is [System.Management.Automation.Language.ErrorExpressionAst] -and $currentWord.EndsWith(',')) {
+                # A trailing comma ('\\a,') starts an empty item.
+                $listItem = [pscustomobject]@{ Word = ''; Span = '' }
+            }
+            $atOnly = $extent.Text -eq '@' -and $extent.EndOffset -eq $CursorPosition -and @($CommandAst.CommandElements | Where-Object { $_.Extent.StartOffset -eq $CursorPosition }).Count -gt 0
             $strandedAt = $null -ne $previous -and $previous.Text -eq '@' -and $previous.EndOffset -eq $extent.StartOffset -and $extent.StartOffset -lt $CursorPosition
-            if ($strandedAt) { $tokensBeforeCurrent.RemoveAt($tokensBeforeCurrent.Count - 1) }
+            if ($strandedAt) {
+                $tokensBeforeCurrent.RemoveAt($tokensBeforeCurrent.Count - 1)
+                if ($WordToComplete.StartsWith('@')) {
+                    $currentWord = '@' + $currentWord
+                    $spanText = '@' + $spanText
+                    $strandedAt = $false
+                }
+            }
         }
         break
     }
@@ -111,6 +135,8 @@ function Get-PsLogListArgumentState {
         CurrentWord         = $currentWord
         SpanText            = $spanText
         StrandedAt          = $strandedAt
+        AtOnly              = $atOnly
+        ListItem            = $listItem
         TokensBeforeCurrent = @($tokensBeforeCurrent.ToArray())
     }
 }
@@ -273,7 +299,10 @@ function Get-PsLogListPathCompletions {
 
     if (@($results).Count -eq 0) {
         if ([string]::IsNullOrWhiteSpace($trimmed)) {
-            return @(New-PsLogListCompletionResult -CompletionText ($Prefix + $Placeholder) -ResultType 'ParameterValue' -ToolTip $ToolTip)
+            # The placeholder is menu text only ('<' is a redirection, a bare '@file' a splat): an empty
+            # quoted value, or the quoted start of a local @file path, is inserted instead.
+            $placeholderText = if ($Prefix) { "'" + $Prefix + '.\' + "'" } else { "''" }
+            return @(New-PsLogListCompletionResult -CompletionText $placeholderText -ListItemText ($Prefix + $Placeholder) -ResultType 'ParameterValue' -ToolTip $ToolTip)
         }
         return @()
     }
@@ -285,6 +314,11 @@ function Get-PsLogListAtFileCompletions {
     param([string]$CurrentWord, [string]$SpanText, [switch]$StrandedAt)
     $trimmed = Remove-PsLogListOuterQuotes -Value $CurrentWord
     if (-not $trimmed.StartsWith('@')) { return @() }
+    # A UNC list file (\\ or //) is never enumerated; the test reads the whole span, so a cursor between its two
+    # separators counts too.
+    if ($trimmed -match '^@[\\/]{2}' -or (Remove-PsLogListOuterQuotes -Value $SpanText) -match '^@?[\\/]{2}') {
+        return @(New-PsLogListCompletionResult -CompletionText $SpanText -ResultType 'ParameterValue' -ToolTip 'File containing remote computer names for @file syntax; UNC paths are not enumerated during completion.')
+    }
     Get-PsLogListPathCompletions -CurrentWord $CurrentWord -SpanText $SpanText -Extensions @() -ToolTip 'File containing remote computer names for @file syntax.' -Prefix '@' -Placeholder 'file' -StrandedAt:$StrandedAt
 }
 
@@ -313,10 +347,15 @@ function Get-PsLogListCsvValueCompletions {
     $results = foreach ($value in @($Values)) {
         if (-not [string]::IsNullOrWhiteSpace($currentSegment) -and -not $value.StartsWith($currentSegment, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
         $text = $prefix + $value
-        # Placeholders such as <source>* stay bare unless the user opened a quote.
-        $needsQuote = -not $value.StartsWith('<') -and $value -match '[\s{}();,|&<>''"`$@#\u2018-\u201E]'
+        # A placeholder such as <source>* is menu text only: it inserts an empty quoted value for a whole
+        # word and is not offered for a list item, where nothing valid can stand in for it.
+        $isPlaceholder = $value.StartsWith('<')
+        if ($isPlaceholder -and ($inList -or $prefix)) { continue }
+        $needsQuote = -not $isPlaceholder -and $value -match '[\s{}();,|&<>''"`$@#\u2018-\u201E]'
         if ($inList -and $needsQuote) { continue }
-        $completionText = if ($inList) {
+        $completionText = if ($isPlaceholder) {
+            "''"
+        } elseif ($inList) {
             $value
         } elseif ($quote -match '["\u201C-\u201E]') {
             $quote + ($text -replace '([`"$\u201C-\u201E])', '`$1') + $quote
@@ -353,7 +392,8 @@ function Complete-PsLogList {
     $eventLog = $null
     for ($i = 0; $i -lt $tokensBeforeCurrent.Count; $i++) {
         $token = $tokensBeforeCurrent[$i]
-        $key = $token.ToLowerInvariant()
+        # PsLogList reads '/u' like '-u'; '//host' is a computer, not a switch.
+        $key = $token.ToLowerInvariant() -replace '^/(?=[a-z])', '-'
         if ($switchLookup.ContainsKey($key)) {
             $used[$key] = $true
             $spec = $switchLookup[$key]
@@ -364,7 +404,7 @@ function Complete-PsLogList {
             continue
         }
 
-        if (-not $remoteTarget -and ($token.StartsWith('\\') -or $token.StartsWith('@'))) {
+        if (-not $remoteTarget -and ($token -match '^[\\/]{2}' -or $token.StartsWith('@'))) {
             $remoteTarget = $token
             continue
         }
@@ -374,26 +414,37 @@ function Complete-PsLogList {
 
     $remoteMode = [bool]$remoteTarget
 
-    # Help ends the command line: PsLogList prints usage and ignores the rest, so nothing more is offered and a typed
-    # word is kept as it is. An empty word gets a single space, so the engine does not fall back to file names.
+    # Help ends the command line: PsLogList prints usage and ignores the rest. $null is a handled answer with no
+    # completions, so PowerShell's file fallback does not run either.
     if ($used.ContainsKey('-?') -or $used.ContainsKey('/?')) {
-        $helpText = if ([string]::IsNullOrEmpty($spanText)) { ' ' } else { $spanText }
-        return @(New-PsLogListCompletionResult -CompletionText $helpText -ResultType 'ParameterValue' -ToolTip 'PsLogList help ignores further arguments.')
+        return $null
     }
 
+    # Tab between a bare '@' and the path after it replaces only the '@': anything else would fuse with the typed
+    # path, so keep the line as it is. A password slot still answers $null below, so nothing of it is echoed.
+    if ($state.AtOnly -and $valueContext -ne 'Password') {
+        return @(New-PsLogListCompletionResult -CompletionText '@' -ResultType 'ParameterValue' -ToolTip 'File containing remote computer names for @file syntax.')
+    }
+
+    # A '<name>' placeholder is menu text only: '<' is a redirection, so an empty quoted value is inserted to fill in.
     switch ($valueContext) {
         'User' {
+            # A typed user name is echoed whole, never replaced by a placeholder.
+            if (-not [string]::IsNullOrWhiteSpace($spanText)) {
+                return @(New-PsLogListCompletionResult -CompletionText $spanText -ResultType 'ParameterValue' -ToolTip 'Remote user name.')
+            }
             return @(
-                New-PsLogListCompletionResult -CompletionText '<username>' -ResultType 'ParameterValue' -ToolTip 'Remote user name.'
-                New-PsLogListCompletionResult -CompletionText '<domain\user>' -ResultType 'ParameterValue' -ToolTip 'Remote user name in Domain\User syntax.'
+                New-PsLogListCompletionResult -CompletionText "''" -ListItemText '<username>' -ResultType 'ParameterValue' -ToolTip 'Remote user name.'
+                New-PsLogListCompletionResult -CompletionText "''" -ListItemText '<domain\user>' -ResultType 'ParameterValue' -ToolTip 'Remote user name in Domain\User syntax.'
             )
         }
         'Password' {
-            # A typed password is echoed whole, never shortened to the text left of the cursor.
-            return @(New-PsLogListCompletionResult -CompletionText $(if ([string]::IsNullOrWhiteSpace($spanText)) { '<password>' } else { $spanText }) -ResultType 'ParameterValue' -ToolTip 'Remote password value.')
+            # A password is never offered, inserted or echoed, typed or not; $null is a handled answer with no
+            # completions, so PowerShell's file fallback does not run either.
+            return $null
         }
         'Date' {
-            return @(Select-PsLogListPrefixMatch -Values $script:PsLogListCompletionCatalog.DateHints -CurrentWord $currentWord | ForEach-Object { New-PsLogListCompletionResult -CompletionText $_ -ResultType 'ParameterValue' -ToolTip 'Date in mm/dd/yy form.' })
+            return @(Select-PsLogListPrefixMatch -Values $script:PsLogListCompletionCatalog.DateHints -CurrentWord $currentWord | ForEach-Object { New-PsLogListCompletionResult -CompletionText $(if ($_.StartsWith('<')) { "''" } else { $_ }) -ListItemText $_ -ResultType 'ParameterValue' -ToolTip 'Date in mm/dd/yy form.' })
         }
         'Number' {
             return @(Select-PsLogListPrefixMatch -Values $script:PsLogListCompletionCatalog.NumberHints -CurrentWord $currentWord | ForEach-Object { New-PsLogListCompletionResult -CompletionText $_ -ResultType 'ParameterValue' -ToolTip 'Numeric PsLogList value.' })
@@ -434,10 +485,33 @@ function Complete-PsLogList {
     }
 
     $results = New-Object System.Collections.Generic.List[object]
+
+    # An item of a computer list ('\\a,\\b') is another computer: the item under the cursor is completed or echoed,
+    # never the whole list, and no switch, log name or @file joins the list.
+    if ($state.ListItem) {
+        foreach ($target in @('\\<computer>', '\\localhost', '\\*')) {
+            if ([string]::IsNullOrEmpty($state.ListItem.Word) -or $target.StartsWith($state.ListItem.Word, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $targetText = if ($target -eq '\\<computer>') { '\\' } else { $target }
+                [void]$results.Add((New-PsLogListCompletionResult -CompletionText $targetText -ListItemText $target -ResultType 'ParameterValue' -ToolTip 'Remote target for PsLogList (comma-separated list allowed).'))
+            }
+        }
+
+        if ($results.Count -eq 0) {
+            if ([string]::IsNullOrEmpty($state.ListItem.Span)) { return $null }
+            [void]$results.Add((New-PsLogListCompletionResult -CompletionText $state.ListItem.Span -ResultType 'ParameterValue' -ToolTip 'Remote computer name.'))
+        }
+
+        return @($results.ToArray())
+    }
+
     if (-not $remoteTarget) {
-        foreach ($target in @('\\<computer>', '\\<computer>,<computer2>', '\\localhost', '\\*', '@file')) {
+        foreach ($target in @('\\<computer>', '\\localhost', '\\*', '@file')) {
             if ([string]::IsNullOrWhiteSpace($currentWord) -or $target.StartsWith((Remove-PsLogListOuterQuotes -Value $currentWord), [System.StringComparison]::OrdinalIgnoreCase)) {
-                [void]$results.Add((New-PsLogListCompletionResult -CompletionText $target -ResultType 'ParameterValue' -ToolTip 'Remote target placeholder for PsLogList (comma-separated list allowed).'))
+                # Metasyntax stays the menu label: '\\<computer>' inserts the '\\' to type the name after, and a bare
+                # '@file' would be a splat, so the quoted start of a local @file path is inserted, which a second Tab
+                # completes.
+                $targetText = switch ($target) { '\\<computer>' { '\\' } '@file' { "'@.\'" } default { $target } }
+                [void]$results.Add((New-PsLogListCompletionResult -CompletionText $targetText -ListItemText $target -ResultType 'ParameterValue' -ToolTip 'Remote target placeholder for PsLogList (comma-separated list allowed).'))
             }
         }
     }
@@ -495,5 +569,13 @@ function Complete-PsLogList {
 
 Register-ArgumentCompleter -Native -CommandName @('psloglist', 'psloglist.exe') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    Complete-PsLogList -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition
+    $results = @(Complete-PsLogList -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition)
+    # An empty answer hands the word to PowerShell's file completion, which enumerates a UNC word
+    # (\\host\share or //host/share, bare or FileSystem::-qualified) on the network; $null is a
+    # handled answer that stops it.
+    if ($results.Count -eq 0 -and [string]$wordToComplete -match '^[''"]?@?((Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+        return $null
+    }
+
+    $results
 }
