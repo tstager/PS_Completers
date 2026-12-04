@@ -323,8 +323,14 @@ function Get-WslConfigDistributionCompletions {
     }
 
     if ($results.Count -eq 0) {
-        $placeholder = if ([string]::IsNullOrWhiteSpace($CurrentWord)) { '<distribution-name>' } else { $CurrentWord }
-        [void]$results.Add((New-WslConfigCompletionResult -CompletionText $placeholder -ResultType 'ParameterValue' -ToolTip 'WSL distribution name.'))
+        # '<distribution-name>' is menu text only: '<' is a redirection, so an empty slot inserts ''
+        # to fill in.
+        if ([string]::IsNullOrWhiteSpace($CurrentWord)) {
+            [void]$results.Add((New-WslConfigCompletionResult -CompletionText "''" -ResultType 'ParameterValue' -ToolTip 'WSL distribution name.' -ListItemText '<distribution-name>'))
+        }
+        else {
+            [void]$results.Add((New-WslConfigCompletionResult -CompletionText $CurrentWord -ResultType 'ParameterValue' -ToolTip 'WSL distribution name.'))
+        }
     }
 
     @($results.ToArray())
