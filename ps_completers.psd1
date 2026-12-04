@@ -4,7 +4,7 @@
         @{
             Path    = '7z_completer/7z_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:602080F7663010CD68EA3588811311703E2211DF9C053B9AB19F0F40CBACA877'
+            Hash    = 'SHA256:94541CCFAC2CED062B57ED6D874B1229D85688D30816C7D38CD413E600AD94AE'
             Targets = @(
                 @{ CommandName = '7z'; Native = $true }
                 @{ CommandName = '7z.exe'; Native = $true }
@@ -31,7 +31,7 @@
         @{
             Path    = 'apm_completer/apm_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:94D1B0A54B85697CDEAFA8031F9E68D18FB8619B440C03787D4CA18C744C2928'
+            Hash    = 'SHA256:2FBB64D4AAA91DDC335E2272A8DE957C72974D72B272A3D19FECE511BF35B7AE'
             Targets = @(
                 @{ CommandName = 'apm'; Native = $true }
                 @{ CommandName = 'apm.exe'; Native = $true }
@@ -49,7 +49,7 @@
         @{
             Path    = 'autorunsc_completer/autorunsc_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:3D244208BCBFFF57C1B73B32C36164E8A4C252BB40B74809BA81CE3C8E485F57'
+            Hash    = 'SHA256:7B9E74D03916E6A8F8005A708AAD347A4B7896C453E038A6196622553BA3EA41'
             Targets = @(
                 @{ CommandName = 'autorunsc'; Native = $true }
                 @{ CommandName = 'autorunsc.exe'; Native = $true }
@@ -58,7 +58,7 @@
         @{
             Path    = 'base32_completer/base32_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:BC14D6955D6E1BE53DB5C4B37FB544AFEE54E0F56036694B24B12EF6A8035ADC'
+            Hash    = 'SHA256:B989846B94D258C8D0BB40B42161114395F0031555AAD79D5D28411626E25A50'
             Targets = @(
                 @{ CommandName = 'base32'; Native = $true }
                 @{ CommandName = 'base32.exe'; Native = $true }
@@ -67,7 +67,7 @@
         @{
             Path    = 'base64_completer/base64_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:7F7D6435C5DBC9EEB513D5359389944E8890E58A770A84A7E997F1A0B3A740ED'
+            Hash    = 'SHA256:3E780D0EA1802DDBEE0E0ABDDB3C981D41F7EBDA81D0B72D7120357168DBB8AE'
             Targets = @(
                 @{ CommandName = 'base64'; Native = $true }
                 @{ CommandName = 'base64.exe'; Native = $true }
@@ -76,7 +76,7 @@
         @{
             Path    = 'basename_completer/basename_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:21973ACEC0EFF6C388D7535001877C5323EEE6FE59F868B55C5F7692CA71987F'
+            Hash    = 'SHA256:CDEBB80BD0E0BBCE665BEC1C450762B35720003F9654644A37C3D9EDD4442A59'
             Targets = @(
                 @{ CommandName = 'basename'; Native = $true }
                 @{ CommandName = 'basename.exe'; Native = $true }
@@ -85,7 +85,7 @@
         @{
             Path    = 'bun_completer/bun_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:261CD7AFF092171A258EC925E8434DE9AA7A9F687D2A1B542D350E4B82991445'
+            Hash    = 'SHA256:9E63EFD040A5EFBED09EDFEDA5BB82CCEEEF004A09025F23F339C4F6990C91AE'
             Targets = @(
                 @{ CommandName = 'bun'; Native = $true }
                 @{ CommandName = 'bun.exe'; Native = $true }
@@ -94,7 +94,7 @@
         @{
             Path    = 'cargo_binstall_completer/cargo_binstall_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:5AD5892BF39485ED811349DFB25EEC7FFA7118F4358606BC8445AFDB8079BDD2'
+            Hash    = 'SHA256:129DB7EC5B31B828AAD2D418C4021AD8B9E5F893956015D809669B8598905F9B'
             Targets = @(
                 @{ CommandName = 'cargo-binstall'; Native = $true }
                 @{ CommandName = 'cargo-binstall.exe'; Native = $true }
@@ -103,7 +103,7 @@
         @{
             Path    = 'cargo_clippy_completer/cargo_clippy_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:3996C1B5AC404BC51C6962ED031B523A754B098DAF9CBB386A37CEF2BAF9D90A'
+            Hash    = 'SHA256:E9DEE8D24D719A456FDE2EDC1F66C46358D5A8B12FF70E6763D84A0AC01DA223'
             Targets = @(
                 @{ CommandName = 'cargo-clippy'; Native = $true }
                 @{ CommandName = 'cargo-clippy.exe'; Native = $true }
@@ -112,7 +112,7 @@
         @{
             Path    = 'cargo_completer/cargo_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:57A2DF6FA94C9709638B077886E8226BFC47E6062531AC12ADF9C673BC0D6744'
+            Hash    = 'SHA256:F1DB181105BF168B4D4289D0FD489710223244FD3F35D8258806B4F3355CBC44'
             Targets = @(
                 @{ CommandName = 'cargo'; Native = $true }
                 @{ CommandName = 'cargo.exe'; Native = $true }
@@ -130,7 +130,7 @@
         @{
             Path    = 'cksum_completer/cksum_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:46ABBDE6D347E8729A80A34CA9D8CC9D62B44DAD2BE52723B36FCF6829256E3D'
+            Hash    = 'SHA256:3B9482CD0BF0AEA9DFFDD1EBE10E2E03D5E6F230D642BCA77474E8282CDE6DEC'
             Targets = @(
                 @{ CommandName = 'cksum'; Native = $true }
                 @{ CommandName = 'cksum.exe'; Native = $true }
@@ -139,7 +139,7 @@
         @{
             Path    = 'claude_completer/claude_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:C30299B930A01CF8FF2CB2201C7DA1775AF7F81C092E0DC2B16DE270538F7314'
+            Hash    = 'SHA256:F6DCAE99C1A60A57D6A85271DFEA4C0D7DB5536773FE4ACFD95499FB5B5FE492'
             Targets = @(
                 @{ CommandName = 'claude'; Native = $true }
                 @{ CommandName = 'claude.exe'; Native = $true }
@@ -148,7 +148,7 @@
         @{
             Path    = 'cmd_completer/cmd_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:CC6FDB08EF1046C6EB4836175B39F2C2FAB4CF25CF707FA8EB22099E7668F02D'
+            Hash    = 'SHA256:ED69F712CD56116FE8C4BEBEE08F1A4FEFA31D11EBF11999DDBEDBC16852E8B2'
             Targets = @(
                 @{ CommandName = 'cmd'; Native = $true }
                 @{ CommandName = 'cmd.exe'; Native = $true }
@@ -157,7 +157,7 @@
         @{
             Path    = 'code_insiders_completer/code_insiders_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:2FFD2F218362478A5EE0C82BF601E729F4683D38202FAE1DFBD60E4A83719ED2'
+            Hash    = 'SHA256:54A96EE46ED1071C890A026D3177B56E08C673D9FD15685E98008975684902DA'
             Targets = @(
                 @{ CommandName = 'code-insiders'; Native = $true }
                 @{ CommandName = 'code-insiders.cmd'; Native = $true }
@@ -166,7 +166,7 @@
         @{
             Path    = 'codex_completer/codex_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:74F25D5FD824FDC42E647FB1247709B0E513AE9C62377F942DF6908C69C1E4BB'
+            Hash    = 'SHA256:19907F5F5A9F5A308EC52F8549D59F75ECE6533357277AA9BB4A82E7ADAB944A'
             Targets = @(
                 @{ CommandName = 'codex'; Native = $true }
                 @{ CommandName = 'codex.cmd'; Native = $true }
@@ -185,7 +185,7 @@
         @{
             Path    = 'comm_completer/comm_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:C7A167C223CF8383498763831281712BA5EB6A1886DB972627CB37AEC510B1C3'
+            Hash    = 'SHA256:BDCA38384F0E40459C8D1994DEB4D9C05D1774C5B8C57485A23FB1C1BFB3553E'
             Targets = @(
                 @{ CommandName = 'comm'; Native = $true }
                 @{ CommandName = 'comm.exe'; Native = $true }
@@ -212,7 +212,7 @@
         @{
             Path    = 'copilot_completer/copilot_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:D5EF1123171C2C88E67973481E4447ECE7107908CB1040A65D8820632E7563C6'
+            Hash    = 'SHA256:22CDA9BE0ECD421851E9E2954BBC40801289016288DE9C6F7E8FC84555DE62A8'
             Targets = @(
                 @{ CommandName = 'copilot'; Native = $true }
                 @{ CommandName = 'copilot.exe'; Native = $true }
@@ -221,7 +221,7 @@
         @{
             Path    = 'csplit_completer/csplit_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:27E93B9029C791AFF4D8D25B987ADC151B9195E6A343CA6D290D139E6DC9F387'
+            Hash    = 'SHA256:283E4FB089B51936433B1753F24905D4AB18863A69B23E0688242010D5BBAE6D'
             Targets = @(
                 @{ CommandName = 'csplit'; Native = $true }
                 @{ CommandName = 'csplit.exe'; Native = $true }
@@ -230,7 +230,7 @@
         @{
             Path    = 'curl_completer/curl_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:66BB9DA84CADE27476F9BE3DF39108BF4C84393FCA100CE95FC1E46D04EB1DE6'
+            Hash    = 'SHA256:1AF0320627D183232B92E2D4F9F0CF409368EC44DBA12ED799D036ED72B9321B'
             Targets = @(
                 @{ CommandName = 'curl'; Native = $true }
                 @{ CommandName = 'curl.exe'; Native = $true }
@@ -249,7 +249,7 @@
         @{
             Path    = 'cut_completer/cut_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:23453C2101543F32DD27F472021DF8FEE26BC79CD8A86F952F451427EED09658'
+            Hash    = 'SHA256:8B5923F8A5479508BB78ED10111AB48C373104BBE4A30A7697FB91343ECCA9CC'
             Targets = @(
                 @{ CommandName = 'cut'; Native = $true }
                 @{ CommandName = 'cut.exe'; Native = $true }
@@ -258,7 +258,7 @@
         @{
             Path    = 'date_completer/date_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:B9E4DE09E51BC6FE02FD677BF44DC85F788B6107060C38F86F00C5A8AC0B3B58'
+            Hash    = 'SHA256:8DCC6383B4335897E49C8ED7B6012793FC34600B995CF5D3320A6CB6578D4F4C'
             Targets = @(
                 @{ CommandName = 'date'; Native = $true }
                 @{ CommandName = 'date.exe'; Native = $true }
@@ -267,7 +267,7 @@
         @{
             Path    = 'dd_completer/dd_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:C3310B31E4D5C8EDC115BCF05F0554AA310DD970C4DF0E118327C03E97AAE596'
+            Hash    = 'SHA256:001812D4D2A64907F230F4B6A07311CD4029FD965A2EA988A0B05EBFE53B5D26'
             Targets = @(
                 @{ CommandName = 'dd'; Native = $true }
                 @{ CommandName = 'dd.exe'; Native = $true }
@@ -276,7 +276,7 @@
         @{
             Path    = 'df_completer/df_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:E4071ED5F0702C2F24B47CC9E9B2E633D6C136EC3E48D45DC77FDE7BF9C40793'
+            Hash    = 'SHA256:031A9FBF2CDFB94CBD81B1C9E7F5E0D193BF043E982CB574843FE2C8373CD69D'
             Targets = @(
                 @{ CommandName = 'df'; Native = $true }
                 @{ CommandName = 'df.exe'; Native = $true }
@@ -285,7 +285,7 @@
         @{
             Path    = 'dircolors_completer/dircolors_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:5A91B71F397B19B31EB8DAAC2C188A6B1F4B72FBF5CA797AD8F0F31424BF3BF0'
+            Hash    = 'SHA256:99A5D7E27A7E7E67590ACDA946751A8430497A7855946CEE3D0B7B966CEFF20B'
             Targets = @(
                 @{ CommandName = 'dircolors'; Native = $true }
                 @{ CommandName = 'dircolors.exe'; Native = $true }
@@ -294,7 +294,7 @@
         @{
             Path    = 'dirname_completer/dirname_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:5935777BF9755F9A14390877F4425EA35F81A270E3D02E32028B08E3D6AFD2F4'
+            Hash    = 'SHA256:2AB2C873D5EDB77054C3691DEFA9E1E35004B37241032657154F3BC17E7E3132'
             Targets = @(
                 @{ CommandName = 'dirname'; Native = $true }
                 @{ CommandName = 'dirname.exe'; Native = $true }
@@ -336,7 +336,7 @@
         @{
             Path    = 'du_completer/du_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:7D07E3C79E39C081BDDED98D671EA662094929056F819ABE9D1F058C0DACFF7A'
+            Hash    = 'SHA256:9E872B52E9170411BE06A7435133059DEE471BA68E4FB86A59CE3061F5FFB568'
             Targets = @(
                 @{ CommandName = 'du'; Native = $true }
                 @{ CommandName = 'du.exe'; Native = $true }
@@ -345,7 +345,7 @@
         @{
             Path    = 'env_completer/env_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:710DD05EEF06C016C291CACCCAE4DACDF1F6520EA933D7C07D498C348C62128F'
+            Hash    = 'SHA256:19C71C8B97FA04C940055D96E5677622CDEB6CDC672CC176F7144EC7E5870064'
             Targets = @(
                 @{ CommandName = 'env'; Native = $true }
                 @{ CommandName = 'env.exe'; Native = $true }
@@ -354,7 +354,7 @@
         @{
             Path    = 'expr_completer/expr_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:2F8219898358127BC4D81B44A428C88B068FA2A7727CB1124AD89D6F4C9ADA66'
+            Hash    = 'SHA256:5510399E8E94101E8F2641D4DA147440AE05F6847C4BCCE18B703CC69B03F891'
             Targets = @(
                 @{ CommandName = 'expr'; Native = $true }
                 @{ CommandName = 'expr.exe'; Native = $true }
@@ -363,7 +363,7 @@
         @{
             Path    = 'factor_completer/factor_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:BFB1D179C97F7630E6B4D54AC01AAD2391A7C74EBC4B3966214C08F24B3D71BE'
+            Hash    = 'SHA256:5F5D29D46F200AA15170E81A2C6C8F81C181A89CF3691F75E1C58CAE3478774C'
             Targets = @(
                 @{ CommandName = 'factor'; Native = $true }
                 @{ CommandName = 'factor.exe'; Native = $true }
@@ -372,7 +372,7 @@
         @{
             Path    = 'false_completer/false_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:1E782FAB791502676D5124F9BC2FF4F39D84EC56930AA38FC1EED74D42ADB387'
+            Hash    = 'SHA256:401A601575649C877786275DDD1CABAA77CFADC37F99B1EB269A43EE08E2CDBE'
             Targets = @(
                 @{ CommandName = 'false'; Native = $true }
                 @{ CommandName = 'false.exe'; Native = $true }
@@ -381,7 +381,7 @@
         @{
             Path    = 'fd_completer/fd_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:85DC53C4FE8777BE051ADEDE8ADEE83E591E835DCAD5AE1AE1C64078580EF29C'
+            Hash    = 'SHA256:544817F981B0FB286DC63C9D96E9B2DA64A70040A832C13AE9AA7DC6AB492B7F'
             Targets = @(
                 @{ CommandName = 'fd'; Native = $true }
                 @{ CommandName = 'fd.exe'; Native = $true }
@@ -390,7 +390,7 @@
         @{
             Path    = 'findstr_completer/findstr_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:6517A388CE4B9B7250142F170A69158CFCBD5F966DA7651DA031E61F0083099F'
+            Hash    = 'SHA256:B463E8670A400F8553EE19F9CFBF9429B8CAF4DEA5D605069CD56DD29F913854'
             Targets = @(
                 @{ CommandName = 'findstr'; Native = $true }
                 @{ CommandName = 'findstr.exe'; Native = $true }
@@ -399,7 +399,7 @@
         @{
             Path    = 'fmt_completer/fmt_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:2357E0B4AD68028830D481B576682B6CCD75E2EE873D9DD526A0D9544AD5ADE5'
+            Hash    = 'SHA256:A9181119D6CF1251BFC62EA656BAD1D2E5995A6242765D23F6A1CD63335D6B69'
             Targets = @(
                 @{ CommandName = 'fmt'; Native = $true }
                 @{ CommandName = 'fmt.exe'; Native = $true }
@@ -408,7 +408,7 @@
         @{
             Path    = 'fold_completer/fold_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:4B2EA5421A65C6FEA51365725189966F30749A2B10EFA2F0109EB3974992B606'
+            Hash    = 'SHA256:064180759260529F0E28AB693B19F17643C58A5723C55B134F3969F61CEC85A3'
             Targets = @(
                 @{ CommandName = 'fold'; Native = $true }
                 @{ CommandName = 'fold.exe'; Native = $true }
@@ -426,7 +426,7 @@
         @{
             Path    = 'gawk_completer/gawk_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:E29828ADE2E847BEA5A41838FADC437D03F659AFE3D6B855483DE9E04141E687'
+            Hash    = 'SHA256:6486DCE1D94FA62A21B3E12E3D58B1D3814913772F0DBC4DF510AD4F81804195'
             Targets = @(
                 @{ CommandName = 'gawk'; Native = $true }
                 @{ CommandName = 'gawk.exe'; Native = $true }
@@ -446,7 +446,7 @@
         @{
             Path    = 'Git_completer/Git_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:33B3C51A1934D3BE8677ADF69A26C2B1D264F5909D8D35FE7693BD339B1FE88C'
+            Hash    = 'SHA256:71B89F5D434B37BEE6D1CA776D0D5BB181E915C68D40D3986DCAB394DA398A0E'
             Targets = @(
                 @{ CommandName = 'git'; Native = $true }
                 @{ CommandName = 'git.exe'; Native = $true }
@@ -455,7 +455,7 @@
         @{
             Path    = 'go_completer/go_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:3F40D602FC71244FAC1BB0B07254887588F0A28541E41C729E5B89CA177ADECF'
+            Hash    = 'SHA256:50A2B17348D584EE0A378AC7C1AA7F3ED5AA6E4A3CFBD8BC8314AAFE07D5C9BD'
             Targets = @(
                 @{ CommandName = 'go'; Native = $true }
                 @{ CommandName = 'go.exe'; Native = $true }
@@ -464,7 +464,7 @@
         @{
             Path    = 'grep_completer/grep_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:9ACA11EBB2ACC00D58208F2CB05E034455654260A2A983286E5E44C7305EBCB6'
+            Hash    = 'SHA256:BC127964E9097E53FE7FD7DDADAE6CACE82010FED0993E8E067BC4DFE807B8A0'
             Targets = @(
                 @{ CommandName = 'grep'; Native = $true }
                 @{ CommandName = 'grep.exe'; Native = $true }
@@ -473,7 +473,7 @@
         @{
             Path    = 'groff_completer/groff_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:8BEC9BF1197E275135A02405A048B2494D5A5F9562855F914D9DCDF7627E4EAB'
+            Hash    = 'SHA256:125CA7BF0C10C7E5BA08168045A40E1BD88BDAEB7D0998ED1315C826F015D2EF'
             Targets = @(
                 @{ CommandName = 'groff'; Native = $true }
                 @{ CommandName = 'groff.exe'; Native = $true }
@@ -482,7 +482,7 @@
         @{
             Path    = 'grok_completer/grok_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:E62513FE0A13FD9BAF019CB357A12E5BBE41FEC6D5579CCA2C21D8F6B355757A'
+            Hash    = 'SHA256:812DEA339C04D354295EDA67DADDA78A7D728BD93327BBC3A6DC5C75632B19A7'
             Targets = @(
                 @{ CommandName = 'grok'; Native = $true }
                 @{ CommandName = 'grok.exe'; Native = $true }
@@ -492,7 +492,7 @@
         @{
             Path    = 'handle_completer/handle_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:F201B9BC19F4325A06DA4716A73F4E8D08E7EEEB6F6EC50223E6FA49CF60297B'
+            Hash    = 'SHA256:C39108ABA7FBBC82344D807BEDE76BDA5AC0E56EC17AFFD58C197DBAD69C235B'
             Targets = @(
                 @{ CommandName = 'handle'; Native = $true }
                 @{ CommandName = 'handle.exe'; Native = $true }
@@ -501,7 +501,7 @@
         @{
             Path    = 'head_completer/head_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:0F4557296A8CE8A6B83DECC610A1832F7873EC82A629A47B99FE939FA2D031B2'
+            Hash    = 'SHA256:4FEB1507F335FBA52B8E267F30FAB4EB7C2CF81BB5392BAD9BE3D74F7582A2B9'
             Targets = @(
                 @{ CommandName = 'head'; Native = $true }
                 @{ CommandName = 'head.exe'; Native = $true }
@@ -528,7 +528,7 @@
         @{
             Path    = 'join_completer/join_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:DEFCE4522D753EEE028C144D74140445B83831C49F2CE627F1FB53F318DEBE24'
+            Hash    = 'SHA256:2B19116DD8322576272259771C6D6A99E51B96988196D3F4A274F1DABE22A5E8'
             Targets = @(
                 @{ CommandName = 'join'; Native = $true }
                 @{ CommandName = 'join.exe'; Native = $true }
@@ -573,7 +573,7 @@
         @{
             Path    = 'ln_completer/ln_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:BAF0CABF0885784692E67DD11E9EAC1FEC07DBA30B7EA44A4DE612E474B9763A'
+            Hash    = 'SHA256:D0C383F72318324CF0407163FE04EDA3BDCB5D16B1D3FC7F6F98E0A20A36DEB0'
             Targets = @(
                 @{ CommandName = 'ln'; Native = $true }
                 @{ CommandName = 'ln.exe'; Native = $true }
@@ -582,7 +582,7 @@
         @{
             Path    = 'markitdown_completer/markitdown_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:BF5CAF41A91F046812C1C5C30B3A28E575A277DC4EA8C6B4CB9D46050237730E'
+            Hash    = 'SHA256:F6A1D3F4585057791F0F2639D56F356E757DF95ABF92F9C11FFDB38459CDB002'
             Targets = @(
                 @{ CommandName = 'markitdown'; Native = $true }
                 @{ CommandName = 'markitdown.exe'; Native = $true }
@@ -591,7 +591,7 @@
         @{
             Path    = 'md5sum_completer/md5sum_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:E1BDBFA720E44120297ACB2BED5345583D8E6F20AEDD1188F8AFCFEE213592D9'
+            Hash    = 'SHA256:E103A5A397F4FB7F4B9FA1634489BD5BD5B9BF6DDF149641C26A1B51E689B664'
             Targets = @(
                 @{ CommandName = 'md5sum'; Native = $true }
                 @{ CommandName = 'md5sum.exe'; Native = $true }
@@ -600,7 +600,7 @@
         @{
             Path    = 'mktemp_completer/mktemp_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:B79537D1C95547E2754588D80E851C0FCDEF27D734906C38604D134578AB9B52'
+            Hash    = 'SHA256:33316BB652C4ED328DC1998BF99AD55F4C4C80740DDA9F65E0E8587F390E2F51'
             Targets = @(
                 @{ CommandName = 'mktemp'; Native = $true }
                 @{ CommandName = 'mktemp.exe'; Native = $true }
@@ -618,7 +618,7 @@
         @{
             Path    = 'nl_completer/nl_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:29079D3B9BC5691619FB9043750A6BB694480F613E3CCF72B800AECE293A9754'
+            Hash    = 'SHA256:7F4AF2090E20689A27E07B8D3A6620C2824EFE483D1C172FE12F33801CFD46DB'
             Targets = @(
                 @{ CommandName = 'nl'; Native = $true }
                 @{ CommandName = 'nl.exe'; Native = $true }
@@ -627,7 +627,7 @@
         @{
             Path    = 'npm_completer/npm_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:B621BE8B54104D6064EFBB31C639BD7353083F170A6A9199F49553E8535C0BCE'
+            Hash    = 'SHA256:575FE6E34A728139D08B2FDD47C3108B146E35DC242E9084B5B31D0D0B786008'
             Targets = @(
                 @{ CommandName = 'npm'; Native = $true }
                 @{ CommandName = 'npm.ps1'; Native = $true }
@@ -638,7 +638,7 @@
         @{
             Path    = 'nproc_completer/nproc_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:B150DBE69ECA0F2044423EC4BE0100B652F42942BBD56D728E948536A669BF44'
+            Hash    = 'SHA256:86DB744B653FFCDFB01EF73D3AF65807E86AFFEBCE10D8C09D0C7F6E4E214754'
             Targets = @(
                 @{ CommandName = 'nproc'; Native = $true }
                 @{ CommandName = 'nproc.exe'; Native = $true }
@@ -647,7 +647,7 @@
         @{
             Path    = 'numfmt_completer/numfmt_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:56807EF2A4A316440B5FDF17AA51C6D23CDFD9B9F878AEB38811EB8EBCA84B77'
+            Hash    = 'SHA256:426146F0F9DC0D35E42775DC00AAA185E955C4B8CB63476317BE6A785742FE0A'
             Targets = @(
                 @{ CommandName = 'numfmt'; Native = $true }
                 @{ CommandName = 'numfmt.exe'; Native = $true }
@@ -656,7 +656,7 @@
         @{
             Path    = 'od_completer/od_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:21AFB297E49E23EA650C00BD9DC4FD1E1A68A6B0069A6D8C05829135A14D3689'
+            Hash    = 'SHA256:D0D8651A3210265C732B43FFCC97B8F68CEA95BA797B79CB83C0863ADEB06883'
             Targets = @(
                 @{ CommandName = 'od'; Native = $true }
                 @{ CommandName = 'od.exe'; Native = $true }
@@ -665,7 +665,7 @@
         @{
             Path    = 'OhMyPosh_completer/OhMyPosh_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:404D76562EAE57D4DBCE9B60F9FB4FD6B159D652C3B6524ABA82E4C74145B3F6'
+            Hash    = 'SHA256:6040EC36F0E29CFB5037154A4309217754543A014C97A6F458704198F4FE363D'
             Targets = @(
                 @{ CommandName = 'oh-my-posh.exe'; Native = $true }
                 @{ CommandName = 'oh-my-posh'; Native = $true }
@@ -674,7 +674,7 @@
         @{
             Path    = 'ollama_completer/ollama_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:46FF84DFC344095AE58790A424980EFCD03AAF3BD85395540D6386F6C854B92F'
+            Hash    = 'SHA256:42F266B2F077C7B0D3401EA8028B10AAF7608832377E34AB1442225A73CB45E0'
             Targets = @(
                 @{ CommandName = 'ollama'; Native = $true }
                 @{ CommandName = 'ollama.exe'; Native = $true }
@@ -683,7 +683,7 @@
         @{
             Path    = 'onemd_completer/onemd_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:B2A208F3E5CF93FC26CC10570EEA60DBF04BB31517C3072DF69BCBDE464B623C'
+            Hash    = 'SHA256:8937CD379828A047A45E3438BCA4AB654A6981BBDBD593C803AB153745B867E7'
             Targets = @(
                 @{ CommandName = 'onemd'; Native = $true }
                 @{ CommandName = 'onemd.cmd'; Native = $true }
@@ -694,7 +694,7 @@
         @{
             Path    = 'opencode_completer/opencode_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:3759A8261A1013EB8989EB647A102BD72026B64800C786F82DE0C865781F5529'
+            Hash    = 'SHA256:DCF212ACE4F8FA9892F5E8CC928B6BAB48E5F9C2705F8E81333580E057577EDC'
             Targets = @(
                 @{ CommandName = 'opencode'; Native = $true }
                 @{ CommandName = 'opencode.exe'; Native = $true }
@@ -703,7 +703,7 @@
         @{
             Path    = 'paste_completer/paste_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:C84B966773AE7DF7BFD0344BFF438ADCD93023F549F759694283B4FE786A9A52'
+            Hash    = 'SHA256:8A130444D2D14703E1FB1F772292E707D9B19359156D9F537AD6369D18CC36AF'
             Targets = @(
                 @{ CommandName = 'paste'; Native = $true }
                 @{ CommandName = 'paste.exe'; Native = $true }
@@ -712,7 +712,7 @@
         @{
             Path    = 'pathchk_completer/pathchk_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:D7B9CBEF7D510E04122805EB686EC980322FCCAB11B7963FE43B06AB5C382565'
+            Hash    = 'SHA256:86BE90150F1BAF436F201428B5BB8BE826589762EE90A340C03BC35A11E598C5'
             Targets = @(
                 @{ CommandName = 'pathchk'; Native = $true }
                 @{ CommandName = 'pathchk.exe'; Native = $true }
@@ -721,7 +721,7 @@
         @{
             Path    = 'pi_completer/pi_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:8475C087E15C150D793F30A483C3188EB27015F09E2F7FEC4E412E31E21F2F69'
+            Hash    = 'SHA256:31D7AD9A37252327E358EB75EEC00097B942F7C9FAB719144CA7B741EC77B5F7'
             Targets = @(
                 @{ CommandName = 'pi'; Native = $true }
                 @{ CommandName = 'pi.cmd'; Native = $true }
@@ -763,7 +763,7 @@
         @{
             Path    = 'pr_completer/pr_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:51AFB5F14D6564AAA0C38523FA416227C5487D9CD0005A1251FA37A76B28D07E'
+            Hash    = 'SHA256:E0B4AA426D915E8488116E891A0570DAAB5332388079306E107783C27B6D38F5'
             Targets = @(
                 @{ CommandName = 'pr'; Native = $true }
                 @{ CommandName = 'pr.exe'; Native = $true }
@@ -781,7 +781,7 @@
         @{
             Path    = 'printf_completer/printf_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:44F8AE520A7EE6DC53CD469E73895980C1CFA6C5C419E909739E213231D47AF2'
+            Hash    = 'SHA256:C4E78372EFFC46F58DF5B73DCDCA4D8157F8912011722359D075C6B41CC25585'
             Targets = @(
                 @{ CommandName = 'printf'; Native = $true }
                 @{ CommandName = 'printf.exe'; Native = $true }
@@ -790,7 +790,7 @@
         @{
             Path    = 'procdump_completer/procdump_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:E08B1BEACE45220287F1024285130DCCE781145A5D096B950AB09713E89AE4B5'
+            Hash    = 'SHA256:58E94E6478C43480D134FCCF0D112D943A4F9F60085663A6A9DF13DFB92E6A6F'
             Targets = @(
                 @{ CommandName = 'procdump'; Native = $true }
                 @{ CommandName = 'procdump.exe'; Native = $true }
@@ -799,7 +799,7 @@
         @{
             Path    = 'psexec_completer/psexec_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:6A0AA71D42FE8C61E49762660B51A2D11E3C783086347C7050A44453FCF422E3'
+            Hash    = 'SHA256:9D3211109CF658B01EEC834FCAAC949B858AAA66D8668C512892DC8C6C818033'
             Targets = @(
                 @{ CommandName = 'psexec'; Native = $true }
                 @{ CommandName = 'psexec.exe'; Native = $true }
@@ -808,7 +808,7 @@
         @{
             Path    = 'psfile_completer/psfile_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:CC5DB441F30C8FD023FA3544B64E14247F524E208ACA7A7DEFA53EF52F201AF6'
+            Hash    = 'SHA256:2FCF2A2CF66A0E24AB9E58EB3CF8E3806ED48B489CB036942300CC5989F3EE64'
             Targets = @(
                 @{ CommandName = 'psfile'; Native = $true }
                 @{ CommandName = 'psfile.exe'; Native = $true }
@@ -817,7 +817,7 @@
         @{
             Path    = 'psgetsid_completer/psgetsid_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:128624EC7883D15CBD81A9531FAFF63AD471E9303C0DB1286B89C48DD8C0F801'
+            Hash    = 'SHA256:7C5D9202F8391C682E5C66A5C1807E19EFC3110F7BB1FDE39A5D9D4375799CB2'
             Targets = @(
                 @{ CommandName = 'psgetsid'; Native = $true }
                 @{ CommandName = 'PsGetsid.exe'; Native = $true }
@@ -826,7 +826,7 @@
         @{
             Path    = 'psinfo_completer/psinfo_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:73027337F9BBAA646999248E03ED7F2FCCEAE8C0EA365BBE1833E8926C8750C8'
+            Hash    = 'SHA256:5F7B344DDA545DE55A3CDD845F9C10A982FFF12CFA811F1F2A14E44DA65C8974'
             Targets = @(
                 @{ CommandName = 'psinfo'; Native = $true }
                 @{ CommandName = 'psinfo.exe'; Native = $true }
@@ -835,7 +835,7 @@
         @{
             Path    = 'pskill_completer/pskill_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:3BB734A86F01850E3F44935E588380C08D2E07D66B83F56B931BEAE35015AD6F'
+            Hash    = 'SHA256:E9F0D7756867C026767510771B3C17FF518926E7892AECB6AF92437FF94CB58E'
             Targets = @(
                 @{ CommandName = 'pskill'; Native = $true }
                 @{ CommandName = 'pskill.exe'; Native = $true }
@@ -844,7 +844,7 @@
         @{
             Path    = 'pslist_completer/pslist_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:61D7BF76D098F3775874AB93362EA4805925CC998FB7E8F1CE50378D837A8100'
+            Hash    = 'SHA256:876CA3AF94FE8873FA2E7A4BCAF1C7C06AC1A1AECBCA75E11F65FD5E8880A0BE'
             Targets = @(
                 @{ CommandName = 'pslist'; Native = $true }
                 @{ CommandName = 'pslist.exe'; Native = $true }
@@ -853,7 +853,7 @@
         @{
             Path    = 'psloglist_completer/psloglist_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:5968A69ADA7DC0D15FEED5AF677FE399AD6DFF3CB7E834A679B4975E09F8C7B5'
+            Hash    = 'SHA256:D3ABC4F01F02F097964C34928241C7F742AE052BC4ED094CD3C5DF2E984E2A03'
             Targets = @(
                 @{ CommandName = 'psloglist'; Native = $true }
                 @{ CommandName = 'psloglist.exe'; Native = $true }
@@ -862,7 +862,7 @@
         @{
             Path    = 'psmux_completer/psmux_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:A31CC999ECD90CBC958258F29255448A7C338AC5CEB11486F46F4BAAF5E5E70C'
+            Hash    = 'SHA256:C6D589E2E48ADC85E033E4F5548CC8A3C302BA969DDEDBF9D2AB73A9A9C9651A'
             Targets = @(
                 @{ CommandName = 'psmux'; Native = $true }
                 @{ CommandName = 'psmux.exe'; Native = $true }
@@ -871,7 +871,7 @@
         @{
             Path    = 'pspasswd_completer/pspasswd_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:9B4329AD94AC1861E248F3DEB9563B4904B252170677CBDB2741F31E983436A6'
+            Hash    = 'SHA256:D91A3B5033DBB726C29EA2ED9D9EB850E73593FA9BDBB8FA5A661FA976B43F72'
             Targets = @(
                 @{ CommandName = 'pspasswd'; Native = $true }
                 @{ CommandName = 'pspasswd.exe'; Native = $true }
@@ -880,7 +880,7 @@
         @{
             Path    = 'psping_completer/psping_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:641C6E150B64CE420D54D9F7A609BD3FC3C13E8FF6D815F73E2997DDAF7E701D'
+            Hash    = 'SHA256:133684A992812A7117B9C116D82839FC928BCCC5F52E991CDEF00FDA0A130CD3'
             Targets = @(
                 @{ CommandName = 'psping'; Native = $true }
                 @{ CommandName = 'psping.exe'; Native = $true }
@@ -889,7 +889,7 @@
         @{
             Path    = 'psservice_completer/psservice_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:E6E94955FA16E3708ACD6E1AF3D7EC3220E37C88934EA6B96D82C3246E6DE473'
+            Hash    = 'SHA256:488619B4CC0EAF6BA3EF0CD4602DD53D6F6C740E13132C4189A8D9902872CFD4'
             Targets = @(
                 @{ CommandName = 'psservice'; Native = $true }
                 @{ CommandName = 'psservice.exe'; Native = $true }
@@ -898,7 +898,7 @@
         @{
             Path    = 'psshutdown_completer/psshutdown_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:A23D83F4CB9F6BABD375723980D037E01486CABCA48D2358EA8444D046C112FE'
+            Hash    = 'SHA256:1857974AB0557C447CA031E017D9649C400103631830E7FB62215D8355A8C57A'
             Targets = @(
                 @{ CommandName = 'psshutdown'; Native = $true }
                 @{ CommandName = 'psshutdown.exe'; Native = $true }
@@ -907,7 +907,7 @@
         @{
             Path    = 'pssuspend_completer/pssuspend_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:E545199353F98E99B8F6AACEC0C8AB7B821AE4A87B4C08B62C5AAACCBF8B3B55'
+            Hash    = 'SHA256:020E3A3C8DB74A6240288BA1BE0FB712005C2D81E1D4B3BCA42AE686966E9B99'
             Targets = @(
                 @{ CommandName = 'pssuspend'; Native = $true }
                 @{ CommandName = 'pssuspend.exe'; Native = $true }
@@ -916,7 +916,7 @@
         @{
             Path    = 'ptx_completer/ptx_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:643BD28DF62865A5706B58D3DA4CB8F19ED3F203E9F548FB2713F658E97D9622'
+            Hash    = 'SHA256:F3DF07F78075A0618E192E8B2A951937D165F49C9358A8564FCC77CE0D7DF619'
             Targets = @(
                 @{ CommandName = 'ptx'; Native = $true }
                 @{ CommandName = 'ptx.exe'; Native = $true }
@@ -962,7 +962,7 @@
         @{
             Path    = 'readlink_completer/readlink_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:545732B1BEE33237846011C55B208C20B10843F69A26B2CBF36B34C7E63D149F'
+            Hash    = 'SHA256:C072F0A98221DED1C2A76F92581A6118D1335896A0DB284FD2FBCF5837193430'
             Targets = @(
                 @{ CommandName = 'readlink'; Native = $true }
                 @{ CommandName = 'readlink.exe'; Native = $true }
@@ -971,7 +971,7 @@
         @{
             Path    = 'realpath_completer/realpath_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:ABF4FF90F7F75910B15855FD417C65261716AA19AD640EAA60EA2E0A571B375F'
+            Hash    = 'SHA256:FC230C766D822CA8186B2392D21DFC4C72B8B674393D8D78F63AAD903603D8B4'
             Targets = @(
                 @{ CommandName = 'realpath'; Native = $true }
                 @{ CommandName = 'realpath.exe'; Native = $true }
@@ -980,7 +980,7 @@
         @{
             Path    = 'reg_completer/reg_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:95F905CF0AFE9EBBE84577DE2B7E02E4378518B2BA87624A1E5C879E1660E451'
+            Hash    = 'SHA256:807AA14493607C6071187A31A8DC267D64B016E81553E8EF9436C2DD1B67B6CC'
             Targets = @(
                 @{ CommandName = 'reg'; Native = $true }
                 @{ CommandName = 'reg.exe'; Native = $true }
@@ -1007,7 +1007,7 @@
         @{
             Path    = 'rg_completer/rg_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:047DD5F5794D7128755D6245FE92F173E2CB9F7821C0C45E589B7A5CC42D08A5'
+            Hash    = 'SHA256:F37E37092E6D14135E2A8CF8C132BC5C77D8B8CE6B589862BB349A5F4CDE3D64'
             Targets = @(
                 @{ CommandName = 'rg'; Native = $true }
                 @{ CommandName = 'rg.exe'; Native = $true }
@@ -1034,7 +1034,7 @@
         @{
             Path    = 'ru_completer/ru_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:9B3BCD5F1FE16AD93E8677BBAFDBE64CAF1B83EEE37738B57BB858A40BEEDABF'
+            Hash    = 'SHA256:3FBE00EBEA2D94B91184198B41BAE38CBAF993805B3C9EFF63FA9B73BEA51D66'
             Targets = @(
                 @{ CommandName = 'ru'; Native = $true }
                 @{ CommandName = 'ru.exe'; Native = $true }
@@ -1043,7 +1043,7 @@
         @{
             Path    = 'rustc_completer/rustc_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:0B5AB58B975AEB25BC6B92A69F713158D3F86E2F43CF890CDB8F88EC33784CDE'
+            Hash    = 'SHA256:61FF8CC5D4B87CA6F8CD26669E5E69D20FA2AC27CD03F5EF846A38BB8499CBA1'
             Targets = @(
                 @{ CommandName = 'rustc'; Native = $true }
                 @{ CommandName = 'rustc.exe'; Native = $true }
@@ -1052,7 +1052,7 @@
         @{
             Path    = 'rustfmt_completer/rustfmt_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:B7EE8E89C4D7F8176C8EF255C01234DDC40FF2F8F5113F657B84BF156AB5B416'
+            Hash    = 'SHA256:7417C51E9E10A3675919DF4F15F47549249E43193AD8668E57F47A1E336A376D'
             Targets = @(
                 @{ CommandName = 'rustfmt'; Native = $true }
                 @{ CommandName = 'rustfmt.exe'; Native = $true }
@@ -1061,7 +1061,7 @@
         @{
             Path    = 'rustup_completer/rustup_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:36DBC86F1917F83696E0BFC759B3596EDEE54B82280F70AB41917E7E68841419'
+            Hash    = 'SHA256:12DB5FA080D742AE61DA38D0D5D65D0573DE7696904C282AF60FD663F6E66DCF'
             Targets = @(
                 @{ CommandName = 'rustup'; Native = $true }
                 @{ CommandName = 'rustup.exe'; Native = $true }
@@ -1079,7 +1079,7 @@
         @{
             Path    = 'sc_completer/sc_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:C8822F09C12FC419FD6398CCECB655F56DA6D4F74D327C2C1BFB47EB6B8B4091'
+            Hash    = 'SHA256:7C9C3DA08305EF98FD0C01C762E19DB2DEAB43F6BBAE6D01F812D2A11740CFF7'
             Targets = @(
                 @{ CommandName = 'sc'; Native = $true }
                 @{ CommandName = 'sc.exe'; Native = $true }
@@ -1088,7 +1088,7 @@
         @{
             Path    = 'schtasks_completer/schtasks_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:62804DBBB4DFF3EFC9D95D99812876F14A86FAE9F3117914F5509E4BDF3BA3E1'
+            Hash    = 'SHA256:ADC3890C1A4F4DD117A04025E0BFAF67463ED30B6ADB5D0175E9C62A6BCAC70C'
             Targets = @(
                 @{ CommandName = 'schtasks'; Native = $true }
                 @{ CommandName = 'schtasks.exe'; Native = $true }
@@ -1097,7 +1097,7 @@
         @{
             Path    = 'scoop_completer/scoop_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:EEC15A068B9B9E1A81A96884866300F2B54C63451FBA57BCE6B3673F7C72DDA2'
+            Hash    = 'SHA256:EFDA866C4CCFA18D296F464541A9242F6E2A2FD8141ABFF1FE3C9B2AFAEC071F'
             Targets = @(
                 @{ CommandName = 'scoop'; Native = $true }
                 @{ CommandName = 'scoop.ps1'; Native = $true }
@@ -1116,7 +1116,7 @@
         @{
             Path    = 'sed_completer/sed_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:4D05CAE402C854341D08C93CEDA713EB5905573E627643DBEA1EBD8FB380E585'
+            Hash    = 'SHA256:FAD4801C08C38C8DA2EEF8F33E577C5CBDB129F15BA55C8C1292537132ACD402'
             Targets = @(
                 @{ CommandName = 'sed'; Native = $true }
                 @{ CommandName = 'sed.exe'; Native = $true }
@@ -1125,7 +1125,7 @@
         @{
             Path    = 'seq_completer/seq_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:AFF2A0D7FBA4B0E4496BED6016B1AC095F922564FA4D6602676F2FACEBDC069D'
+            Hash    = 'SHA256:DA0BFEA6BB72DB6D3392AA9714BFAFD664A9A3859842013F2F2ED8105B55E26A'
             Targets = @(
                 @{ CommandName = 'seq'; Native = $true }
                 @{ CommandName = 'seq.exe'; Native = $true }
@@ -1134,7 +1134,7 @@
         @{
             Path    = 'sha1sum_completer/sha1sum_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:C0D294721481EE700DE21A878DE5100314DD33D95853D9349B7B3B150843586D'
+            Hash    = 'SHA256:814BA0AA5DFF43C3C99CB79BDC86A55264FE9780CA36EF63A6DCF8C9086D81A0'
             Targets = @(
                 @{ CommandName = 'sha1sum'; Native = $true }
                 @{ CommandName = 'sha1sum.exe'; Native = $true }
@@ -1143,7 +1143,7 @@
         @{
             Path    = 'sha224sum_completer/sha224sum_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:92ADB892033A558410EC473CE8EDA2982AAE03190E83E86CD4CCB8F4C8276488'
+            Hash    = 'SHA256:E4176184638A46B1384459FF0DFD8690BC3739D0679F745BEE4EF2C32DD6960C'
             Targets = @(
                 @{ CommandName = 'sha224sum'; Native = $true }
                 @{ CommandName = 'sha224sum.exe'; Native = $true }
@@ -1152,7 +1152,7 @@
         @{
             Path    = 'sha256sum_completer/sha256sum_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:313B9DB5CBCBF0F295BCC9134037F0CBC2EA0522C742C1EC46B1B9FC7AF9CA59'
+            Hash    = 'SHA256:6A9B67472E3FCD7006CD6F04752BA0EB75D9BF5F51E30B0E3A48345AD900F8BD'
             Targets = @(
                 @{ CommandName = 'sha256sum'; Native = $true }
                 @{ CommandName = 'sha256sum.exe'; Native = $true }
@@ -1161,7 +1161,7 @@
         @{
             Path    = 'sha384sum_completer/sha384sum_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:C622AD5E0933910BAEFDD8DE8780BA79DE1BDAC9EC92D6AD0A55CAC9C6A53211'
+            Hash    = 'SHA256:4A4F9F703869D0AAEF8C76E519A780359C47E328454EB53885188DDEA775F302'
             Targets = @(
                 @{ CommandName = 'sha384sum'; Native = $true }
                 @{ CommandName = 'sha384sum.exe'; Native = $true }
@@ -1170,7 +1170,7 @@
         @{
             Path    = 'sha512sum_completer/sha512sum_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:D400A5B94F02F87AC4541071FF51013D36DA197C7EA8E9EDB1751C772F20752C'
+            Hash    = 'SHA256:09F51EBD97B3C9F00AE61B3A4BE7E64A7D727B61A88FA97AC3B3D46703871621'
             Targets = @(
                 @{ CommandName = 'sha512sum'; Native = $true }
                 @{ CommandName = 'sha512sum.exe'; Native = $true }
@@ -1188,7 +1188,7 @@
         @{
             Path    = 'shred_completer/shred_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:DD042A0AB07AC51429149C5666641B76F1D59BBA941080E1FC05B0C305C61080'
+            Hash    = 'SHA256:615CCF9DE90F26F5C500F2637958459D33B9DE3C6B82A073F41830ACB4BF4497'
             Targets = @(
                 @{ CommandName = 'shred'; Native = $true }
                 @{ CommandName = 'shred.exe'; Native = $true }
@@ -1197,7 +1197,7 @@
         @{
             Path    = 'shuf_completer/shuf_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:577CEEE4B22AAA5B28A366BD7BE181179859454F5D9829C09BFA0ED3BA0372E7'
+            Hash    = 'SHA256:97CBC0B6B8815302304E6C3CE881CD01D7C043991B7F9C0BF9C19E2DA797623A'
             Targets = @(
                 @{ CommandName = 'shuf'; Native = $true }
                 @{ CommandName = 'shuf.exe'; Native = $true }
@@ -1224,7 +1224,7 @@
         @{
             Path    = 'stat_completer/stat_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:853042D0050D1C47387CFC0D620F7E68A949719646C1F6312DCD86018520C98D'
+            Hash    = 'SHA256:63A1B8E2E829CDC9B461DFA59CF8808111A5E19350AA6196449F44A075207F25'
             Targets = @(
                 @{ CommandName = 'stat'; Native = $true }
                 @{ CommandName = 'stat.exe'; Native = $true }
@@ -1260,7 +1260,7 @@
         @{
             Path    = 'systeminfo_completer/systeminfo_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:DFDD410B32670D7C5DEC5CDA919ACA1A4CADC3D6A5F81C6B50E8E3D22C17C1E1'
+            Hash    = 'SHA256:1928F61042E0D00E5D7F171506352398EB14376F2BEE1F61391340CF317248DC'
             Targets = @(
                 @{ CommandName = 'systeminfo'; Native = $true }
                 @{ CommandName = 'systeminfo.exe'; Native = $true }
@@ -1296,7 +1296,7 @@
         @{
             Path    = 'tar_completer/tar_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:C1B457CF54A35EDA0BA0F5178BE8D407499D9D7F189A33ECF9A97E7183F177A9'
+            Hash    = 'SHA256:DC017E37032C999D343110AD85F8ABF103ABEF3CC3653A69CA2F5CCAD2B38752'
             Targets = @(
                 @{ CommandName = 'tar'; Native = $true }
                 @{ CommandName = 'tar.exe'; Native = $true }
@@ -1305,7 +1305,7 @@
         @{
             Path    = 'tasklist_completer/tasklist_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:AE6ACFB8F1F3D83E4C0CC4833384CFBA26BFEAE6C4F146D63EEB36C2C2B50E4D'
+            Hash    = 'SHA256:48F588D0FA2223B7BDE704722333FFB2B723BD29D1F3C8B3E64002B11AE7BA5F'
             Targets = @(
                 @{ CommandName = 'tasklist'; Native = $true }
                 @{ CommandName = 'tasklist.exe'; Native = $true }
@@ -1341,7 +1341,7 @@
         @{
             Path    = 'tr_completer/tr_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:4A8991CB3FC3042161E88661E7B91592FEFE5B89656572E87D2655545FED9153'
+            Hash    = 'SHA256:B1DE111ABBB24E9D166F4B5AA8CCB08DB71EF5AE7FE3AF7D73E7DC462C052BC1'
             Targets = @(
                 @{ CommandName = 'tr'; Native = $true }
                 @{ CommandName = 'tr.exe'; Native = $true }
@@ -1350,7 +1350,7 @@
         @{
             Path    = 'truncate_completer/truncate_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:D3825BEA84585D234DED2A1CA41ADBFCB6BB636C901A65F0480F054C37B688B5'
+            Hash    = 'SHA256:D2428491A6B240BD3DCB49E17D83206557A1A0D6BEF4C5308065A94AB4A97838'
             Targets = @(
                 @{ CommandName = 'truncate'; Native = $true }
                 @{ CommandName = 'truncate.exe'; Native = $true }
@@ -1368,7 +1368,7 @@
         @{
             Path    = 'tsort_completer/tsort_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:EF3F40CF083F9886F8CEB402D1AC18424F1D44DD1A24F6AB2131BF27A5E5318E'
+            Hash    = 'SHA256:F00A9996B6DC306E55028DD27D26C40DEC63EAECDF4D464A8ED191617DF6A710'
             Targets = @(
                 @{ CommandName = 'tsort'; Native = $true }
                 @{ CommandName = 'tsort.exe'; Native = $true }
@@ -1377,7 +1377,7 @@
         @{
             Path    = 'tty_completer/tty_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:BF3EB9D7A0395846F8A650BE7861129815DC15E93338C2CBFD5BE821FB801F94'
+            Hash    = 'SHA256:81F1F0CEC46FE91102E168565110262A9970BCCD0EA768532BDCA7A140F39BEA'
             Targets = @(
                 @{ CommandName = 'tty'; Native = $true }
                 @{ CommandName = 'tty.exe'; Native = $true }
@@ -1386,7 +1386,7 @@
         @{
             Path    = 'uname_completer/uname_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:81EDC8909451E1F8517BCA0869CE3281D473A759C814197EDB09FC6869459F1E'
+            Hash    = 'SHA256:C1E3DA94E9D6D44AEAA06C4C1301D1A111734E4BB3B4353DEE2BAA95A019D47D'
             Targets = @(
                 @{ CommandName = 'uname'; Native = $true }
                 @{ CommandName = 'uname.exe'; Native = $true }
@@ -1404,7 +1404,7 @@
         @{
             Path    = 'uniq_completer/uniq_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:CF5FC30CAFB4105B73AB1417B77F5493EE73A7EA2A373DA97D3EC2816728B0C0'
+            Hash    = 'SHA256:B03DEF8179D336B33518FC256B8607171D87ACFCB5A0A27355A05D28EBB2D136'
             Targets = @(
                 @{ CommandName = 'uniq'; Native = $true }
                 @{ CommandName = 'uniq.exe'; Native = $true }
@@ -1413,7 +1413,7 @@
         @{
             Path    = 'unlink_completer/unlink_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:B1E6B2CB62AC49FC170A8A5E041FF3E810155C1101C0371DDD3220BA9FF65E3F'
+            Hash    = 'SHA256:FE0E71482B4B564ACAFF2F8ADBE40F35FFBD6480854E463E7A9B928D1A9585DD'
             Targets = @(
                 @{ CommandName = 'unlink'; Native = $true }
                 @{ CommandName = 'unlink.exe'; Native = $true }
@@ -1442,7 +1442,7 @@
         @{
             Path    = 'vdir_completer/vdir_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:CB53A8C8A5D9BCDEB799C68F7EF42B5B514194BD4BE1371120457E55CA2E7442'
+            Hash    = 'SHA256:311905B541E7C9335880F5BB4C3780B0A7F8555F168AEC104F3676723D0D30D1'
             Targets = @(
                 @{ CommandName = 'vdir'; Native = $true }
                 @{ CommandName = 'vdir.exe'; Native = $true }
@@ -1469,7 +1469,7 @@
         @{
             Path    = 'wevtutil_completer/wevtutil_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:DBE6750149A5025CEE5E24EFD30C3EA1AB3AD25861BCD85DE0C46005612235F2'
+            Hash    = 'SHA256:7D7A1B86A1B29489E9772898A21D60584917B1373C9950F66C15E5C86A55481B'
             Targets = @(
                 @{ CommandName = 'wevtutil'; Native = $true }
                 @{ CommandName = 'wevtutil.exe'; Native = $true }
@@ -1568,7 +1568,7 @@
         @{
             Path    = 'xargs_completer/xargs_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:E9FC20CF781A55B8E85F2573FC154DD194C26B14C2EE4F87CDF5A2274128A938'
+            Hash    = 'SHA256:431F8513615D090AEF616977C29C0395817CCD71F4780FCF2F2973574EA3E119'
             Targets = @(
                 @{ CommandName = 'xargs'; Native = $true }
                 @{ CommandName = 'xargs.exe'; Native = $true }
@@ -1577,7 +1577,7 @@
         @{
             Path    = 'xcopy_completer/xcopy_completer.ps1'
             Trusted = $false
-            Hash    = 'SHA256:FB4E2EC9DC8085FF2CC3F93E6610B5AF2A5B3E64ABF4364F27AD3F4D9E68DB46'
+            Hash    = 'SHA256:DD30265AADE9AB47CF485DB09C993724500E3AEC1C7514EBD023BBBD3554773E'
             Targets = @(
                 @{ CommandName = 'xcopy'; Native = $true }
                 @{ CommandName = 'xcopy.exe'; Native = $true }
