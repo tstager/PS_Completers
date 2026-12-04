@@ -60,7 +60,7 @@ The script resolves the executable with `Get-GawkExecutablePath`, trying:
 - `awk.exe`
 - `awk`
 
-If an executable is available, `Get-GawkHelpText` runs:
+Each name is resolved as an application only, so a `gawk.ps1`, function or alias of that name is never run on Tab. If an executable is available, `Get-GawkHelpText` runs:
 
 ```powershell
 gawk --help
@@ -147,7 +147,7 @@ The completer also supports:
 - attached short-value forms such as `-fscript.awk`, `-F,`, and `-lname`
 - long `--option=value` forms when the option allows equals syntax
 
-Path completions extend the text the user typed: an empty word lists the current directory by name (never as absolute paths), a trailing separator (`.\`, `sub\`, `..\`) lists that directory's children, and a rooted prefix keeps the drive.
+Path completions extend the text the user typed: an empty word lists the current directory by name (never as absolute paths), a trailing separator (`.\`, `sub\`, `..\`) lists that directory's children, and a rooted prefix keeps the drive. Only local directories are enumerated: a UNC path in either slash spelling (`\\host\share`, `//host/share`, the bare host `//host` included) or a path on a network drive is echoed unchanged and never looked up. A UNC word in a slot with no path completion of its own (the program text, or an operand before it) is echoed too, so PowerShell's own file completion never looks the host up.
 
 ## Key completion behaviors / supported values
 

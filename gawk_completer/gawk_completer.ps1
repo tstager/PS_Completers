@@ -92,8 +92,9 @@ function Get-GawkExecutablePath {
     }
     $candidates += @('gawk.exe', 'gawk', 'awk.exe', 'awk')
 
+    # Only an application is started: a gawk.ps1, function or alias of that name never runs on Tab.
     foreach ($candidate in $candidates | Select-Object -Unique) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($command) {
             $script:GawkCompletionCatalog.ExecutablePath = $command.Source
             break
@@ -915,6 +916,44 @@ function Get-GawkCurrentWord {
     $WordToComplete
 }
 
+function Test-GawkLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+        if ($provider.Name -ne 'FileSystem') {
+            return $false
+        }
+
+        # A drive-less rooted path ('FileSystem::\dir') names the current location's root.
+        $fullPath = [System.IO.Path]::GetFullPath($resolved, $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath)
+        $root = [System.IO.Path]::GetPathRoot($fullPath)
+        if ($fullPath -match '^[\\/]{2}' -or [string]::IsNullOrEmpty($root)) {
+            return $false
+        }
+
+        [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+    } catch {
+        # An unknown drive, provider or root is an expected miss while completing, not a fault
+        # to leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        $false
+    }
+}
+
 function Get-GawkPathCompletions {
     param(
         [string]$InputText,
@@ -947,6 +986,19 @@ function Get-GawkPathCompletions {
 
         $leaf = Split-Path -Path $trimmedInput -Leaf
         $prefixText = $trimmedInput.Substring(0, $trimmedInput.Length - $leaf.Length)
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word (a
+    # quoted 'NAME=' included), so PowerShell's own file completion does not retry the location.
+    # The typed word is tested too: Split-Path turns the parent of '//host' into '\'.
+    $typedLocation = if ([string]::IsNullOrWhiteSpace($trimmedInput)) { '.' } else { $trimmedInput }
+    if (-not (Test-GawkLocalDirectory -Path $typedLocation) -or -not (Test-GawkLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($trimmedInput)) {
+            return @()
+        }
+
+        $typedText = if ($LiteralPrefix) { $text.Substring(0, 1) + $LiteralPrefix + $text.Substring(1) } else { $text }
+        return New-GawkCompletionResult -CompletionText ($AttachedPrefix + $typedText) -ListItemText ($AttachedPrefix + $typedText) -ResultType 'ParameterValue' -ToolTip $typedText
     }
 
     $filter = [System.Management.Automation.WildcardPattern]::Escape($leaf) + '*'
@@ -1390,8 +1442,34 @@ function Get-GawkWordCompletions {
     @(Get-GawkPositionalCompletions -State $State -CurrentWord $CurrentWord)
 }
 
+function Get-GawkUncEchoResult {
+    # PowerShell's own file completion runs on any word no slot answers (the program text, an
+    # operand before it), and on a UNC word it would contact the host. Such a word (bare, quoted,
+    # provider-qualified or after '--opt=') is echoed exactly as typed instead.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            if ($extent.Text -match '^(?:--?[^=]+=)?[''"\u2018-\u201E]?(?:(?:Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+                [System.Management.Automation.CompletionResult]::new($extent.Text, $extent.Text, 'ProviderItem', $extent.Text)
+            }
+
+            return
+        }
+    }
+}
+
 Register-ArgumentCompleter -Native -CommandName @('gawk', 'gawk.exe', 'awk', 'awk.exe') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
-    Complete-GawkNative -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition
+    $results = @(Complete-GawkNative -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition)
+    if ($results.Count -gt 0) {
+        return $results
+    }
+
+    Get-GawkUncEchoResult -CommandAst $commandAst -CursorPosition $cursorPosition
 }
