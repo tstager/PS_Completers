@@ -106,6 +106,10 @@ Free-form slots intentionally use placeholders (for an empty value) to suppress 
 - `--add-mcp`
 - `tunnel rename <name>`
 
+A placeholder is menu text: accepting one inserts it single-quoted (`'<name>'`), one literal argument to replace, never redirection syntax.
+
+Path completion enumerates local directories only. A UNC path in either slash spelling (`\\host\share`, `//host/share`) or a path on a network drive is echoed unchanged and never looked up. A provider-qualified path (`FileSystem::\\host\share`) is treated like its bare form, and a UNC word in a slot with no path completion of its own (`tunnel \\host\share`) is echoed too, so PowerShell's own file completion never looks the host up.
+
 ## Usage examples
 
 ```powershell

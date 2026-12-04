@@ -337,10 +337,11 @@ function Resolve-CodeInsidersCommandName {
     $cache.CommandPathProbed = $true
     $cache.CommandPath = $null
 
+    # Only an application is started: a code-insiders.ps1, function or alias never runs on Tab.
     foreach ($name in @('code-insiders.cmd', 'code-insiders')) {
-        $command = Get-Command -Name $name -ErrorAction Ignore | Select-Object -First 1
+        $command = Get-Command -Name $name -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($command) {
-            $cache.CommandPath = if ($command.Source) { $command.Source } else { $command.Name }
+            $cache.CommandPath = $command.Source
             break
         }
     }
@@ -478,8 +479,10 @@ function Test-CodeInsidersPathLikeInput {
         return $false
     }
 
+    # A provider-qualified FileSystem path ('FileSystem::\\host\share') is classified like its
+    # bare form, so it reaches the local-directory guard too.
     $cleanValue = ConvertFrom-CodeInsidersTypedWord -Value $Value
-    $cleanValue -match '^(?:\.{1,2}[\\/]|[\\/]|~[\\/]|[A-Za-z]:|\\\\)'
+    $cleanValue -match '^(?:(?:Microsoft\.PowerShell\.Core\\)?FileSystem::)?(?:\.{1,2}[\\/]|[\\/]|~[\\/]|[A-Za-z]:)'
 }
 
 function Get-CodeInsidersTokenText {
@@ -644,7 +647,7 @@ function Get-CodeInsidersProfileResults {
     }
 
     if ([string]::IsNullOrWhiteSpace($CurrentValue)) {
-        [void]$results.Add((New-CodeInsidersCompletionResult -CompletionText ($Prefix + '<profile>') -ToolTip 'Profile name.' -ListItemText '<profile>'))
+        [void]$results.Add((New-CodeInsidersCompletionResult -CompletionText ($Prefix + "'<profile>'") -ToolTip 'Profile name.' -ListItemText '<profile>'))
     }
 
     # Profile names are case-sensitive in the CLI, so no case-insensitive dedupe here.
@@ -738,6 +741,44 @@ function Get-CodeInsidersCommandState {
     }
 }
 
+function Test-CodeInsidersLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+        if ($provider.Name -ne 'FileSystem') {
+            return $false
+        }
+
+        # A drive-less rooted path ('FileSystem::\dir') names the current location's root.
+        $fullPath = [System.IO.Path]::GetFullPath($resolved, $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath)
+        $root = [System.IO.Path]::GetPathRoot($fullPath)
+        if ($fullPath -match '^[\\/]{2}' -or [string]::IsNullOrEmpty($root)) {
+            return $false
+        }
+
+        [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+    } catch {
+        # An unknown drive, provider or root is an expected miss while completing, not a fault
+        # to leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        $false
+    }
+}
+
 function Get-CodeInsidersPathCompletions {
     param(
         [string]$InputPath,
@@ -764,6 +805,16 @@ function Get-CodeInsidersPathCompletions {
             $parent = '.'
         }
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-CodeInsidersLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return New-CodeInsidersCompletionResult -CompletionText ($Prefix + $InputPath) -ToolTip $InputPath -ListItemText $InputPath
     }
 
     $filter = [System.Management.Automation.WildcardPattern]::Escape($leaf) + '*'
@@ -808,9 +859,10 @@ function New-CodeInsidersLiteralValueResults {
         [string]$Prefix = ''
     )
 
+    # A placeholder is shown as typed but inserted as one quoted literal, never as syntax.
     if ([string]::IsNullOrWhiteSpace($CurrentValue)) {
         return @(
-            New-CodeInsidersCompletionResult -CompletionText ($Prefix + $Placeholder) -ToolTip $ToolTip -ListItemText $Placeholder
+            New-CodeInsidersCompletionResult -CompletionText ($Prefix + (ConvertTo-CodeInsidersQuotedValue -Value $Placeholder)) -ToolTip $ToolTip -ListItemText $Placeholder
         )
     }
 
@@ -859,7 +911,7 @@ function Get-CodeInsidersStringValueResults {
         }
 
         if ($Placeholder) {
-            [void]$results.Add((New-CodeInsidersCompletionResult -CompletionText ($Prefix + $Placeholder) -ToolTip $ToolTip -ListItemText $Placeholder))
+            [void]$results.Add((New-CodeInsidersCompletionResult -CompletionText ($Prefix + (ConvertTo-CodeInsidersQuotedValue -Value $Placeholder)) -ToolTip $ToolTip -ListItemText $Placeholder))
         }
 
         return @(Get-CodeInsidersDistinctResults -Results @($results.ToArray()))
@@ -970,7 +1022,7 @@ function Get-CodeInsidersRootInputResults {
     $results = @()
     if ([string]::IsNullOrWhiteSpace($CurrentValue)) {
         $results += New-CodeInsidersCompletionResult -CompletionText ($Prefix + '-') -ToolTip 'Read input from stdin.' -ListItemText '-'
-        $results += New-CodeInsidersCompletionResult -CompletionText ($Prefix + '<path>') -ToolTip 'Open a file or folder path.' -ListItemText '<path>'
+        $results += New-CodeInsidersCompletionResult -CompletionText ($Prefix + "'<path>'") -ToolTip 'Open a file or folder path.' -ListItemText '<path>'
         return $results
     }
 
@@ -1149,8 +1201,34 @@ function Complete-CodeInsidersNative {
     @(Get-CodeInsidersDistinctResults -Results @($results.ToArray()))
 }
 
+function Get-CodeInsidersUncEchoResult {
+    # PowerShell's own file completion runs on any word no slot answers, and on a UNC word it
+    # would contact the host. Such a word (bare, quoted, provider-qualified or after '--opt=') is
+    # echoed exactly as typed instead.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            if ($extent.Text -match '^(?:--?[^=]+=)?[''"\u2018-\u201E]?(?:(?:Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+                New-CodeInsidersCompletionResult -CompletionText $extent.Text -ToolTip $extent.Text -ListItemText $extent.Text
+            }
+
+            return
+        }
+    }
+}
+
 Register-ArgumentCompleter -Native -CommandName @('code-insiders', 'code-insiders.cmd') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
-    Complete-CodeInsidersNative -CommandAst $commandAst -CursorPosition $cursorPosition
+    $results = @(Complete-CodeInsidersNative -CommandAst $commandAst -CursorPosition $cursorPosition)
+    if ($results.Count -gt 0) {
+        return $results
+    }
+
+    Get-CodeInsidersUncEchoResult -CommandAst $commandAst -CursorPosition $cursorPosition
 }
