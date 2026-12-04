@@ -135,7 +135,7 @@ The completer still avoids risky probing such as `Test-Path` or command executio
 
 ## Placeholder strategy
 
-To suppress noisy filesystem fallback in free-form slots, the completer emits explicit placeholder values such as:
+To suppress noisy filesystem fallback in free-form slots, the completer offers placeholders as menu labels. `<` is a PowerShell redirection, so accepting one inserts an empty quoted value (`''`) or keeps the typed `/X:` prefix. The labels include:
 
 - `<search-string>`
 - `/A:<hh>`
