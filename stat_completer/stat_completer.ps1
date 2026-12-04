@@ -11,8 +11,11 @@ function Get-StatCompletionOptions {
 
     $fallbackOptions = @('-L', '--dereference', '-f', '--file-system', '-t', '--terse', '-c', '--format', '--printf', '-h', '--help', '-V', '--version', '-r', '-s')
     # Application-only lookup: a missing name never triggers module auto-load discovery.
-    # The fallback list cached below is the session's negative cache when stat is absent.
-    $command = Get-Command -Name 'stat.exe', 'stat' -CommandType Application -ErrorAction Ignore | Select-Object -First 1
+    # The fallback list cached below is the session's negative cache when stat is absent. A
+    # native executable only: a stat.cmd or stat.bat is an Application to PowerShell too.
+    $command = Get-Command -Name 'stat.exe', 'stat' -CommandType Application -ErrorAction Ignore |
+        Where-Object { $_.Extension -eq '.exe' -or -not $_.Extension } |
+        Select-Object -First 1
     $helpOutput = ''
     if ($null -ne $command) {
         try {
@@ -196,7 +199,12 @@ function Test-StatLocalDirectory {
 }
 
 function Get-StatPathCompletions {
-    param([string]$InputPath)
+    # InputPath is the word up to the cursor; EchoText is the whole word, the text PowerShell
+    # replaces, so an echo never drops what follows the cursor.
+    param(
+        [string]$InputPath,
+        [string]$EchoText
+    )
 
     $cleanInput = ConvertFrom-StatTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
@@ -223,7 +231,7 @@ function Get-StatPathCompletions {
             return @()
         }
 
-        return New-StatCompletionResult -CompletionText $InputPath -ListItemText $InputPath -ResultType 'ParameterValue' -ToolTip $InputPath
+        return New-StatCompletionResult -CompletionText $EchoText -ListItemText $EchoText -ResultType 'ParameterValue' -ToolTip $EchoText
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
@@ -291,7 +299,8 @@ function Get-StatFormatSequence {
         )
     }
 
-    @($values) + @(@{ Text = '<format>'; Tip = 'Custom stat format.' })
+    # <format> is menu text only; accepting it inserts an empty quoted format to edit.
+    @($values) + @(@{ Text = ''; List = '<format>'; Tip = 'Custom stat format.' })
 }
 
 function Test-StatFileSystemMode {
@@ -388,16 +397,6 @@ function Get-StatOptionValueCompletions {
     }
 
     $spec = $table[$option]
-    if ($spec -is [string] -and $spec -eq 'path') {
-        # An attached path is quoted as a whole word ('--opt=a b'): --opt='a b' is not one constant.
-        $pathQuote = if ($prefix -match '^[''"\u2018-\u201E]') { $prefix.Substring(0, 1) } else { '' }
-        return @(
-            foreach ($result in Get-StatPathCompletions -InputPath $prefix) {
-                $text = if ($attached) { ConvertTo-StatQuotedValue -Value ($attached + $result.ListItemText) -QuoteChar $pathQuote } else { $result.CompletionText }
-                New-StatCompletionResult -CompletionText $text -ListItemText $result.ListItemText -ResultType 'ProviderItem' -ToolTip $result.ToolTip
-            }
-        )
-    }
 
     # A quoted value ('%, --format="%) matches without its quotes; the candidate keeps
     # the user's quote character and closes it.
@@ -418,11 +417,14 @@ function Get-StatOptionValueCompletions {
                     "'" + $entry.Text.Replace("'", "''") + "'"
                 } elseif ($quote -eq '"') {
                     '"' + ($entry.Text -replace '([`"$])', '`$1') + '"'
-                } else {
+                } elseif ($entry.Text) {
                     $entry.Text
+                } else {
+                    "''"
                 }
 
-                New-StatCompletionResult -CompletionText ($attached + $text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                $listText = if ($entry.ContainsKey('List')) { $entry.List } else { $entry.Text }
+                New-StatCompletionResult -CompletionText ($attached + $text) -ListItemText $listText -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
@@ -456,17 +458,26 @@ function Complete-Stat {
 
     $currentWord = Get-StatCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
 
-    $state = Get-StatSettledState -CommandAst $commandAst -CursorPosition $cursorPosition
-    if ($state.Terminated) {
-        return Get-StatPathCompletions -InputPath $currentWord
-    }
-
+    # The whole word under the cursor, the text PowerShell replaces. The parser splits
+    # '@//host/share' into '@' and '//host/share', while PowerShell replaces both.
     $rawWord = ''
+    $previous = $null
     foreach ($element in $commandAst.CommandElements) {
         if ($element.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $element.Extent.EndOffset) {
             $rawWord = $element.Extent.Text
+            if ($null -ne $previous -and $previous.Extent.Text -eq '@' -and $previous.Extent.EndOffset -eq $element.Extent.StartOffset -and $rawWord -match '^[\\/]') {
+                $rawWord = '@' + $rawWord
+            }
+
             break
         }
+
+        $previous = $element
+    }
+
+    $state = Get-StatSettledState -CommandAst $commandAst -CursorPosition $cursorPosition
+    if ($state.Terminated) {
+        return Get-StatPathCompletions -InputPath $currentWord -EchoText $rawWord
     }
 
     $optionValues = @(Get-StatOptionValueCompletions -commandAst $commandAst -PendingOption $state.PendingOption -CurrentWord $currentWord -RawWord $rawWord)
@@ -488,7 +499,7 @@ function Complete-Stat {
         )
     }
 
-    Get-StatPathCompletions -InputPath $currentWord
+    Get-StatPathCompletions -InputPath $currentWord -EchoText $rawWord
 }
 
 Register-ArgumentCompleter -Native -CommandName 'stat', 'stat.exe' -ScriptBlock {

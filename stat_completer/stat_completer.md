@@ -58,7 +58,7 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 
 ## How completion works
 
-- Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. The tool is looked up once per session as an application only (`stat.exe`/`stat` on `PATH`), so a missing tool costs one lookup and never triggers module auto-load discovery; the static fallback list is then cached as the session's answer, and the format-sequence slots are served from the static tables without another lookup. The description text of each help line becomes the completion tooltip.
+- Option names come from the installed tool's `--help` output, parsed once per session and cached in script scope. The tool is looked up once per session as an application only (`stat.exe`/`stat` on `PATH`; a `stat.cmd`/`stat.bat` batch file is never started), so a missing tool costs one lookup and never triggers module auto-load discovery; the static fallback list is then cached as the session's answer, and the format-sequence slots are served from the static tables without another lookup. The description text of each help line becomes the completion tooltip.
 - Option matching is case-sensitive, so case-distinct short options such as `-d` and `-D` are both offered.
 - Value-bearing options complete their documented values in the separate form (`--opt value`), the attached form (`--opt=value`) and for a partially typed value. Path-valued options use the script's own path completion. See the table below.
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped.
@@ -67,13 +67,13 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - The current word is the command element under the cursor, cut at the cursor, so completion works when the command is not the first statement on the line and an unterminated quoted word stays one word.
 - The option that owns a value slot is read from the words left of the cursor, so `stat --cached a<Tab> input.txt` still offers `always`. A value slot owns its word: a format or MODE with no matching suggestion (`stat -c fmt`) is echoed back, so a file such as `fmt.txt` is never offered in its place.
 - After a standalone `--` (other than a separate option value) every word is an operand: `stat -- --format <Tab>` offers files, not format sequences.
-- Only a local file system directory is enumerated: a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server/share` or `/\server\share`), a mapped network drive or another provider is echoed back as typed, so neither the completer nor PowerShell's own file completion touches it.
+- Only a local file system directory is enumerated: a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server/share` or `/\server\share`), a mapped network drive or another provider is echoed back as typed, so neither the completer nor PowerShell's own file completion touches it. The echo is the whole word, text after the cursor included, since PowerShell replaces the whole word.
 - The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Option values
 
 - `--cached`: `always`, `never`, `default`
-- `-c`, `--format`, `--printf`: the format sequences parsed from the same `--help` text (GNU `  %a   desc` and uutils ``  -`%a`: desc`` shapes), with the help description as tooltip, plus `<format>`. When `-f`, a prefix of `--file-system`, or a short cluster with `f` before any `c` (such as `-Lf`) appears before `--`, the file-system sequence block is offered instead of the file block. Static fallbacks (9 file sequences, the 12 file-system sequences) apply when the tool is absent.
+- `-c`, `--format`, `--printf`: the format sequences parsed from the same `--help` text (GNU `  %a   desc` and uutils ``  -`%a`: desc`` shapes), with the help description as tooltip, plus `<format>` (menu text only; accepting it inserts an empty `''` format to edit). When `-f`, a prefix of `--file-system`, or a short cluster with `f` before any `c` (such as `-Lf`) appears before `--`, the file-system sequence block is offered instead of the file block. Static fallbacks (9 file sequences, the 12 file-system sequences) apply when the tool is absent.
 - A quoted value (`-c '%`, `--format="%`) matches without its quote; each candidate keeps the quote character the user typed and closes it, so `-c '%` completes to `'%a'` and `--format="%` to `--format="%a"`.
 
 ## Representative validation scenarios
