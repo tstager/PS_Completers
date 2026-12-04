@@ -12,7 +12,7 @@ function Get-FmtCompletionOptions {
     $fallbackOptions = @('-c', '--crown-margin', '-s', '--split-only', '-t', '--tagged-paragraph', '-u', '--uniform-spacing', '-w', '--width', '-h', '--help', '-V', '--version')
     $commandCandidates = @('fmt.exe', 'fmt')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -119,17 +119,22 @@ function New-FmtCompletionResult {
 }
 
 function ConvertFrom-FmtTypedWord {
-    # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
-    # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes.
+    # The value of a typed word. A word opened with a quote (ASCII or typographic) or holding a
+    # backtick is read by the PowerShell tokenizer, which drops the quotes and undoes the
+    # escapes, so `\\host\share reads as the UNC path PowerShell passes on.
     param([string]$Value)
 
-    if ($Value -notmatch '^[''"\u2018-\u201E]') {
+    if ($Value -notmatch '^[''"\u2018-\u201E]|`') {
         return $Value
     }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens[0] -isnot [System.Management.Automation.Language.StringToken]) {
+        return $Value
+    }
+
     $tokens[0].Value
 }
 
@@ -213,8 +218,68 @@ function Get-FmtArgumentState {
     }
 }
 
+function Get-FmtCurrentTokenTail {
+    # The part of the word under the cursor that lies right of it. PowerShell replaces the whole
+    # word with a completion, so an echo that leaves the line unchanged ends with this text.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-FmtLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    # Two leading separators make a UNC path on Windows only; elsewhere //usr is the path /usr.
+    if ($IsWindows -and $Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or ($IsWindows -and $resolved -match '^[\\/]{2}')) {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-FmtPathCompletions {
-    param([string]$InputPath)
+    # $Tail is the part of the word right of the cursor, kept in the echo of a nonlocal word.
+    param(
+        [string]$InputPath,
+        [string]$Tail = ''
+    )
 
     $cleanInput = ConvertFrom-FmtTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
@@ -222,7 +287,9 @@ function Get-FmtPathCompletions {
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
         $parent = '.'
         $leaf = ''
-    } elseif ($cleanInput -match '[\\/]+$') {
+    } elseif ($cleanInput -match '[\\/]+$' -or ($IsWindows -and $cleanInput -match '^[\\/]{2}')) {
+        # A UNC word (\\host, //host/share/x) is its own parent: Split-Path reads //host as the
+        # local root \.
         $parent = $cleanInput
         $leaf = ''
     } else {
@@ -236,6 +303,18 @@ function Get-FmtPathCompletions {
 
     # The directory part exactly as typed ('.\', '../', 'dir/'), kept on every candidate.
     $typedDir = if ([string]::IsNullOrWhiteSpace($cleanInput)) { '' } else { $cleanInput.Substring(0, $cleanInput.Length - $leaf.Length) }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-FmtLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        # PowerShell replaces the whole word, so the echo keeps the text right of the cursor.
+        $echo = $InputPath + $Tail
+        return New-FmtCompletionResult -CompletionText $echo -ListItemText $echo -ResultType 'ParameterValue' -ToolTip $echo
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -401,11 +480,12 @@ function Complete-Fmt {
     )
 
     $currentWord = Get-FmtCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $tail = Get-FmtCurrentTokenTail -CommandAst $commandAst -CursorPosition $cursorPosition
     $state = Get-FmtArgumentState -CommandAst $commandAst -CursorPosition $cursorPosition
 
     # After a committed '--' every word is a FILE operand, dash-leading ones included.
     if ($state.Terminated) {
-        return Get-FmtPathCompletions -InputPath $currentWord
+        return Get-FmtPathCompletions -InputPath $currentWord -Tail $tail
     }
 
     $optionValues = @(Get-FmtOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord)
@@ -440,7 +520,7 @@ function Complete-Fmt {
         return Complete-FmtShortFlagCluster -CurrentWord $currentWord
     }
 
-    Get-FmtPathCompletions -InputPath $currentWord
+    Get-FmtPathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'fmt', 'fmt.exe' -ScriptBlock {
