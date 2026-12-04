@@ -12,7 +12,7 @@ function Get-TsortCompletionOptions {
     $fallbackOptions = @('-o', '--output', '--help', '--version')
     $commandCandidates = @('tsort.exe', 'tsort')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -202,6 +202,13 @@ function Get-TsortPathCompletions {
 
     $cleanInput = ConvertFrom-TsortTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
+
+    # A UNC path in any spelling (\\host, //host, /\host\share), a bare host included, gets the
+    # whole typed word back before Split-Path sees it (Split-Path turns //host into \), so
+    # neither this completer nor PowerShell's own file completion reaches the share.
+    if ($cleanInput -match '^[\\/]{2}') {
+        return @(New-TsortCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.')
+    }
 
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
         $parent = '.'
