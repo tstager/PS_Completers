@@ -192,7 +192,12 @@ BeforeDiscovery {
         @{ Script = 'apm'; Source = 'review: C2 outside the ledger'; Lines = @('apm install ', 'apm install -- ') }
         @{ Script = 'opencode'; Source = 'review: C2 outside the ledger'; Lines = @('opencode run ', 'opencode run -- ') }
         @{ Script = 'cargo_binstall'; Source = 'review: C2 outside the ledger'; Lines = @('cargo-binstall ') }
-        @{ Script = 'claude'; Source = 'review: C2 outside the ledger'; Lines = @('claude --name ', 'claude --max-budget-usd ', 'claude --name=') }
+        @{ Script = 'claude'; Source = 'review: C2 outside the ledger'; Lines = @(
+                'claude --name ', 'claude --max-budget-usd ', 'claude --name=', 'claude attach ', 'claude install ', 'claude ultrareview ',
+                'claude mcp add ', 'claude mcp add srv ', 'claude mcp add srv cmd ', 'claude mcp add-json srv ', 'claude mcp get ',
+                'claude plugin install ', 'claude plugin details ', 'claude plugin eval ', 'claude plugin marketplace add ', 'claude plugin marketplace remove ') }
+        # With no distribution listed, the empty slot offers its placeholder.
+        @{ Script = 'wslconfig'; Source = 'review: C2 regression'; StubName = 'wslconfig-none'; Lines = @('wslconfig /s ', 'wslconfig /setdefault ', 'wslconfig /t ', 'wslconfig /u ') }
     )
 }
 
@@ -365,6 +370,12 @@ Describe 'Completers insert literal arguments (ledger C1 and C2)' {
                     function global:Get-WslConfigDistributionNames { $global:Fx }
                 }
             }
+            'wslconfig-none' = @{
+                Setup = {
+                    function global:Invoke-WslConfigList { }
+                    function global:Get-WslConfigDistributionNames { }
+                }
+            }
             wslc       = @{
                 Setup = {
                     function global:Invoke-WslcCapture { }
@@ -433,18 +444,20 @@ Describe 'Completers insert literal arguments (ledger C1 and C2)' {
 
         function Get-CompleterShell {
             # Loads a completer once into its own sandboxed runspace and returns that runspace.
-            param([string]$Name)
+            # -StubName names another entry of $script:Stubs for the same script.
+            param([string]$Name, [string]$StubName)
 
-            if ($script:Shells.ContainsKey($Name)) {
-                return $script:Shells[$Name]
+            $key = if ($StubName) { $StubName } else { $Name }
+            if ($script:Shells.ContainsKey($key)) {
+                return $script:Shells[$key]
             }
 
-            $stub = if ($script:Stubs.ContainsKey($Name)) { $script:Stubs[$Name] } else { @{} }
+            $stub = if ($script:Stubs.ContainsKey($key)) { $script:Stubs[$key] } else { @{} }
             $path = Join-Path -Path $script:RepoRoot -ChildPath "${Name}_completer/${Name}_completer.ps1"
             $absentRoot = Join-Path -Path $TestDrive -ChildPath 'absent-tools'
 
             $shell = [powershell]::Create()
-            $script:Shells[$Name] = $shell
+            $script:Shells[$key] = $shell
             $null = $shell.AddScript($script:SandboxScript).AddArgument([string[]]$script:FixtureNames).AddArgument([string[]]@($stub.Tools)).AddArgument($absentRoot).Invoke()
             $shell.Commands.Clear()
             $null = $shell.AddScript('param($Path) . $Path').AddArgument($path).Invoke()
@@ -457,29 +470,15 @@ Describe 'Completers insert literal arguments (ledger C1 and C2)' {
             $shell
         }
 
-        function Test-NullAnswerFault {
-            # True when an error is the NullReferenceException an engine before 7.7 throws while
-            # reading a lone $null answer from a native completer (in
-            # CompletionCompleters.InvokeScriptArgumentCompleter; the frame may be inlined).
-            param([System.Management.Automation.ErrorRecord]$ErrorRecord)
-
-            for ($exception = $ErrorRecord.Exception; $exception; $exception = $exception.InnerException) {
-                if ($exception -is [System.NullReferenceException] -and "$($exception.StackTrace)" -match 'System\.Management\.Automation\.CompletionCompleters\.') {
-                    return $true
-                }
-            }
-
-            $false
-        }
-
         function Invoke-Completion {
             param(
                 [string]$Name,
                 [string]$Line,
-                [string]$Location
+                [string]$Location,
+                [string]$StubName
             )
 
-            $shell = Get-CompleterShell -Name $Name
+            $shell = Get-CompleterShell -Name $Name -StubName $StubName
             $shell.Commands.Clear()
             # The runspace is shared by every line of a script, so an earlier line's error must not
             # be read as this line's.
@@ -488,18 +487,7 @@ Describe 'Completers insert literal arguments (ledger C1 and C2)' {
                 'param($Line, $Location) Set-Location -LiteralPath $Location; TabExpansion2 -inputScript $Line -cursorColumn $Line.Length'
             ).AddArgument($Line).AddArgument($Location).Invoke()
 
-            # PowerShell 7.7 takes a lone $null from a native completer as a handled no-result.
-            # Older engines dereference it in InvokeScriptArgumentCompleter, so CompleteInput throws
-            # a NullReferenceException before its file completion runs (PSReadLine swallows it and
-            # Tab does nothing). There, that error alone is the engine's answer to the explicit $null
-            # and stands for an empty completion; any other error still fails.
-            $errors = @($shell.Streams.Error)
-            if ($errors.Count -gt 0 -and $PSVersionTable.PSVersion -lt [version]'7.7' -and
-                @($errors | Where-Object { -not (Test-NullAnswerFault -ErrorRecord $_) }).Count -eq 0) {
-                return [pscustomobject]@{ CompletionMatches = @(); ReplacementIndex = $Line.Length; ReplacementLength = 0 }
-            }
-
-            $errors | Should -BeNullOrEmpty -Because "completing [$Line] must not write errors"
+            $shell.Streams.Error | Should -BeNullOrEmpty -Because "completing [$Line] must not write errors"
             $result | Should -HaveCount 1
             $result[0]
         }
@@ -665,7 +653,7 @@ Describe 'Completers insert literal arguments (ledger C1 and C2)' {
     Context 'C2: <Script> (<Source>) inserts no placeholder as command text' -ForEach $c2Rows {
         It 'every candidate at [<_>] reparses to constant arguments of one command' -ForEach $Lines {
             $line = $_
-            $completion = Invoke-Completion -Name $Script -Line $line -Location $script:EmptyPath
+            $completion = Invoke-Completion -Name $Script -Line $line -Location $script:EmptyPath -StubName $StubName
 
             # A candidate that leaves the line as typed (psexec @ offering @) inserts nothing.
             $problems = @(

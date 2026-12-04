@@ -636,10 +636,7 @@ $forward
         }
 
         if ($EchoRequired) {
-            # A lone $null never lets file completion retry the word. PowerShell 7.7 takes it as a
-            # handled no-result; older engines dereference it in InvokeScriptArgumentCompleter and
-            # throw a NullReferenceException before their file completion runs (PSReadLine swallows
-            # it, so Tab does nothing).
+            # A lone $null is a handled no-result: file completion does not retry the word.
             $handled = $Probe.Output.Count -eq 1 -and $null -eq $Probe.Output[0]
             if (-not $handled -and @($Probe.Accepted) -cnotcontains $Probe.Line) {
                 "[$($Probe.Line)] has no echo of the typed word (accepted: $(@($Probe.Accepted | Select-Object -First 3) -join ' | '))"
