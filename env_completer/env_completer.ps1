@@ -12,7 +12,7 @@ function Get-EnvCompletionOptions {
     $fallbackOptions = @('-i', '--ignore-environment', '-C', '--chdir', '-0', '--null', '-f', '--file', '-s', '-u', '--unset', '-v', '--debug', '-S', '--split-string', '-a', '--argv0', '--ignore-signal', '--default-signal', '--block-signal', '--list-signal-handling', '-h', '--help', '-V', '--version')
     $commandCandidates = @('env.exe', 'env')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -86,25 +86,70 @@ function New-EnvCompletionResult {
 }
 
 function ConvertFrom-EnvTypedWord {
-    # The value of a typed word. A word opened with a quote (ASCII or typographic) is read by
-    # the PowerShell tokenizer, which drops the quotes and undoes that quote style's escapes.
+    # The value of a typed word. A word opened with a quote (ASCII or typographic) or holding a
+    # backtick is read by the PowerShell tokenizer, which drops the quotes and undoes the
+    # escapes, so `\\host\share reads as the UNC path PowerShell passes on.
     param([string]$Value)
 
-    if ($Value -notmatch '^[''"\u2018-\u201E]') {
+    if ($Value -notmatch '^[''"\u2018-\u201E]|`') {
         return $Value
     }
 
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Value, [ref]$tokens, [ref]$parseErrors)
+    if ($tokens[0] -isnot [System.Management.Automation.Language.StringToken]) {
+        return $Value
+    }
+
     $tokens[0].Value
+}
+
+function Test-EnvLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    # Two leading separators make a UNC path on Windows only; elsewhere //usr is the path /usr.
+    if ($IsWindows -and $Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or ($IsWindows -and $resolved -match '^[\\/]{2}')) {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
 }
 
 function Get-EnvPathCompletions {
     # Attached marks a value glued to its option (--chdir=VALUE): the word starts with the option.
+    # $Tail is the part of the word right of the cursor, kept in the echo of a nonlocal word.
     param(
         [string]$InputPath,
-        [switch]$Attached
+        [switch]$Attached,
+        [string]$Tail = ''
     )
 
     $cleanInput = ConvertFrom-EnvTypedWord -Value $InputPath
@@ -118,6 +163,18 @@ function Get-EnvPathCompletions {
 
     $parent = if ($directory) { $directory } else { '.' }
     $leaf = $cleanInput.Substring($directory.Length)
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-EnvLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        # PowerShell replaces the whole word, so the echo keeps the text right of the cursor.
+        $echo = $InputPath + $Tail
+        return New-EnvCompletionResult -CompletionText $echo -ListItemText $echo -ResultType 'ParameterValue' -ToolTip $echo
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -150,7 +207,8 @@ function Get-EnvPathCompletions {
 function Get-EnvOptionValueCompletions {
     param(
         [string]$PendingOption,
-        [string]$CurrentWord
+        [string]$CurrentWord,
+        [string]$Tail
     )
 
     $option = $null
@@ -224,7 +282,7 @@ function Get-EnvOptionValueCompletions {
     $spec = $table[$option]
     if ($spec -is [string] -and $spec -eq 'path') {
         return @(
-            foreach ($result in Get-EnvPathCompletions -InputPath $prefix -Attached:([bool]$attached)) {
+            foreach ($result in Get-EnvPathCompletions -InputPath $prefix -Attached:([bool]$attached) -Tail $Tail) {
                 New-EnvCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType 'ProviderItem' -ToolTip $result.ToolTip
             }
         )
@@ -281,9 +339,12 @@ function Get-EnvCommandLineState {
     $pendingOption = ''
     $operandSeen = $false
     $word = ''
+    $tail = ''
     foreach ($element in @($commandAst.CommandElements | Select-Object -Skip 1)) {
         if ($element.Extent.StartOffset -lt $cursorPosition -and $cursorPosition -le $element.Extent.EndOffset) {
+            # PowerShell replaces the whole element, so the text right of the cursor is kept too.
             $word = $element.Extent.Text.Substring(0, $cursorPosition - $element.Extent.StartOffset)
+            $tail = $element.Extent.Text.Substring($cursorPosition - $element.Extent.StartOffset)
             break
         }
 
@@ -338,6 +399,7 @@ function Get-EnvCommandLineState {
         Phase = if ($pendingValue) { 'Value' } else { $phase }
         PendingOption = if ($pendingValue) { $pendingOption } else { '' }
         Word = $word
+        Tail = $tail
         Value = $value
         Quote = $quote
         AllowDash = -not $operandSeen
@@ -372,6 +434,8 @@ function ConvertTo-EnvOperandText {
 function Get-EnvPathCommandList {
     # Programs env can start (.exe/.com/.bat/.cmd) on PATH, first match in PATH order
     # winning, sorted by name. Cached per PATH value with a short TTL so new installs show up.
+    # Only local directories are read: a UNC or mapped network PATH entry is skipped before any
+    # existence check, so Tab never waits on a share.
     $cache = Get-Variable -Name 'EnvPathCommandCache' -Scope Script -ErrorAction Ignore
     $key = [string]$env:PATH
     if ($null -ne $cache -and $cache.Value.Key -ceq $key -and $cache.Value.Expires -gt [System.Environment]::TickCount64) {
@@ -385,7 +449,7 @@ function Get-EnvPathCommandList {
     $commands = [System.Collections.Generic.List[object]]::new()
     foreach ($entry in $key.Split(';')) {
         $directory = [System.Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
-        if ([string]::IsNullOrWhiteSpace($directory) -or -not [System.IO.Directory]::Exists($directory)) {
+        if ([string]::IsNullOrWhiteSpace($directory) -or -not (Test-EnvLocalDirectory -Path $directory) -or -not [System.IO.Directory]::Exists($directory)) {
             continue
         }
 
@@ -413,7 +477,7 @@ function Get-EnvOperandCompletionList {
     }
 
     if ($value -match '^(?:[\\/.~]|[A-Za-z]:)' -or $value -match '[\\/]') {
-        return @(Get-EnvPathCompletions -InputPath $State.Word)
+        return @(Get-EnvPathCompletions -InputPath $State.Word -Tail $State.Tail)
     }
 
     $results = [System.Collections.Generic.List[object]]::new()
@@ -438,7 +502,7 @@ function Get-EnvOperandCompletionList {
     }
 
     if ($results.Count -eq 0 -and $value.Length -gt 0) {
-        return @(Get-EnvPathCompletions -InputPath $State.Word)
+        return @(Get-EnvPathCompletions -InputPath $State.Word -Tail $State.Tail)
     }
 
     $results.ToArray()
@@ -461,14 +525,14 @@ function Complete-Env {
             return @()
         }
 
-        return @(Get-EnvPathCompletions -InputPath $currentWord)
+        return @(Get-EnvPathCompletions -InputPath $currentWord -Tail $state.Tail)
     }
 
     if ($state.Phase -ceq 'Operand') {
         return @(Get-EnvOperandCompletionList -State $state)
     }
 
-    $optionValues = @(Get-EnvOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord)
+    $optionValues = @(Get-EnvOptionValueCompletions -PendingOption $state.PendingOption -CurrentWord $currentWord -Tail $state.Tail)
     if ($optionValues.Count -gt 0) {
         return $optionValues
     }
@@ -495,7 +559,7 @@ function Complete-Env {
         )
     }
 
-    Get-EnvPathCompletions -InputPath $currentWord
+    Get-EnvPathCompletions -InputPath $currentWord -Tail $state.Tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'env', 'env.exe' -ScriptBlock {
