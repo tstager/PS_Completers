@@ -110,7 +110,7 @@ function New-PsServiceLiteralValueResults {
 
     if ([string]::IsNullOrEmpty($CurrentValue)) {
         return @(
-            New-PsServiceCompletionResult -CompletionText $Placeholder -ListItemText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
+            New-PsServiceCompletionResult -CompletionText "''" -ListItemText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
         )
     }
 
@@ -520,7 +520,7 @@ function Get-PsServicePreambleContext {
     $commandArguments = @()
     $seenRootSwitches = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
 
-    if ($args.Count -gt 0 -and $args[0] -like '\\*') {
+    if ($args.Count -gt 0 -and $args[0] -match '^[\\/]{2}') {
         $server = $args[0]
         $index++
     }
@@ -528,7 +528,7 @@ function Get-PsServicePreambleContext {
     while ($index -lt $args.Count) {
         $token = $args[$index]
 
-        switch ($token.ToLowerInvariant()) {
+        switch ($token.ToLowerInvariant() -replace '^/(?=[up]$)', '-') {
             '-u' {
                 if (($index + 1) -ge $args.Count) {
                     $pendingValueKind = 'Username'
@@ -843,7 +843,9 @@ function Complete-PsService {
     if ($preambleContext.PendingValueKind) {
         switch ($preambleContext.PendingValueKind) {
             'Username' { return @(New-PsServiceLiteralValueResults -CurrentValue $currentWord -Placeholder '<username>' -ToolTip 'Username for the remote-auth preamble.') }
-            'Password' { return @(New-PsServiceLiteralValueResults -CurrentValue $currentWord -Placeholder '<password>' -ToolTip 'Password for the remote-auth preamble.') }
+            # A password slot, typed or empty, is a handled no-result: nothing echoes the
+            # secret and filename fallback cannot run.
+            'Password' { return $null }
         }
     }
 
@@ -852,7 +854,7 @@ function Complete-PsService {
         $results += @(Get-PsServiceSwitchCompletions -Switches $script:PsServiceCompletionCatalog.RootSwitches -CurrentWord $currentWord)
         $results += @(Get-PsServiceCommandCompletions -Commands $script:PsServiceCompletionCatalog.TopLevelCommands -CurrentWord $currentWord)
 
-        if (($null -eq $preambleContext.Server) -and ([string]::IsNullOrWhiteSpace($currentWord) -or ($currentWord -like '\\*'))) {
+        if (($null -eq $preambleContext.Server) -and ([string]::IsNullOrWhiteSpace($currentWord) -or ($currentWord -match '^[\\/]{2}'))) {
             $results += @(Get-PsServiceServerPlaceholderCompletions -CurrentWord $currentWord)
         }
 
