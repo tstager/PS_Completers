@@ -12,7 +12,7 @@ function Get-PrintfCompletionOptions {
     $fallbackOptions = @('--help', '--version')
     $commandCandidates = @('printf.exe', 'printf')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -261,8 +261,66 @@ function Get-PrintfCurrentToken {
     ''
 }
 
+function Get-PrintfWordTail {
+    # The text of the word under the cursor that lies right of the cursor. PowerShell replaces
+    # the whole word with the accepted result, so an echo of the typed word carries it too.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -lt $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-PrintfLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-PrintfPathCompletions {
-    param([string]$InputPath)
+    param(
+        [string]$InputPath,
+        [string]$Tail = ''
+    )
 
     # Read the typed word through the parser: an opening ASCII or typographic quote is
     # recognised, and doubled quotes and backtick escapes resolve to the real name.
@@ -285,6 +343,18 @@ function Get-PrintfPathCompletions {
     $prefix = $cleanInput.Substring(0, $cleanInput.LastIndexOfAny([char[]]'\/:') + 1)
     $leaf = $cleanInput.Substring($prefix.Length)
     $parent = if ($prefix) { $prefix } else { '.' }
+
+    # Only a local file system directory is looked up. Anything else echoes the whole typed word
+    # (Tail is the text right of the cursor, which PowerShell replaces too), so PowerShell's own
+    # file completion does not retry the same location.
+    if (-not (Test-PrintfLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        $typedWord = $InputPath + $Tail
+        return New-PrintfCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
         return @()
@@ -469,15 +539,16 @@ function Complete-Printf {
     )
 
     $currentWord = Get-PrintfCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $tail = Get-PrintfWordTail -CommandAst $commandAst -CursorPosition $cursorPosition
     if ([string]::IsNullOrEmpty($currentWord)) {
         return @()
     }
 
     # A FORMAT word ending in an open '%' spec gets the conversions; one ending in an
-    # unpaired backslash gets the escapes, unless it names a directory (.\, C:\). A lone
+    # unpaired backslash gets the escapes, unless it names a local directory (.\, C:\). A lone
     # backslash is the start of an escape, not the drive root.
     $format = Get-PrintfFormatContext -CommandAst $commandAst -CursorPosition $cursorPosition
-    if ($null -ne $format -and -not ($format.Kind -eq 'Escape' -and $format.Value.Length -gt 1 -and (Test-Path -LiteralPath $format.Value -PathType Container))) {
+    if ($null -ne $format -and -not ($format.Kind -eq 'Escape' -and $format.Value.Length -gt 1 -and (Test-PrintfLocalDirectory -Path $format.Value) -and (Test-Path -LiteralPath $format.Value -PathType Container))) {
         return @(Get-PrintfFormatCompletion -Context $format)
     }
 
@@ -495,7 +566,7 @@ function Complete-Printf {
         )
     }
 
-    Get-PrintfPathCompletions -InputPath $currentWord
+    Get-PrintfPathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'printf', 'printf.exe' -ScriptBlock {
