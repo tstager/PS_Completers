@@ -246,8 +246,9 @@ function Get-NpmExecutablePath {
     (Get-NpmCompletionCache).ExecutablePathProbed = $true
     (Get-NpmCompletionCache).ExecutablePath = $null
 
+    # Only an application is started: npm.ps1, a function or an alias of that name never runs on Tab.
     foreach ($commandName in @('npm.cmd', 'npm', 'npm.exe')) {
-        $command = Get-Command -Name $commandName -ErrorAction Ignore
+        $command = Get-Command -Name $commandName -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($command) {
             (Get-NpmCompletionCache).ExecutablePath = $command.Source
             break
@@ -1541,7 +1542,34 @@ function Complete-NpmNative {
     Add-NpmResultQuote -Results (ConvertTo-NpmCompletionResults -Items $suggestions -Prefix $currentToken) -Quote $quoteChar
 }
 
+function Get-NpmUncEchoResult {
+    # npm has no path slot of its own, so PowerShell's file completion runs on any word left
+    # unanswered, and on a UNC word it would contact the host. Such a word (bare, quoted,
+    # provider-qualified or after '--opt=') is echoed exactly as typed instead.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in @($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            if ($extent.Text -match '^(?:--?[^=]+=)?[''"\u2018-\u201E]?(?:(?:Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+                [System.Management.Automation.CompletionResult]::new($extent.Text, $extent.Text, 'ProviderItem', $extent.Text)
+            }
+
+            return
+        }
+    }
+}
+
 Register-ArgumentCompleter -Native -CommandName @('npm', 'npm.ps1', 'npm.cmd', 'npm.exe') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    Complete-NpmNative -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition
+
+    $results = @(Complete-NpmNative -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition)
+    if ($results.Count -gt 0) {
+        return $results
+    }
+
+    Get-NpmUncEchoResult -CommandAst $commandAst -CursorPosition $cursorPosition
 }

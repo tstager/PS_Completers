@@ -72,6 +72,8 @@ Tokens are split at the cursor, so editing an earlier word (`npm instal| --json`
 
 Every candidate is inserted as one PowerShell literal argument. A value holding whitespace or an argument-mode metacharacter (``{ } ( ) ; , | & < > ' " ` $ @ #`` or a typographic quote) is single-quoted, or rendered in the quote the user typed with that quote's escapes, so a script named `build docs` completes to `'build docs'` and `test;x` to `'test;x'`. The list shows the raw name.
 
+npm has no path completion of its own, so a word it does not answer falls to PowerShell's file completion. A UNC word (`\\host\share`, `//host/share`, quoted, after `--opt=` as in `--prefix=\\host\share`, or `FileSystem::\\host\share`) is the exception: it is echoed unchanged, so that file completion never looks the host up.
+
 ### 4. Help-driven completion
 
 `Get-NpmHelpData` calls:
