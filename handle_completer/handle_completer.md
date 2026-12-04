@@ -84,6 +84,7 @@ It also keeps a few contextual restrictions:
 - `-y` is only suggested after `-c`
 - `-v` and `-vt` suppress each other
 - help aliases are only suggested before other arguments
+- after a help alias no argument is valid, so Tab returns nothing at all (an explicit no-result: PowerShell's file completion does not run either)
 
 ### `-c <handle>`
 
@@ -115,6 +116,10 @@ Once you start typing, the fragment is completed from the filesystem with
 `[System.Management.Automation.CompletionCompleters]::CompleteFilename`, because handle's
 canonical example searches a path fragment and the filesystem is the only real source of
 candidates for an object name.
+
+Only local locations are looked up. A fragment on a UNC path in either slash spelling
+(`\\host\share`, `//host/share`) or on a network drive is echoed unchanged and never
+enumerated, and a `//` word is a name fragment, not a `/?` switch prefix.
 
 ## Dependencies or external command expectations
 

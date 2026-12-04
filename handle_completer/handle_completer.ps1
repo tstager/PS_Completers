@@ -109,22 +109,53 @@ function Get-HandleStaticSwitchCatalog {
 }
 
 function Get-HandleCommandPath {
+    # Only an application is started: a handle.ps1, function or alias of that name never runs on Tab.
     foreach ($candidate in @('handle.exe', 'handle')) {
-        $command = Get-Command -Name $candidate -ErrorAction SilentlyContinue
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($command) {
-            if ($command.Path) {
-                return $command.Path
-            }
-
-            if ($command.Source) {
-                return $command.Source
-            }
-
-            return $command.Name
+            return $command.Source
         }
     }
 
     $null
+}
+
+function Test-HandleLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+        if ($provider.Name -ne 'FileSystem') {
+            return $false
+        }
+
+        # A drive-less rooted path ('FileSystem::\dir') names the current location's root.
+        $fullPath = [System.IO.Path]::GetFullPath($resolved, $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath)
+        $root = [System.IO.Path]::GetPathRoot($fullPath)
+        if ($fullPath -match '^[\\/]{2}' -or [string]::IsNullOrEmpty($root)) {
+            return $false
+        }
+
+        [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+    } catch {
+        # An unknown drive, provider or root is an expected miss while completing, not a fault
+        # to leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        $false
+    }
 }
 
 function Invoke-HandleHelpText {
@@ -486,10 +517,10 @@ function Complete-Handle {
 
     $state = Get-HandleCommandState -TokensBeforeCurrent $tokensBeforeCurrent
 
+    # No argument is valid after help. An explicit $null is a handled no-result, so PowerShell's
+    # file completion does not run in its place.
     if ($state.HelpRequested) {
-        return @(
-            New-HandleCompletionResult -CompletionText '-?' -ResultType 'ParameterName' -ToolTip 'Display handle help.'
-        )
+        return $null
     }
 
     switch ($state.ValueContext) {
@@ -505,7 +536,8 @@ function Complete-Handle {
         }
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($currentWord) -and ($currentWord.StartsWith('-') -or $currentWord.StartsWith('/'))) {
+    # '/?' is the only slash switch; a '//host/share' fragment is a name, not a switch prefix.
+    if (-not [string]::IsNullOrWhiteSpace($currentWord) -and ($currentWord.StartsWith('-') -or ($currentWord.StartsWith('/') -and -not $currentWord.StartsWith('//')))) {
         return @(Get-HandleSwitchCompletions -CurrentWord $currentWord -State $state -NoArgumentsYet:($tokensBeforeCurrent.Count -eq 0))
     }
 
@@ -521,6 +553,14 @@ function Complete-Handle {
         }
 
         return @($results.ToArray())
+    }
+
+    # Only a local file system location is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location either.
+    $pathText = Remove-HandleOuterQuotes -Value $currentWord
+    $parent = $pathText.Substring(0, $pathText.LastIndexOfAny([char[]]'\/') + 1)
+    if (-not (Test-HandleLocalDirectory -Path $(if ($parent) { $parent } else { '.' }))) {
+        return @(New-HandleCompletionResult -CompletionText $currentWord -ResultType 'ParameterValue' -ToolTip $currentWord)
     }
 
     if (-not $state.NameTarget -and $state.Mode -ne 'close') {
