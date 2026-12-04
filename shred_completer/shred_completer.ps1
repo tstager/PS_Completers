@@ -12,7 +12,7 @@ function Get-ShredCompletionOptions {
     $fallbackOptions = @('-f', '--force', '-n', '--iterations', '-s', '--size', '-u', '--remove', '-v', '--verbose', '-x', '--exact', '-r', '-z', '--zero', '--random-source', '-h', '--help', '-V', '--version', '-b')
     $commandCandidates = @('shred.exe', 'shred')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -171,16 +171,56 @@ function Get-ShredCurrentToken {
                 }
             }
 
-            return [pscustomobject]@{ Word = $element.Extent.Text.Substring(0, $cut); Tail = $tail }
+            return [pscustomobject]@{ Word = $element.Extent.Text.Substring(0, $cut); Tail = $tail; WholeWord = $element.Extent.Text }
         }
     }
 
-    [pscustomobject]@{ Word = ''; Tail = '' }
+    [pscustomobject]@{ Word = ''; Tail = ''; WholeWord = '' }
+}
+
+function Test-ShredLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
 }
 
 function Get-ShredPathCompletions {
+    # InputPath is the word (or attached value) cut at the cursor; WholeWord is all of it, which
+    # the engine replaces.
     param(
         [string]$InputPath,
+        [string]$WholeWord,
         [switch]$Attached
     )
 
@@ -188,6 +228,13 @@ function Get-ShredPathCompletions {
     $typedQuote = ''
     if ($InputPath -match ('^[''"' + [char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B + [char]0x201C + [char]0x201D + [char]0x201E + ']')) {
         $typedQuote = $Matches[0]
+    }
+
+    # A UNC path in any spelling (\\host, //host, /\host\share), a bare host included, gets the
+    # whole typed word back before Split-Path sees it (Split-Path turns //host into \), so
+    # neither this completer nor PowerShell's own file completion reaches the share.
+    if ($cleanInput -match '^[\\/]{2}') {
+        return New-ShredCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
     }
 
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
@@ -207,6 +254,16 @@ function Get-ShredPathCompletions {
 
     # The directory part is kept as typed (.\, ./, ..\ and the separator style included).
     $typedDirectory = if ([string]::IsNullOrWhiteSpace($cleanInput)) { '' } else { $cleanInput.Substring(0, $cleanInput.Length - $leaf.Length) }
+
+    # Only a local file system directory is looked up. Anything else echoes the typed word, so
+    # PowerShell's own file completion does not retry the same location.
+    if (-not (Test-ShredLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($WholeWord)) {
+            return @()
+        }
+
+        return New-ShredCompletionResult -CompletionText $WholeWord -ListItemText $WholeWord -ResultType 'ParameterValue' -ToolTip 'Only local folders are listed.'
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
         return @()
@@ -271,6 +328,7 @@ function Get-ShredCommandState {
 function Get-ShredOptionValueCompletions {
     param(
         [string]$CurrentWord,
+        [string]$WholeWord,
         [string]$WordToComplete,
         [pscustomobject]$State
     )
@@ -315,8 +373,8 @@ function Get-ShredOptionValueCompletions {
     $spec = $table[$option]
     if ($spec -is [string] -and $spec -eq 'path') {
         return @(
-            foreach ($result in Get-ShredPathCompletions -InputPath $prefix -Attached:($attached -ne '')) {
-                New-ShredCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType 'ProviderItem' -ToolTip $result.ToolTip
+            foreach ($result in Get-ShredPathCompletions -InputPath $prefix -WholeWord $WholeWord.Substring($attached.Length) -Attached:($attached -ne '')) {
+                New-ShredCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip
             }
         )
     }
@@ -380,7 +438,7 @@ function Complete-Shred {
     }
 
     $state = Get-ShredCommandState -CommandAst $commandAst -CursorPosition $cursorPosition
-    $results = @(Get-ShredOptionValueCompletions -CurrentWord $currentWord -WordToComplete $wordToComplete -State $state)
+    $results = @(Get-ShredOptionValueCompletions -CurrentWord $currentWord -WholeWord $token.WholeWord -WordToComplete $wordToComplete -State $state)
     if ($results.Count -gt 0) {
         return $results
     }
@@ -401,7 +459,7 @@ function Complete-Shred {
         )
     }
 
-    @(Get-ShredPathCompletions -InputPath $currentWord)
+    @(Get-ShredPathCompletions -InputPath $currentWord -WholeWord $token.WholeWord)
 }
 
 Register-ArgumentCompleter -Native -CommandName 'shred', 'shred.exe' -ScriptBlock {
