@@ -523,8 +523,9 @@ function Complete-Autorunsc {
             } elseif ($state.OfflinePaths -eq 1) {
                 $results.AddRange((Get-AutorunscPathCompletions -CurrentWord $currentWord -ToolTip 'Offline user profile path.' -Placeholder '<offline-userprofile>' -DirectoriesOnly))
             } else {
-                $terminalText = if ([string]::IsNullOrWhiteSpace($currentWord)) { '<no-more-arguments>' } else { $currentWord }
-                $results.Add((New-AutorunscCompletionResult -CompletionText $terminalText -ListItemText $terminalText -ResultType 'ParameterValue' -ToolTip 'Autorunsc accepts no further positional arguments after -z <systemroot> <userprofile>.'))
+                if (-not [string]::IsNullOrWhiteSpace($currentWord)) {
+                    $results.Add((New-AutorunscCompletionResult -CompletionText $currentWord -ListItemText $currentWord -ResultType 'ParameterValue' -ToolTip 'Autorunsc accepts no further positional arguments after -z <systemroot> <userprofile>.'))
+                }
             }
         } elseif ($state.Positionals.Count -gt 0) {
             # Autorunsc takes a single [user] operand; once it is supplied no other user fits.
@@ -535,7 +536,8 @@ function Complete-Autorunsc {
             Update-AutorunscUserProfiles
             $typedValue = ConvertFrom-AutorunscTypedWord -Value $currentWord
             $quoteChar = if ($currentWord -match '^[''"\u2018-\u201E]') { $currentWord.Substring(0, 1) } else { '' }
-            foreach ($userName in @('*', $env:USERNAME) + $script:AutorunscCompletionCatalog.UserProfiles + @('<user>')) {
+            # USERNAME is unset off Windows.
+            foreach ($userName in @(@('*', $env:USERNAME) + $script:AutorunscCompletionCatalog.UserProfiles | Where-Object { $_ })) {
                 if ($null -eq $typedValue) {
                     break
                 }
@@ -546,10 +548,16 @@ function Complete-Autorunsc {
                 }
 
                 # Profile folder names may hold spaces or other PowerShell metacharacters.
-                $userText = if ($userName -eq '<user>') { $userName } else { ConvertTo-AutorunscQuotedValue -Value $userName -QuoteChar $quoteChar }
+                $userText = ConvertTo-AutorunscQuotedValue -Value $userName -QuoteChar $quoteChar
                 [void]$results.Add((New-AutorunscCompletionResult -CompletionText $userText -ListItemText $userName -ResultType 'ParameterValue' -ToolTip 'User account name or * for all profiles.'))
             }
         }
+    }
+
+    # A typed UNC word that no slot answered gets a handled no-result, so PowerShell's
+    # filename fallback does not retry the host.
+    if ($results.Count -eq 0 -and (ConvertFrom-AutorunscTypedWord -Value $currentWord) -match '^[\\/]{2}') {
+        return $null
     }
 
     Get-AutorunscUniqueCompletions -Results @($results.ToArray())

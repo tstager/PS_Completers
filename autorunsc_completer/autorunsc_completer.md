@@ -71,7 +71,7 @@ Help's usage line is `-a <*|bcdeghi klmnoprstw>`, so category letters may be con
 
 #### Offline `-z` operands
 
-Both `-z` operands name directories inside an offline image, so they are completed with directories only (including hidden ones) and an empty slot is seeded with the local volume roots (`C:\`, `D:\`, ...) rather than a listing of the working directory; mapped network drives are skipped before their readiness is tested. Once both operands are supplied the completer emits a `<no-more-arguments>` placeholder instead of constructing a completion from an empty string.
+Both `-z` operands name directories inside an offline image, so they are completed with directories only (including hidden ones) and an empty slot is seeded with the local volume roots (`C:\`, `D:\`, ...) rather than a listing of the working directory; mapped network drives are skipped before their readiness is tested. Once both operands are supplied an empty slot offers nothing, and a typed word is echoed unchanged.
 
 ### Positional `user` completion
 
@@ -82,13 +82,12 @@ The completer suggests:
 - `*`
 - the current `$env:USERNAME`
 - local profile directory names from `C:\Users`
-- a `<user>` placeholder
 
 Autorunsc takes a single `user`, so once one is supplied no further user is offered.
 
 ### Path slots
 
-The `-o` and `-z` paths enumerate only a local filesystem directory. A UNC parent in either spelling (`\\host\share\`, `//host/share/`), a mapped network drive, an unknown drive or another provider gets the typed text back unchanged without being tested, so PowerShell's own file completion does not retry it. A space inside an open quote (`-o "Demo `) or escaped with a backtick (``-o Demo` ``) stays part of the path.
+The `-o` and `-z` paths enumerate only a local filesystem directory. A UNC parent in either spelling (`\\host\share\`, `//host/share/`), a mapped network drive, an unknown drive or another provider gets the typed text back unchanged without being tested, so PowerShell's own file completion does not retry it. A typed UNC word in any other slot, such as the `user` operand, gets a handled no-result for the same reason. A space inside an open quote (`-o "Demo `) or escaped with a backtick (``-o Demo` ``) stays part of the path.
 
 Words are read from the parsed command, and an earlier word counts by its value: a quoted switch such as `'-a'` or `"-nobanner"` routes like the bare one.
 
