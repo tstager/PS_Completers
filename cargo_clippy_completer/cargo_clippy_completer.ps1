@@ -43,7 +43,7 @@ function Resolve-CargoClippyCommandName {
         return $cache.CargoClippyCommand
     }
 
-    $command = Get-Command -Name cargo-clippy.exe, cargo-clippy -ErrorAction Ignore | Select-Object -First 1
+    $command = Get-Command -Name cargo-clippy.exe, cargo-clippy -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($command) {
         $cache.CargoClippyCommand = if ($command.Source) { $command.Source } else { $command.Name }
     }
@@ -57,7 +57,7 @@ function Resolve-CargoCommandName {
         return $cache.CargoCommand
     }
 
-    $command = Get-Command -Name cargo.exe, cargo -ErrorAction Ignore | Select-Object -First 1
+    $command = Get-Command -Name cargo.exe, cargo -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($command) {
         $cache.CargoCommand = if ($command.Source) { $command.Source } else { $command.Name }
     }
@@ -374,7 +374,7 @@ function Get-CargoClippyLintCatalog {
 
     $cache.LintNamesLoaded = $true
 
-    $driver = Get-Command -Name clippy-driver.exe, clippy-driver -ErrorAction Ignore | Select-Object -First 1
+    $driver = Get-Command -Name clippy-driver.exe, clippy-driver -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if (-not $driver) {
         return $cache.LintNames
     }
@@ -430,7 +430,7 @@ function Get-CargoClippyTargetTripleList {
 
     $cache.TargetTriplesLoaded = $true
 
-    $rustup = Get-Command -Name rustup.exe, rustup -ErrorAction Ignore | Select-Object -First 1
+    $rustup = Get-Command -Name rustup.exe, rustup -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($rustup) {
         $raw = try {
             $null | & $rustup.Source 'target' 'list' '--installed' 2>$null | ForEach-Object { $_.Trim() } | Where-Object { $_ }
@@ -442,7 +442,7 @@ function Get-CargoClippyTargetTripleList {
     }
 
     if (@($cache.TargetTriples).Count -eq 0) {
-        $rustc = Get-Command -Name rustc.exe, rustc -ErrorAction Ignore | Select-Object -First 1
+        $rustc = Get-Command -Name rustc.exe, rustc -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($rustc) {
             $raw = try {
                 $null | & $rustc.Source '--print' 'target-list' 2>$null | ForEach-Object { $_.Trim() } | Where-Object { $_ }
