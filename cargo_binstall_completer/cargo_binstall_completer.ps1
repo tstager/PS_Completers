@@ -22,7 +22,7 @@ function Resolve-CargoBinstallCommandPath {
         return $cache.CommandPath
     }
 
-    $command = Get-Command -Name 'cargo-binstall.exe', 'cargo-binstall' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $command = Get-Command -Name 'cargo-binstall.exe', 'cargo-binstall' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($command) {
         $cache.CommandPath = if ($command.Source) { $command.Source } else { $command.Name }
     }
@@ -140,7 +140,7 @@ function Get-CargoBinstallTargetTriples {
         return $cache.TargetTriples
     }
 
-    $rustc = Get-Command -Name 'rustc.exe', 'rustc' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $rustc = Get-Command -Name 'rustc.exe', 'rustc' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $rustc) {
         $cache.TargetTriples = @()
         return $cache.TargetTriples
@@ -171,6 +171,11 @@ function New-CargoBinstallCompletionResult {
         $ToolTip = $CompletionText
     }
 
+    # A '<name>' placeholder is menu text only: '<' is a redirection, so it inserts an empty
+    # quoted value to fill in, or just the option prefix typed before it.
+    if ($CompletionText -match '^(?<lead>[^<>]*)<[^<>]+>$') {
+        $CompletionText = if ($Matches.lead) { $Matches.lead } else { "''" }
+    }
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
         $ListItemText,
