@@ -12,7 +12,7 @@ function Get-HeadCompletionOptions {
     $fallbackOptions = @('-c', '--bytes', '-n', '--lines', '-q', '--quiet', '--silent', '-v', '--verbose', '-z', '--zero-terminated', '-h', '--help', '-V', '--version')
     $commandCandidates = @('head.exe', 'head')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -147,8 +147,66 @@ function Get-HeadCurrentToken {
     $Fallback
 }
 
+function Get-HeadWordTail {
+    # The text of the word under the cursor that lies right of the cursor. PowerShell replaces
+    # the whole word with the accepted result, so an echo of the typed word carries it too.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -lt $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-HeadLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-HeadPathCompletions {
-    param([string]$InputPath)
+    param(
+        [string]$InputPath,
+        [string]$Tail = ''
+    )
 
     $cleanInput = ConvertFrom-HeadTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
@@ -162,6 +220,18 @@ function Get-HeadPathCompletions {
     }
 
     $parent = if ($directory) { $directory } else { '.' }
+
+    # Only a local file system directory is looked up. Anything else echoes the whole typed word
+    # (Tail is the text right of the cursor, which PowerShell replaces too), so PowerShell's own
+    # file completion does not retry the same location.
+    if (-not (Test-HeadLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        $typedWord = $InputPath + $Tail
+        return New-HeadCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord
+    }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
         return @()
@@ -340,6 +410,7 @@ function Complete-Head {
     } else {
         Get-HeadCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -Fallback $wordToComplete
     }
+    $tail = Get-HeadWordTail -CommandAst $commandAst -CursorPosition $cursorPosition
 
     $state = Get-HeadSettledState -CommandAst $commandAst -CursorPosition $cursorPosition
     if (-not $state.Terminated) {
@@ -363,7 +434,7 @@ function Complete-Head {
         )
     }
 
-    Get-HeadPathCompletions -InputPath $currentWord
+    Get-HeadPathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'head', 'head.exe' -ScriptBlock {
