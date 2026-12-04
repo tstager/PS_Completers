@@ -28,9 +28,16 @@ function New-ApmCompletionResult {
         [System.Management.Automation.CompletionResultType]$ResultType = [System.Management.Automation.CompletionResultType]::ParameterValue
     )
 
+    $listItemText = $CompletionText
+    # A '<name>' placeholder is menu text only: '<' is a redirection, so it inserts an empty
+    # quoted value to fill in, or just the option prefix typed before it.
+    if ($CompletionText -match '^(?<lead>[^<>]*)<[^<>]+>$') {
+        $CompletionText = if ($Matches.lead) { $Matches.lead } else { "''" }
+    }
+
     [System.Management.Automation.CompletionResult]::new(
         $CompletionText,
-        $CompletionText,
+        $listItemText,
         $ResultType,
         $ToolTip
     )
