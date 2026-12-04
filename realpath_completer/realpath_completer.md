@@ -71,7 +71,8 @@ There are no top-level assignments, loops, helper invocations, or runtime setup 
 - Operand slots use filesystem path completion, with wildcard characters in the typed text escaped. Directories are returned as `ProviderContainer` in operand and option-value slots alike.
 - Typed text is read as PowerShell reads it, without evaluating it: quotes are dropped and backtick escapes resolved, so a bare `` my` d `` looks up `my d...`, and a quoted `'--relative-to'` still selects that option's value slot.
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
-- The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
+- Only a local file system directory is enumerated: a UNC path (two leading slashes in any mix, such as `\\server\share`, `//server`, `//server/share` or `/\server\share`), a mapped network drive or another provider is echoed back as typed, so neither the completer nor PowerShell's own file completion touches it. The echo is the whole word, text right of the cursor included, because PowerShell replaces all of it.
+- Help is read only from an installed `realpath` application, so a `realpath.ps1` script, function or alias of that name is never run on Tab. The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Option values
 

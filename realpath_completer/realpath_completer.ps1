@@ -12,7 +12,7 @@ function Get-RealpathCompletionOptions {
     $fallbackOptions = @('-q', '--quiet', '-s', '--strip', '--no-symlinks', '-z', '--zero', '-L', '--logical', '-P', '--physical', '-E', '--canonicalize', '-e', '--canonicalize-existing', '-m', '--canonicalize-missing', '--relative-to', '--relative-base', '-h', '--help', '-V', '--version')
     $commandCandidates = @('realpath.exe', 'realpath')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -166,10 +166,66 @@ function Get-RealpathCurrentToken {
     $Fallback
 }
 
+function Get-RealpathWordTail {
+    # The text of the word under the cursor that lies right of the cursor. PowerShell replaces
+    # the whole word with the accepted result, so an echo of the typed word carries it too.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -lt $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-RealpathLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-RealpathPathCompletions {
     param(
         [string]$InputPath,
-        [switch]$Attached
+        [switch]$Attached,
+        [string]$Tail = ''
     )
 
     $cleanInput = ConvertFrom-RealpathTypedWord -Value $InputPath
@@ -194,6 +250,19 @@ function Get-RealpathPathCompletions {
         }
 
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the whole typed word
+    # (Tail is the text right of the cursor, which PowerShell replaces too), so PowerShell's own
+    # file completion does not retry the same location.
+    # Split-Path reads a host-only '//server' as the drive root '\', so the typed word is checked too.
+    if ($cleanInput -match '^[\\/]{2}' -or -not (Test-RealpathLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        $typedWord = $InputPath + $Tail
+        return New-RealpathCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
@@ -231,7 +300,8 @@ function Get-RealpathPathCompletions {
 function Get-RealpathOptionValueCompletions {
     param(
         [System.Management.Automation.Language.CommandAst]$commandAst,
-        [string]$CurrentWord
+        [string]$CurrentWord,
+        [string]$Tail = ''
     )
 
     $option = $null
@@ -262,7 +332,7 @@ function Get-RealpathOptionValueCompletions {
     $spec = $table[$option]
     if ($spec -is [string] -and $spec -eq 'path') {
         return @(
-            foreach ($result in Get-RealpathPathCompletions -InputPath $prefix -Attached:([bool]$attached)) {
+            foreach ($result in Get-RealpathPathCompletions -InputPath $prefix -Attached:([bool]$attached) -Tail $Tail) {
                 New-RealpathCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType $result.ResultType -ToolTip $result.ToolTip
             }
         )
@@ -297,6 +367,7 @@ function Complete-Realpath {
     )
 
     $currentWord = Get-RealpathCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -Fallback $wordToComplete
+    $tail = Get-RealpathWordTail -CommandAst $commandAst -CursorPosition $cursorPosition
 
     # After a committed '--' every word is an operand, dash-leading names included. A '--'
     # right after --relative-to or --relative-base is that option's value, not the terminator.
@@ -319,7 +390,7 @@ function Complete-Realpath {
     }
 
     if (-not $optionsEnded) {
-        $optionValues = @(Get-RealpathOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord)
+        $optionValues = @(Get-RealpathOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -Tail $tail)
         if ($optionValues.Count -gt 0) {
             return $optionValues
         }
@@ -339,7 +410,7 @@ function Complete-Realpath {
         )
     }
 
-    Get-RealpathPathCompletions -InputPath $currentWord
+    Get-RealpathPathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'realpath', 'realpath.exe' -ScriptBlock {
