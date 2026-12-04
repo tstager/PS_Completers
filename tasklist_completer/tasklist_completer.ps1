@@ -1002,6 +1002,13 @@ function Complete-Tasklist {
         $tokensBeforeCurrent = @($tokenState.ArgumentTokens)
     }
 
+    # A password slot, typed or empty, is a handled no-result before any other branch: nothing
+    # echoes the secret and filename fallback cannot run.
+    $expectedValueOption = Get-TasklistExpectedValueOption -TokensBeforeCurrent $tokensBeforeCurrent
+    if ($expectedValueOption -eq '/P') {
+        return $null
+    }
+
     if (-not [string]::IsNullOrEmpty($currentWord) -and $currentWord.StartsWith('/')) {
         return @(Get-TasklistSwitchCompletions -CurrentWord $currentWord)
     }
@@ -1012,14 +1019,12 @@ function Complete-Tasklist {
         return @(Get-TasklistFilterExpressionCompletions -CurrentWord $filterExpressionWord -Remote:($null -ne $remoteServer))
     }
 
-    $expectedValueOption = Get-TasklistExpectedValueOption -TokensBeforeCurrent $tokensBeforeCurrent
     switch ($expectedValueOption) {
         '/FO' {
             return @(Get-TasklistFormatCompletions -CurrentWord $currentWord)
         }
         '/S' { return @() }
         '/U' { return @() }
-        '/P' { return @() }
         '/M' { return @() }
     }
 

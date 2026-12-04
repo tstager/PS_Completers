@@ -148,7 +148,7 @@ tasklist /FI "IMAGENAME eq <TAB>
 
 ## Limitations / notes
 
-- The completer recognizes `/S`, `/U`, `/P`, and `/M` as value-taking options, but it does not generate value suggestions for them.
+- The completer recognizes `/S`, `/U`, `/P`, and `/M` as value-taking options, but it does not generate value suggestions for them. The `/P` password slot returns `$null`, typed or empty: a handled answer with no completions, so the password is never echoed or replaced by a file name.
 - `/FI` completion is focused on quoted filter expressions.
 - Some filter values come from live system state, so suggestions can change between invocations.
 - Runtime-backed suggestions depend on the commands and process metadata being accessible in the current session.
