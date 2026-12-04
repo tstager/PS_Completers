@@ -77,7 +77,10 @@ function Get-VdirCompletionOptions {
     $fallbackOptions = @('-a', '--all', '-A', '--almost-all', '--author', '-b', '--escape', '-B', '--ignore-backups', '-c', '-C', '--color', '-d', '--directory', '-f', '-F', '--classify', '--file-type', '--format', '-g', '-G', '-h', '--human-readable', '-i', '--inode', '-l', '-m', '-n', '-N', '--literal', '-o', '-p', '-q', '--hide-control-chars', '-Q', '--quote-name', '-r', '--reverse', '-R', '--recursive', '-s', '--size', '-S', '--sort=size', '-t', '--sort=time', '-u', '--sort=access', '-U', '--sort=none', '-X', '--sort=extension', '-1', '--format=single-column', '--help', '--version')
     $commandCandidates = @('vdir.exe', 'vdir')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
+        # A native executable only: a vdir.cmd or vdir.bat is an Application to PowerShell too.
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore |
+            Where-Object { $_.Extension -eq '.exe' -or -not $_.Extension } |
+            Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -223,22 +226,79 @@ function Get-VdirElementValue {
 function Get-VdirCurrentToken {
     param(
         [System.Management.Automation.Language.CommandAst]$CommandAst,
-        [int]$CursorPosition
+        [int]$CursorPosition,
+        [switch]$WholeWord
     )
 
-    # The parser's element under the cursor, cut at the cursor; an unterminated quote is one element running to the cursor.
+    # The parser's element under the cursor, cut at the cursor (-WholeWord: all of it, the text
+    # PowerShell replaces); an unterminated quote is one element running to the cursor. The
+    # parser splits '@//host/share' into '@' and '//host/share', while PowerShell replaces both.
+    $previous = $null
     foreach ($element in $CommandAst.CommandElements) {
         $extent = $element.Extent
         if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            if ($WholeWord) {
+                if ($null -ne $previous -and $previous.Extent.Text -eq '@' -and $previous.Extent.EndOffset -eq $extent.StartOffset -and $extent.Text -match '^[\\/]') {
+                    return '@' + $extent.Text
+                }
+
+                return $extent.Text
+            }
+
             return $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
         }
+
+        $previous = $element
     }
 
     ''
 }
 
+function Test-VdirLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it. The root
+    # comes from GetPathRoot, so a local path on Linux or macOS ('/home/me') passes too.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-VdirPathCompletions {
-    param([string]$InputPath)
+    # InputPath is the word up to the cursor; EchoText is the whole word, the text PowerShell
+    # replaces, so an echo never drops what follows the cursor.
+    param(
+        [string]$InputPath,
+        [string]$EchoText
+    )
 
     $cleanInput = ConvertFrom-VdirTypedWord -Value $InputPath
     $quote = Get-VdirTypedQuote -Value $InputPath
@@ -246,7 +306,9 @@ function Get-VdirPathCompletions {
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
         $parent = '.'
         $leaf = ''
-    } elseif ($cleanInput -match '[\\/]+$') {
+    } elseif ($cleanInput -match '[\\/]+$' -or $cleanInput -match '^[A-Za-z]:$') {
+        # A trailing separator, or a bare drive ('C:', that drive's current directory), names
+        # the directory to list; Split-Path would throw on a bare drive.
         $parent = $cleanInput
         $leaf = ''
     } else {
@@ -256,6 +318,17 @@ function Get-VdirPathCompletions {
         }
 
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else (a typed UNC path in
+    # either spelling included) echoes the typed word, so PowerShell's own file completion
+    # does not retry the same location.
+    if ($cleanInput -match '^[\\/]{2}' -or -not (Test-VdirLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return New-VdirCompletionResult -CompletionText $EchoText -ListItemText $EchoText -ResultType 'ParameterValue' -ToolTip $EchoText
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
@@ -410,14 +483,6 @@ function Get-VdirOptionValueCompletions {
     }
 
     $spec = $table[$option]
-    if ($spec -is [string] -and $spec -eq 'path') {
-        return @(
-            foreach ($result in Get-VdirPathCompletions -InputPath $prefix) {
-                New-VdirCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType 'ProviderItem' -ToolTip $result.ToolTip
-            }
-        )
-    }
-
     $values = if ($spec -is [scriptblock]) { @(& $spec) } else { @($spec) }
     @(
         foreach ($entry in $values) {
@@ -449,6 +514,7 @@ function Complete-Vdir {
     )
 
     $currentWord = Get-VdirCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $wholeWord = Get-VdirCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -WholeWord
 
     # A settled '--' ends option parsing unless it is the separate value of an option that
     # takes one (`--hide --`). After it every word is a FILE: no option names, no values.
@@ -477,7 +543,7 @@ function Complete-Vdir {
             return @()
         }
 
-        return @(Get-VdirPathCompletions -InputPath $currentWord)
+        return @(Get-VdirPathCompletions -InputPath $currentWord -EchoText $wholeWord)
     }
 
     $optionValues = @(Get-VdirOptionValueCompletions -commandAst $commandAst -CurrentWord $currentWord -CursorPosition $cursorPosition)
@@ -499,7 +565,7 @@ function Complete-Vdir {
         )
     }
 
-    Get-VdirPathCompletions -InputPath $currentWord
+    Get-VdirPathCompletions -InputPath $currentWord -EchoText $wholeWord
 }
 
 Register-ArgumentCompleter -Native -CommandName 'vdir', 'vdir.exe' -ScriptBlock {
