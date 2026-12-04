@@ -12,7 +12,7 @@ function Get-PathchkCompletionOptions {
     $fallbackOptions = @('-p', '-P', '--portability', '--help', '--version')
     $commandCandidates = @('pathchk.exe', 'pathchk')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -118,7 +118,8 @@ function Get-PathchkCurrentToken {
     # The parser already resolved quoting and escapes: take the argument element
     # that holds the cursor (an unterminated quote is one element running to the
     # cursor) and report its unescaped text plus the quote the user typed. The word is cut at
-    # the cursor, so 'pathchk --v^zzz' matches on '--v'. A '--' left of the word
+    # the cursor, so 'pathchk --v^zzz' matches on '--v'; Word is the whole typed element, which
+    # PowerShell replaces with the accepted result. A '--' left of the word
     # ends option parsing, which AfterTerminator reports.
     $elements = @($CommandAst.CommandElements)
     $afterTerminator = $false
@@ -140,7 +141,7 @@ function Get-PathchkCurrentToken {
         # not a path: the fragment under the cursor touches the element before or after it.
         if ($element.Extent.StartOffset -eq $elements[$index - 1].Extent.EndOffset -or
             ($index + 1 -lt $elements.Count -and $elements[$index + 1].Extent.StartOffset -eq $element.Extent.EndOffset)) {
-            return [pscustomobject]@{ Text = $element.Extent.Text; Quote = ''; Fragment = $true; AfterTerminator = $afterTerminator }
+            return [pscustomobject]@{ Text = $element.Extent.Text; Word = $element.Extent.Text; Quote = ''; Fragment = $true; AfterTerminator = $afterTerminator }
         }
 
         $typedPrefix = $element.Extent.Text.Substring(0, $CursorPosition - $element.Extent.StartOffset)
@@ -161,24 +162,62 @@ function Get-PathchkCurrentToken {
                     $text = $prefixElements[1].Value
                 }
             }
-            return [pscustomobject]@{ Text = $text; Quote = $quote; Fragment = $false; AfterTerminator = $afterTerminator }
+            return [pscustomobject]@{ Text = $text; Word = $element.Extent.Text; Quote = $quote; Fragment = $false; AfterTerminator = $afterTerminator }
         }
 
         if ($element -is [System.Management.Automation.Language.CommandParameterAst]) {
-            return [pscustomobject]@{ Text = $typedPrefix; Quote = ''; Fragment = $false; AfterTerminator = $afterTerminator }
+            return [pscustomobject]@{ Text = $typedPrefix; Word = $element.Extent.Text; Quote = ''; Fragment = $false; AfterTerminator = $afterTerminator }
         }
 
         # A paren, sub-expression, variable or array element is not a path either.
         break
     }
 
-    [pscustomobject]@{ Text = ''; Quote = ''; Fragment = $false; AfterTerminator = $afterTerminator }
+    [pscustomobject]@{ Text = ''; Word = ''; Quote = ''; Fragment = $false; AfterTerminator = $afterTerminator }
+}
+
+function Test-PathchkLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
 }
 
 function Get-PathchkPathCompletions {
     param(
         [string]$InputPath,
-        [string]$Quote = ''
+        [string]$Quote = '',
+        [string]$TypedWord = ''
     )
 
     if ([string]::IsNullOrWhiteSpace($InputPath)) {
@@ -194,6 +233,18 @@ function Get-PathchkPathCompletions {
         }
 
         $leaf = Split-Path -Path $InputPath -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the whole typed word
+    # (TypedWord, text right of the cursor included, which PowerShell replaces too), so
+    # PowerShell's own file completion does not retry the same location.
+    # Split-Path reads a host-only '//server' as the drive root '\', so the typed word is checked too.
+    if ($InputPath -match '^[\\/]{2}' -or -not (Test-PathchkLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return New-PathchkCompletionResult -CompletionText $TypedWord -ListItemText $TypedWord -ResultType 'ParameterValue' -ToolTip $InputPath
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
@@ -271,7 +322,7 @@ function Complete-Pathchk {
         )
     }
 
-    Get-PathchkPathCompletions -InputPath $currentWord -Quote $token.Quote
+    Get-PathchkPathCompletions -InputPath $currentWord -Quote $token.Quote -TypedWord $token.Word
 }
 
 Register-ArgumentCompleter -Native -CommandName 'pathchk', 'pathchk.exe' -ScriptBlock {
