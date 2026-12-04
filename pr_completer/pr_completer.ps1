@@ -12,7 +12,7 @@ function Get-PrCompletionOptions {
     $fallbackOptions = @('-a', '--across', '-c', '--show-control-chars', '-d', '--double-space', '-e', '--expand-tabs', '-f', '--form-feed', '-h', '--header', '-i', '--indent', '-l', '--length', '-m', '--merge', '-n', '--number-lines', '-o', '--output-tabs', '-r', '--no-file-warnings', '-s', '--separator', '-t', '--omit-header', '-T', '--omit-pagination', '-v', '--show-all', '-w', '--width', '-F', '--page-range', '--help', '--version')
     $commandCandidates = @('pr.exe', 'pr')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
@@ -202,30 +202,88 @@ function Get-PrValueCompletions {
             New-PrCompletionResult -CompletionText '3' -ListItemText '3' -ResultType 'ParameterValue' -ToolTip 'Split into three columns.'
         ) }
         '--header' { return @(
-            New-PrCompletionResult -CompletionText '<header>' -ListItemText '<header>' -ResultType 'ParameterValue' -ToolTip 'Custom header text.'
+            New-PrCompletionResult -CompletionText "'<header>'" -ListItemText '<header>' -ResultType 'ParameterValue' -ToolTip 'Custom header text.'
         ) }
         '--indent' { return @(
-            New-PrCompletionResult -CompletionText '<indent>' -ListItemText '<indent>' -ResultType 'ParameterValue' -ToolTip 'Indent string.'
+            New-PrCompletionResult -CompletionText "'<indent>'" -ListItemText '<indent>' -ResultType 'ParameterValue' -ToolTip 'Indent string.'
         ) }
         '--length' { return @(
             New-PrCompletionResult -CompletionText '66' -ListItemText '66' -ResultType 'ParameterValue' -ToolTip 'Standard page length.'
-            New-PrCompletionResult -CompletionText '<length>' -ListItemText '<length>' -ResultType 'ParameterValue' -ToolTip 'Page length.'
+            New-PrCompletionResult -CompletionText "'<length>'" -ListItemText '<length>' -ResultType 'ParameterValue' -ToolTip 'Page length.'
         ) }
         '--width' { return @(
             New-PrCompletionResult -CompletionText '72' -ListItemText '72' -ResultType 'ParameterValue' -ToolTip 'Standard page width.'
-            New-PrCompletionResult -CompletionText '<width>' -ListItemText '<width>' -ResultType 'ParameterValue' -ToolTip 'Page width.'
+            New-PrCompletionResult -CompletionText "'<width>'" -ListItemText '<width>' -ResultType 'ParameterValue' -ToolTip 'Page width.'
         ) }
         '--page-range' { return @(
             New-PrCompletionResult -CompletionText '1-2' -ListItemText '1-2' -ResultType 'ParameterValue' -ToolTip 'Page range.'
-            New-PrCompletionResult -CompletionText '<range>' -ListItemText '<range>' -ResultType 'ParameterValue' -ToolTip 'Page range to print.'
+            New-PrCompletionResult -CompletionText "'<range>'" -ListItemText '<range>' -ResultType 'ParameterValue' -ToolTip 'Page range to print.'
         ) }
     }
 
     return @()
 }
 
+function Get-PrWordTail {
+    # The text of the word under the cursor that lies right of the cursor. PowerShell replaces
+    # the whole word with the accepted result, so an echo of the typed word carries it too.
+    param(
+        [System.Management.Automation.Language.CommandAst]$CommandAst,
+        [int]$CursorPosition
+    )
+
+    foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -lt $extent.EndOffset) {
+            return $extent.Text.Substring($CursorPosition - $extent.StartOffset)
+        }
+    }
+
+    ''
+}
+
+function Test-PrLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-PrPathCompletions {
-    param([string]$InputPath)
+    param(
+        [string]$InputPath,
+        [string]$Tail = ''
+    )
 
     $cleanInput = ConvertFrom-PrTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
@@ -243,6 +301,19 @@ function Get-PrPathCompletions {
         }
 
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else echoes the whole typed word
+    # (Tail is the text right of the cursor, which PowerShell replaces too), so PowerShell's own
+    # file completion does not retry the same location.
+    # Split-Path reads a host-only '//server' as the drive root '\', so the typed word is checked too.
+    if ($cleanInput -match '^[\\/]{2}' -or -not (Test-PrLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        $typedWord = $InputPath + $Tail
+        return New-PrCompletionResult -CompletionText $typedWord -ListItemText $typedWord -ResultType 'ParameterValue' -ToolTip $typedWord
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
@@ -417,7 +488,8 @@ function Get-PrOptionValueCompletions {
     @(
         foreach ($entry in $values) {
             if ($entry.Text.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                New-PrCompletionResult -CompletionText ($attached + $entry.Text) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
+                # A placeholder such as <cols> goes in as one quoted literal, never as redirection.
+                New-PrCompletionResult -CompletionText ($attached + (ConvertTo-PrQuotedValue -Value $entry.Text)) -ListItemText $entry.Text -ResultType 'ParameterValue' -ToolTip $entry.Tip
             }
         }
     )
@@ -442,12 +514,13 @@ function Complete-Pr {
     )
 
     $currentWord = Get-PrCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $tail = Get-PrWordTail -CommandAst $commandAst -CursorPosition $cursorPosition
     $settledTokens = Get-PrSettledTokens -CommandAst $commandAst -CursorPosition $cursorPosition
     $previousToken = if ($settledTokens.Count -gt 0) { $settledTokens[-1] } else { $null }
 
     # After a committed '--' every word is a FILE operand, even one that starts with '-'.
     if (Test-PrOptionsTerminated -SettledTokens $settledTokens) {
-        return @(Get-PrPathCompletions -InputPath $currentWord)
+        return @(Get-PrPathCompletions -InputPath $currentWord -Tail $tail)
     }
 
     $optionValues = @(Get-PrOptionValueCompletions -CurrentWord $currentWord -PreviousToken $previousToken)
@@ -474,7 +547,7 @@ function Complete-Pr {
         )
     }
 
-    Get-PrPathCompletions -InputPath $currentWord
+    Get-PrPathCompletions -InputPath $currentWord -Tail $tail
 }
 
 Register-ArgumentCompleter -Native -CommandName 'pr', 'pr.exe' -ScriptBlock {
