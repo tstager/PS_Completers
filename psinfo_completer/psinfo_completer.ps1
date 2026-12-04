@@ -76,7 +76,7 @@ function ConvertTo-PsInfoQuotedValue {
 }
 
 function Get-PsInfoArgumentState {
-    param([System.Management.Automation.Language.CommandAst]$CommandAst, [int]$CursorPosition)
+    param([System.Management.Automation.Language.CommandAst]$CommandAst, [int]$CursorPosition, [string]$WordToComplete)
 
     # A bare '@' is an unrecognized token, so the parser splits '@.\hosts.txt'
     # into '@' and '.\hosts.txt'; glue it back onto the element it touches so
@@ -98,9 +98,11 @@ function Get-PsInfoArgumentState {
     # expanded): the element that contains the cursor, cut at the cursor. An
     # unterminated quote is one element. SpanText is the text PowerShell's
     # replacement span covers, so an echo of it changes nothing. For a glued
-    # '@' the span is only the path after it (StrandedAt, results must keep
-    # that '@' valid), or only the '@' itself when the cursor sits right after
-    # it (AtOnly).
+    # '@' the word PowerShell hands over says what it replaces: a lone '@'
+    # replaces only the '@' (AtOnly, cursor right after it), a word that keeps
+    # the '@' replaces the whole word ('@\\host\x', '@//host/x'), and any other
+    # word replaces only the path after the '@' (StrandedAt, '@.\x': results
+    # must keep that '@' valid).
     $currentWord = ''
     $spanText = ''
     $strandedAt = $false
@@ -110,9 +112,13 @@ function Get-PsInfoArgumentState {
             $currentWord = $word.Text.Substring(0, $CursorPosition - $word.Start)
             $spanText = $word.Text
             if ($word.At) {
-                $atOnly = $CursorPosition -eq $word.Start + 1
-                $strandedAt = -not $atOnly
-                $spanText = if ($atOnly) { '@' } else { $word.Text.Substring(1) }
+                if ($WordToComplete -eq '@') {
+                    $atOnly = $true
+                    $spanText = '@'
+                } elseif (-not $WordToComplete.StartsWith('@')) {
+                    $strandedAt = $true
+                    $spanText = $word.Text.Substring(1)
+                }
             }
             break
         }
@@ -163,6 +169,11 @@ function Get-PsInfoAtFileCompletions {
     $trimmed = Remove-PsInfoOuterQuotes -Value $CurrentWord
     if (-not $trimmed.StartsWith('@')) { return @() }
     $pathPortion = $trimmed.Substring(1)
+    # A UNC list file (\\ or //) is never enumerated; the test reads the whole span, so a cursor
+    # between its two separators counts too.
+    if ($pathPortion -match '^[\\/]{2}' -or (Remove-PsInfoOuterQuotes -Value $SpanText) -match '^@?[\\/]{2}') {
+        return @(New-PsInfoCompletionResult -CompletionText $SpanText -ResultType 'ParameterValue' -ToolTip 'File containing remote computer names for @file syntax; UNC paths are not enumerated during completion.')
+    }
     # Candidates keep the typed directory text verbatim ('.\', './', '..\', 'C:\x\'),
     # so nothing the user typed is dropped.
     $leaf = if ([string]::IsNullOrWhiteSpace($pathPortion) -or $pathPortion -match '[\\/]$') { '' } else { Split-Path -Path $pathPortion -Leaf }
@@ -205,7 +216,6 @@ function Get-PsInfoAtFileCompletions {
 }
 
 function Complete-PsInfo {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'WordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; a registered completer receives WordToComplete with $name expanded.')]
     param(
         [string]$WordToComplete,
         [System.Management.Automation.Language.CommandAst]$CommandAst,
@@ -214,7 +224,10 @@ function Complete-PsInfo {
 
     Initialize-PsInfoCompletionCatalog
 
-    $state = Get-PsInfoArgumentState -CommandAst $CommandAst -CursorPosition $CursorPosition
+    # The word itself is cut from the CommandAst element at the cursor (a registered completer
+    # receives WordToComplete with $name expanded); WordToComplete only says which part of a
+    # glued '@' word the replacement span covers.
+    $state = Get-PsInfoArgumentState -CommandAst $CommandAst -CursorPosition $CursorPosition -WordToComplete $WordToComplete
     # Tab between a bare '@' and the path after it replaces only the '@':
     # anything else would fuse with the typed path, so keep the line as it is.
     if ($state.AtOnly) {
@@ -232,7 +245,8 @@ function Complete-PsInfo {
 
     for ($i = 0; $i -lt $tokensBeforeCurrent.Count; $i++) {
         $token = $tokensBeforeCurrent[$i]
-        $key = $token.ToLowerInvariant()
+        # PowerShell drops the quotes before psinfo sees the word, so a quoted '-?' is still help.
+        $key = (Remove-PsInfoOuterQuotes -Value $token).ToLowerInvariant()
         if ($switchLookup.ContainsKey($key)) {
             $used[$key] = $true
             $spec = $switchLookup[$key]
@@ -251,12 +265,10 @@ function Complete-PsInfo {
         if (-not $filter) { $filter = $token }
     }
 
-    # Help ends the command line: PsInfo prints usage and ignores the rest, so nothing
-    # more is offered and a typed word is kept as it is. An empty word gets a single space,
-    # so the engine does not fall back to file names.
+    # Help ends the command line: PsInfo prints usage and ignores the rest. $null is a
+    # handled answer with no completions, so PowerShell's file fallback does not run either.
     if ($used.ContainsKey('-?') -or $used.ContainsKey('/?')) {
-        $helpText = if ([string]::IsNullOrEmpty($spanText)) { ' ' } else { $spanText }
-        return @(New-PsInfoCompletionResult -CompletionText $helpText -ResultType 'ParameterValue' -ToolTip 'PsInfo help ignores further arguments.')
+        return $null
     }
 
     switch ($valueContext) {
@@ -264,13 +276,17 @@ function Complete-PsInfo {
             if (-not [string]::IsNullOrWhiteSpace($currentWord)) {
                 return @(New-PsInfoCompletionResult -CompletionText $spanText -ResultType 'ParameterValue' -ToolTip 'Remote user name.')
             }
+            # A '<name>' placeholder is menu text only: '<' is a redirection, so an empty
+            # quoted value is inserted to fill in.
             return @(
-                New-PsInfoCompletionResult -CompletionText '<username>' -ResultType 'ParameterValue' -ToolTip 'Remote user name.'
-                New-PsInfoCompletionResult -CompletionText '<domain\user>' -ResultType 'ParameterValue' -ToolTip 'Remote user name in Domain\User syntax.'
+                New-PsInfoCompletionResult -CompletionText "''" -ListItemText '<username>' -ResultType 'ParameterValue' -ToolTip 'Remote user name.'
+                New-PsInfoCompletionResult -CompletionText "''" -ListItemText '<domain\user>' -ResultType 'ParameterValue' -ToolTip 'Remote user name in Domain\User syntax.'
             )
         }
         'Password' {
-            return @(New-PsInfoCompletionResult -CompletionText $(if ([string]::IsNullOrWhiteSpace($currentWord)) { '<password>' } else { $spanText }) -ResultType 'ParameterValue' -ToolTip 'Remote password value.')
+            # A password is never offered, inserted or echoed, typed or not; $null is a handled
+            # answer with no completions, so PowerShell's file fallback does not run either.
+            return $null
         }
         'Delimiter' {
             # Keep the quote the user typed; an untyped delimiter keeps this completer's double quotes.
@@ -297,7 +313,11 @@ function Complete-PsInfo {
     if (-not $remoteTarget) {
         foreach ($target in @('\\<computer>', '\\localhost', '\\*', '@file')) {
             if ([string]::IsNullOrWhiteSpace($currentWord) -or $target.StartsWith((Remove-PsInfoOuterQuotes -Value $currentWord), [System.StringComparison]::OrdinalIgnoreCase)) {
-                [void]$results.Add((New-PsInfoCompletionResult -CompletionText $target -ResultType 'ParameterValue' -ToolTip 'Remote target placeholder for PsInfo.'))
+                # Metasyntax stays the menu label: '\\<computer>' inserts the '\\' to type the
+                # name after, and a bare '@file' would be a splat, so the quoted start of a local
+                # @file path is inserted, which a second Tab completes.
+                $targetText = switch ($target) { '\\<computer>' { '\\' } '@file' { "'@.\'" } default { $target } }
+                [void]$results.Add((New-PsInfoCompletionResult -CompletionText $targetText -ListItemText $target -ResultType 'ParameterValue' -ToolTip 'Remote target placeholder for PsInfo.'))
             }
         }
     }
@@ -330,5 +350,13 @@ function Complete-PsInfo {
 
 Register-ArgumentCompleter -Native -CommandName @('psinfo', 'psinfo.exe') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    Complete-PsInfo -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition
+    $results = @(Complete-PsInfo -WordToComplete $wordToComplete -CommandAst $commandAst -CursorPosition $cursorPosition)
+    # An empty answer hands the word to PowerShell's file completion, which enumerates a UNC word
+    # (\\host\share or //host/share, bare or FileSystem::-qualified) on the network; $null is a
+    # handled answer that stops it.
+    if ($results.Count -eq 0 -and [string]$wordToComplete -match '^[''"]?@?((Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+        return $null
+    }
+
+    $results
 }
