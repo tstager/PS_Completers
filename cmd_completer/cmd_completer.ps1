@@ -72,7 +72,8 @@ function Remove-CmdOuterQuotes {
         return ''
     }
 
-    $Value.Trim([char[]]@([char]34, [char]39))
+    # PowerShell also reads U+2018..U+201E as quotes.
+    $Value.Trim([char[]](@(34, 39) + @(0x2018..0x201E)))
 }
 
 function ConvertTo-CmdQuotedValue {
@@ -124,11 +125,56 @@ function Test-CmdPathLike {
     -not [string]::IsNullOrWhiteSpace($clean) -and $clean -match '^(?:\.{1,2}[\\/]|~[\\/]|[A-Za-z]:[\\/]|\\\\|[\\/])'
 }
 
+function Test-CmdLocalTypedPath {
+    # True when the folder part of a typed word (through its last '\', '/' or ':', else the
+    # current location) resolves, as text, to a local FileSystem location. A UNC folder in
+    # either spelling (\\ or //, also after FileSystem::), a mapped network drive and a
+    # non-FileSystem provider are ruled out before any provider call could reach them.
+    param([string]$Value)
+
+    $clean = Remove-CmdOuterQuotes -Value $Value
+    $folder = $clean.Substring(0, $clean.LastIndexOfAny([char[]]'\/:') + 1)
+    if (-not $folder) {
+        $folder = '.'
+    }
+
+    if ($folder -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($folder, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive is an expected miss while completing, not a fault to leave in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-CmdPathCompletions {
-    param(
-        [string]$InputPath,
-        [string]$Placeholder = '<path>'
-    )
+    param([string]$InputPath)
+
+    # Only a local folder is enumerated.
+    if (-not (Test-CmdLocalTypedPath -Value $InputPath)) {
+        return
+    }
 
     $results = [System.Collections.Generic.List[System.Management.Automation.CompletionResult]]::new()
     foreach ($item in [System.Management.Automation.CompletionCompleters]::CompleteFilename($InputPath)) {
@@ -138,10 +184,6 @@ function Get-CmdPathCompletions {
             $item.ResultType,
             $item.ToolTip
         ))
-    }
-
-    if ($results.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($Placeholder)) {
-        $results.Add((New-CmdCompletionResult -CompletionText $Placeholder -ToolTip $Placeholder))
     }
 
     $results
@@ -273,7 +315,7 @@ function Get-CmdCommandCompletions {
     }
 
     if (Test-CmdPathLike -Value $CurrentWord) {
-        foreach ($item in Get-CmdPathCompletions -InputPath $CurrentWord -Placeholder '') {
+        foreach ($item in Get-CmdPathCompletions -InputPath $CurrentWord) {
             $item
         }
     }
@@ -283,7 +325,8 @@ function Get-CmdCommandCompletions {
     }
 
     if ([string]::IsNullOrWhiteSpace($CurrentWord)) {
-        New-CmdCompletionResult -CompletionText '<command>' -ToolTip 'Command string passed to cmd.exe.'
+        # Bare <command> would be redirection; the placeholder is inserted as a quoted literal.
+        New-CmdCompletionResult -CompletionText "'<command>'" -ListItemText '<command>' -ToolTip 'Command string passed to cmd.exe.'
     }
 }
 
@@ -317,7 +360,7 @@ function Get-CmdCommandArgumentCompletion {
     param([string]$CurrentWord)
 
     if ([string]::IsNullOrWhiteSpace($CurrentWord)) {
-        return @(New-CmdCompletionResult -CompletionText '<argument>' -ToolTip 'Argument for the command run by cmd.exe.')
+        return @(New-CmdCompletionResult -CompletionText "'<argument>'" -ListItemText '<argument>' -ToolTip 'Argument for the command run by cmd.exe.')
     }
 
     if ($CurrentWord.StartsWith('/')) {
@@ -328,7 +371,7 @@ function Get-CmdCommandArgumentCompletion {
     }
 
     if (Test-CmdPathLike -Value $CurrentWord) {
-        return @(Get-CmdPathCompletions -InputPath $CurrentWord -Placeholder '')
+        return @(Get-CmdPathCompletions -InputPath $CurrentWord)
     }
 
     @()
@@ -372,27 +415,32 @@ function Complete-Cmd {
     $tokensBeforeCurrent = @(Get-CmdArgumentTokens -CommandAst $CommandAst -CursorPosition $CursorPosition)
 
     $tailState = Get-CmdCommandTailState -TokensBeforeCurrent $tokensBeforeCurrent
-    if ($tailState.Active) {
-        if ($tailState.TailWordCount -eq 0) {
-            return @(Get-CmdCommandCompletions -CurrentWord $currentWord)
+    $results = @(
+        if ($tailState.Active) {
+            if ($tailState.TailWordCount -eq 0) {
+                Get-CmdCommandCompletions -CurrentWord $currentWord
+            } else {
+                Get-CmdCommandArgumentCompletion -CurrentWord $currentWord
+            }
+        } elseif (-not [string]::IsNullOrEmpty($currentWord) -and $currentWord.StartsWith('/')) {
+            Get-CmdSwitchCompletions -CurrentWord $currentWord
+        } elseif (Test-CmdPathLike -Value $currentWord) {
+            Get-CmdPathCompletions -InputPath $currentWord
+        } elseif ([string]::IsNullOrWhiteSpace($currentWord)) {
+            Get-CmdSwitchCompletions -CurrentWord $currentWord
+        } else {
+            Get-CmdCommandCompletions -CurrentWord $currentWord
         }
+    )
 
-        return @(Get-CmdCommandArgumentCompletion -CurrentWord $currentWord)
+    # With no candidate PowerShell would retry the word as a file path. A word whose folder is a
+    # share (\\host\share, //host/share, FileSystem::\\host\share), a mapped network drive or
+    # another provider gets $null instead, a handled no-result, so that location is not listed.
+    if ($results.Count -eq 0 -and -not (Test-CmdLocalTypedPath -Value $currentWord)) {
+        return $null
     }
 
-    if (-not [string]::IsNullOrEmpty($currentWord) -and $currentWord.StartsWith('/')) {
-        return @(Get-CmdSwitchCompletions -CurrentWord $currentWord)
-    }
-
-    if (Test-CmdPathLike -Value $currentWord) {
-        return @(Get-CmdPathCompletions -InputPath $currentWord -Placeholder '<command>')
-    }
-
-    if ([string]::IsNullOrWhiteSpace($currentWord)) {
-        return @(Get-CmdSwitchCompletions -CurrentWord $currentWord)
-    }
-
-    @(Get-CmdCommandCompletions -CurrentWord $currentWord)
+    $results
 }
 }
 
