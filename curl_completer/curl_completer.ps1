@@ -102,7 +102,7 @@ function Resolve-CurlCommandName {
         return $catalog.CommandName
     }
 
-    $command = Get-Command -Name curl.exe, curl -ErrorAction Ignore | Select-Object -First 1
+    $command = Get-Command -Name curl.exe, curl -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($command) {
         $catalog.CommandName = if ($command.Source) { $command.Source } else { $command.Name }
     }
@@ -283,6 +283,14 @@ function Get-CurlAtFileWord {
     $null
 }
 
+# Options whose value carries a password, passphrase or token. Their slot is a handled no-result,
+# whether or not curl is installed to list them: nothing echoes the secret.
+function Test-CurlSecretOption {
+    param([string]$Token)
+
+    $Token -cin @('-u', '--user', '-U', '--proxy-user', '--oauth2-bearer', '--pass', '--proxy-pass', '--tlspassword', '--proxy-tlspassword')
+}
+
 function Get-CurlValueKind {
     param(
         [string]$Token,
@@ -290,6 +298,10 @@ function Get-CurlValueKind {
     )
 
     $placeholderKey = if ([string]::IsNullOrWhiteSpace($Placeholder)) { '' } else { $Placeholder.ToLowerInvariant() }
+
+    if (Test-CurlSecretOption -Token $Token) {
+        return 'Secret'
+    }
 
     switch -CaseSensitive ($Token) {
         '-h' { return 'HelpSubject' }
@@ -528,9 +540,12 @@ function New-CurlLiteralValueResults {
         [string]$Prefix = ''
     )
 
+    # A '<name>' placeholder is menu text only: '<' is a redirection, so an empty value inserts
+    # an empty quoted value to fill in, or keeps a typed '--option=' as it is.
     if ([string]::IsNullOrWhiteSpace($CurrentValue)) {
+        $emptyText = if ($Prefix) { $Prefix } else { "''" }
         return @(
-            New-CurlCompletionResult -CompletionText ($Prefix + $Placeholder) -ListItemText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
+            New-CurlCompletionResult -CompletionText $emptyText -ListItemText $Placeholder -ResultType 'ParameterValue' -ToolTip $ToolTip
         )
     }
 
@@ -953,6 +968,8 @@ function Get-CurlArgumentState {
         $optionSpec = Get-CurlOptionSpecByToken -Token $cleanToken
         if ($optionSpec -and $optionSpec.ValueKind) {
             $pendingOption = $optionSpec
+        } elseif (Test-CurlSecretOption -Token $cleanToken) {
+            $pendingOption = [pscustomobject]@{ Token = $cleanToken; ValueKind = 'Secret' }
         }
     }
 
@@ -1012,6 +1029,9 @@ Register-ArgumentCompleter -Native -CommandName 'curl', 'curl.exe' -ScriptBlock 
     if ($currentToken -match '^(--[^=]+)=(.*)$') {
         $optionName = $matches[1]
         $valuePrefix = $matches[2]
+        if (Test-CurlSecretOption -Token $optionName) {
+            return $null
+        }
         $optionSpec = Get-CurlOptionSpecByToken -Token $optionName
         if ($optionSpec -and $optionSpec.ValueKind) {
             return @(Get-CurlValueCompletions -OptionSpec $optionSpec -CurrentValue $valuePrefix -Prefix ($optionName + '='))
@@ -1029,6 +1049,10 @@ Register-ArgumentCompleter -Native -CommandName 'curl', 'curl.exe' -ScriptBlock 
     }
 
     $pendingOption = $argumentState.PendingOption
+    if ($pendingOption -and $pendingOption.ValueKind -eq 'Secret') {
+        return $null
+    }
+
     if ($pendingOption) {
         return @(Get-CurlValueCompletions -OptionSpec $pendingOption -CurrentValue $currentToken)
     }

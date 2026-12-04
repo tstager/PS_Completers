@@ -111,7 +111,8 @@ The completer uses the placeholder text from curl help plus a small static overl
 - treat `-d`, `--data`, `-H`, `--header`, `--proxy-header`, and `--variable` specially when the value uses `@file`-style syntax
 - read a separate `@file` value for `-d`/`-H` and their long forms from the parsed command elements: a leading `@` would start a PowerShell splat, so `'@.\` and `"@.\` complete to whole quoted values in the typed quote style (`'@.\data.json'`), and a bare `@` completes to single-quoted values
 - complete `--variable %NAME` from the environment: a value starting with `%` lists the environment variable names that start with the typed text (`%PAT` offers `%PATH`, and a quoted `'%PAT` offers `'%PATH'`). A name PowerShell would split is quoted (`%Prog` offers `'%ProgramFiles(x86)'`), and a typed name that already matches a variable is not offered a second time
-- emit the documented `<placeholder>` for any other value-taking option, so a value slot never falls back to the option list
+- offer the documented `<placeholder>` as the menu label for any other value-taking option, so a value slot never falls back to the option list; `<` is a PowerShell redirection, so accepting it inserts an empty quoted value (`''`), or keeps an inline `--option=`
+- return `$null` for a value that carries a secret (`-u`/`--user`, `-U`/`--proxy-user`, `--oauth2-bearer`, `--pass`, `--proxy-pass`, `--tlspassword`, `--proxy-tlspassword`), typed or empty and whether or not curl is installed: a handled answer with no completions, so the secret is never echoed and file completion does not run
 
 ### End of options
 
