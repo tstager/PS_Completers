@@ -21,6 +21,16 @@ jobs:
         with:
           fetch-depth: 0
 
+      # The package requires PowerShell 7.7.0 and the runner image ships an older
+      # line, so every pwsh step below runs on the required version.
+      - name: Install PowerShell 7.7.0
+        run: |
+          mkdir -p "$RUNNER_TEMP/pwsh"
+          curl -fsSL https://github.com/PowerShell/PowerShell/releases/download/v7.7.0/powershell-7.7.0-linux-x64.tar.gz | tar -xz -C "$RUNNER_TEMP/pwsh"
+          chmod +x "$RUNNER_TEMP/pwsh/pwsh"
+          echo "$RUNNER_TEMP/pwsh" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/pwsh/pwsh" -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+
       # The stable CompleterActions, not a prerelease: the package manifest's
       # RequiredModules names a stable minimum, and Publish-PSResource validates
       # that dependency against what is installed here, so the release runner
