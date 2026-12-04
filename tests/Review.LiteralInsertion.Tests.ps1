@@ -144,7 +144,7 @@ BeforeDiscovery {
         @{ Script = 'grok'; Source = 'B2 M1'; Lines = @('grok --model ', 'grok -m ') }
         @{ Script = 'handle'; Source = 'B2 M1'; Lines = @('handle -p "Demo App" ') }
         @{ Script = 'head'; Source = 'B2 M1'; Lines = @('head -n ') }
-        @{ Script = 'psshutdown'; Source = 'B4 #99'; Lines = @('psshutdown '); FixtureLines = @('psshutdown @') }
+        @{ Script = 'psshutdown'; Source = 'B4 #99'; Lines = @('psshutdown '); FixtureLines = @('psshutdown @'); FixtureWindowsOnly = 'psshutdown is a Windows-only tool whose @file listing only accepts drive-letter roots' }
         @{ Script = 'qwen'; Source = 'B4 #105'; Lines = @('qwen --model ') }
         @{ Script = 'shellrunas'; Source = 'B5 #130'; Lines = @('shellrunas tool.exe ') }
         @{ Script = 'shred'; Source = 'B5 #131'; Lines = @('shred -n ', 'shred -s ') }
@@ -169,7 +169,7 @@ BeforeDiscovery {
         @{ Script = 'psshutdown'; Source = 'FR4'; Lines = @('psshutdown -e ') }
         @{ Script = 'psinfo'; Source = 'FR4'; Lines = @('psinfo '); FixtureLines = @('psinfo @') }
         @{ Script = 'psloglist'; Source = 'FR4'; Lines = @('psloglist ', 'psloglist \\probe.invalid,'); FixtureLines = @('psloglist @') }
-        @{ Script = 'pspasswd'; Source = 'FR4'; Lines = @('pspasswd '); FixtureLines = @('pspasswd @') }
+        @{ Script = 'pspasswd'; Source = 'FR4'; Lines = @('pspasswd '); FixtureLines = @('pspasswd @'); FixtureWindowsOnly = 'pspasswd is a Windows-only tool whose @file listing only accepts drive-letter roots' }
         @{ Script = 'copilot'; Source = 'FR4'; Lines = @('copilot --allow-tool ', 'copilot --deny-tool ') }
         # FR2: a password slot also offers no file name from a folder full of them.
         @{ Script = 'pslist'; Source = 'FR2'; Lines = @('pslist \\probe.invalid -u admin -p '); FileLines = @('pslist \\probe.invalid -u admin -p ', 'pslist \\probe.invalid -u admin -p Fx') }
@@ -457,6 +457,21 @@ Describe 'Completers insert literal arguments (ledger C1 and C2)' {
             $shell
         }
 
+        function Test-NullAnswerFault {
+            # True when an error is the NullReferenceException an engine before 7.7 throws while
+            # reading a lone $null answer from a native completer (in
+            # CompletionCompleters.InvokeScriptArgumentCompleter; the frame may be inlined).
+            param([System.Management.Automation.ErrorRecord]$ErrorRecord)
+
+            for ($exception = $ErrorRecord.Exception; $exception; $exception = $exception.InnerException) {
+                if ($exception -is [System.NullReferenceException] -and "$($exception.StackTrace)" -match 'System\.Management\.Automation\.CompletionCompleters\.') {
+                    return $true
+                }
+            }
+
+            $false
+        }
+
         function Invoke-Completion {
             param(
                 [string]$Name,
@@ -466,10 +481,25 @@ Describe 'Completers insert literal arguments (ledger C1 and C2)' {
 
             $shell = Get-CompleterShell -Name $Name
             $shell.Commands.Clear()
+            # The runspace is shared by every line of a script, so an earlier line's error must not
+            # be read as this line's.
+            $shell.Streams.ClearStreams()
             $result = $shell.AddScript(
                 'param($Line, $Location) Set-Location -LiteralPath $Location; TabExpansion2 -inputScript $Line -cursorColumn $Line.Length'
             ).AddArgument($Line).AddArgument($Location).Invoke()
-            $shell.Streams.Error | Should -BeNullOrEmpty -Because "completing [$Line] must not write errors"
+
+            # PowerShell 7.7 takes a lone $null from a native completer as a handled no-result.
+            # Older engines dereference it in InvokeScriptArgumentCompleter, so CompleteInput throws
+            # a NullReferenceException before its file completion runs (PSReadLine swallows it and
+            # Tab does nothing). There, that error alone is the engine's answer to the explicit $null
+            # and stands for an empty completion; any other error still fails.
+            $errors = @($shell.Streams.Error)
+            if ($errors.Count -gt 0 -and $PSVersionTable.PSVersion -lt [version]'7.7' -and
+                @($errors | Where-Object { -not (Test-NullAnswerFault -ErrorRecord $_) }).Count -eq 0) {
+                return [pscustomobject]@{ CompletionMatches = @(); ReplacementIndex = $Line.Length; ReplacementLength = 0 }
+            }
+
+            $errors | Should -BeNullOrEmpty -Because "completing [$Line] must not write errors"
             $result | Should -HaveCount 1
             $result[0]
         }
@@ -652,7 +682,8 @@ Describe 'Completers insert literal arguments (ledger C1 and C2)' {
 
         It 'every @file candidate at [<_>] in the fixture folder reparses to constant arguments' -ForEach @($FixtureLines | Where-Object { $_ }) -AllowNullOrEmptyForEach {
             # The fixture folder holds names with every metacharacter, so the path-based @file
-            # candidates are reparsed too; at least one of them must be offered.
+            # candidates are reparsed too; at least one of them must be offered, except off Windows
+            # for a row whose FixtureWindowsOnly gives the reason. The reparse check runs everywhere.
             $line = $_
             $completion = Invoke-Completion -Name $Script -Line $line -Location $script:FixturePath
             $problems = @(
@@ -664,7 +695,9 @@ Describe 'Completers insert literal arguments (ledger C1 and C2)' {
                 }
             )
 
-            @($completion.CompletionMatches | Where-Object { $_.ListItemText -like '@Fx*' }) | Should -Not -BeNullOrEmpty -Because "[$line] must offer the fixture files as @file candidates"
+            if ($IsWindows -or -not $FixtureWindowsOnly) {
+                @($completion.CompletionMatches | Where-Object { $_.ListItemText -like '@Fx*' }) | Should -Not -BeNullOrEmpty -Because "[$line] must offer the fixture files as @file candidates"
+            }
             $problems | Should -BeNullOrEmpty -Because ("accepted candidates must not parse as syntax:`n" + ($problems -join "`n"))
         }
 
