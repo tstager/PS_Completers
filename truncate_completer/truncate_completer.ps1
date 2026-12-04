@@ -69,7 +69,10 @@ function Get-TruncateCompletionOptions {
 
     $fallbackOptions = @('-c', '--no-create', '-o', '--io-blocks', '-r', '--reference', '-s', '--size', '--help', '--version')
     # Only the first application found is asked for help, so one deadline bounds the cold Tab.
-    $command = @('truncate.exe', 'truncate' | ForEach-Object { Get-Command -Name $_ -CommandType Application -ErrorAction Ignore }) | Select-Object -First 1
+    # A native executable only: a truncate.cmd or truncate.bat is an Application to PowerShell too.
+    $command = @('truncate.exe', 'truncate' | ForEach-Object { Get-Command -Name $_ -CommandType Application -ErrorAction Ignore }) |
+        Where-Object { $_.Extension -eq '.exe' -or -not $_.Extension } |
+        Select-Object -First 1
     $helpOutput = if ($null -ne $command) { Invoke-TruncateHelp -Path $command.Source }
     if (-not [string]::IsNullOrWhiteSpace($helpOutput)) {
         $helpOutput = $helpOutput -replace '\e\[[0-9;?]*[ -/]*[@-~]', ''
@@ -183,22 +186,80 @@ function ConvertTo-TruncateQuotedValue {
 function Get-TruncateCurrentToken {
     param(
         [System.Management.Automation.Language.CommandAst]$CommandAst,
-        [int]$CursorPosition
+        [int]$CursorPosition,
+        [switch]$WholeWord
     )
 
-    # The parser keeps an unterminated quoted word as one element running to the cursor.
+    # The parser keeps an unterminated quoted word as one element running to the cursor. The
+    # word is cut at the cursor; -WholeWord returns all of it, the text PowerShell replaces.
+    # The parser splits '@//host/share' into '@' and '//host/share', while PowerShell
+    # replaces both.
+    $previous = $null
     foreach ($element in ($CommandAst.CommandElements | Select-Object -Skip 1)) {
         $extent = $element.Extent
         if ($extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $extent.EndOffset) {
+            if ($WholeWord) {
+                if ($null -ne $previous -and $previous.Extent.Text -eq '@' -and $previous.Extent.EndOffset -eq $extent.StartOffset -and $extent.Text -match '^[\\/]') {
+                    return '@' + $extent.Text
+                }
+
+                return $extent.Text
+            }
+
             return $extent.Text.Substring(0, $CursorPosition - $extent.StartOffset)
         }
+
+        $previous = $element
     }
 
     ''
 }
 
+function Test-TruncateLocalDirectory {
+    # True only for a FileSystem location on a local drive. The path is resolved as text, so a
+    # UNC path in either spelling (\\ or //), a mapped network drive, an unknown drive or a
+    # non-FileSystem provider is ruled out before any provider call could reach it. The root
+    # comes from GetPathRoot, so a local path on Linux or macOS ('/home/me') passes too.
+    param([string]$Path)
+
+    if ($Path -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $provider = $null
+    $drive = $null
+    $errorCountBefore = $Error.Count
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        # An unknown drive or provider is an expected miss while completing, not a fault to
+        # leave behind in $Error.
+        while ($Error.Count -gt $errorCountBefore) {
+            $Error.RemoveAt(0)
+        }
+
+        return $false
+    }
+
+    if ($provider.Name -ne 'FileSystem' -or $resolved -match '^[\\/]{2}') {
+        return $false
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    [System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network
+}
+
 function Get-TruncatePathCompletions {
-    param([string]$InputPath)
+    # InputPath is the value up to the cursor; EchoText is the whole value, so an echo never
+    # drops what follows the cursor.
+    param(
+        [string]$InputPath,
+        [string]$EchoText
+    )
 
     $cleanInput = ConvertFrom-TruncateTypedWord -Value $InputPath
     $quoteChar = if ($InputPath -match '^[''"\u2018-\u201E]') { $InputPath.Substring(0, 1) } else { '' }
@@ -206,7 +267,9 @@ function Get-TruncatePathCompletions {
     if ([string]::IsNullOrWhiteSpace($cleanInput)) {
         $parent = '.'
         $leaf = ''
-    } elseif ($cleanInput -match '[\\/]+$') {
+    } elseif ($cleanInput -match '[\\/]+$' -or $cleanInput -match '^[A-Za-z]:$') {
+        # A trailing separator, or a bare drive ('C:', that drive's current directory), names
+        # the directory to list; Split-Path would throw on a bare drive.
         $parent = $cleanInput
         $leaf = ''
     } else {
@@ -216,6 +279,17 @@ function Get-TruncatePathCompletions {
         }
 
         $leaf = Split-Path -Path $cleanInput -Leaf
+    }
+
+    # Only a local file system directory is looked up. Anything else (a typed UNC path in
+    # either spelling included) echoes the typed word, so PowerShell's own file completion
+    # does not retry the same location.
+    if ($cleanInput -match '^[\\/]{2}' -or -not (Test-TruncateLocalDirectory -Path $parent)) {
+        if ([string]::IsNullOrEmpty($InputPath)) {
+            return @()
+        }
+
+        return New-TruncateCompletionResult -CompletionText $EchoText -ListItemText $EchoText -ResultType 'ParameterValue' -ToolTip $EchoText
     }
 
     if (-not (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Ignore)) {
@@ -341,9 +415,11 @@ function Get-TruncateOptionValueCompletions {
     }
 
     $spec = $table[$option]
+    $wholeWord = Get-TruncateCurrentToken -CommandAst $CommandAst -CursorPosition $CursorPosition -WholeWord
     if ($spec -is [string] -and $spec -eq 'path') {
+        # The cut word starts with the attached '--reference=', so the whole word does too.
         return @(
-            foreach ($result in Get-TruncatePathCompletions -InputPath $prefix) {
+            foreach ($result in Get-TruncatePathCompletions -InputPath $prefix -EchoText $wholeWord.Substring($attached.Length)) {
                 New-TruncateCompletionResult -CompletionText ($attached + $result.CompletionText) -ListItemText $result.ListItemText -ResultType 'ProviderItem' -ToolTip $result.ToolTip
             }
         )
@@ -383,10 +459,8 @@ function Get-TruncateOptionValueCompletions {
 
     # The SIZE slot is owned even when no sample matches (1f, 12345): the whole typed word is
     # kept, so PowerShell's filename fallback cannot offer a file in its place.
-    foreach ($element in $CommandAst.CommandElements) {
-        if ($element.Extent.StartOffset -lt $CursorPosition -and $CursorPosition -le $element.Extent.EndOffset) {
-            return @(New-TruncateCompletionResult -CompletionText $element.Extent.Text -ResultType 'ParameterValue' -ToolTip 'SIZE: an integer with an optional modifier prefix and unit.')
-        }
+    if ($wholeWord) {
+        return @(New-TruncateCompletionResult -CompletionText $wholeWord -ResultType 'ParameterValue' -ToolTip 'SIZE: an integer with an optional modifier prefix and unit.')
     }
 
     @()
@@ -412,6 +486,7 @@ function Complete-Truncate {
     )
 
     $currentWord = Get-TruncateCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition
+    $wholeWord = Get-TruncateCurrentToken -CommandAst $commandAst -CursorPosition $cursorPosition -WholeWord
 
     $wordState = Get-TruncateWordState -CommandAst $commandAst -CursorPosition $cursorPosition
 
@@ -421,7 +496,7 @@ function Complete-Truncate {
             return @()
         }
 
-        return Get-TruncatePathCompletions -InputPath $currentWord
+        return Get-TruncatePathCompletions -InputPath $currentWord -EchoText $wholeWord
     }
 
     $optionValues = @(Get-TruncateOptionValueCompletions -CommandAst $commandAst -CursorPosition $cursorPosition -PendingOption $wordState.PendingOption -CurrentWord $currentWord)
@@ -443,7 +518,7 @@ function Complete-Truncate {
         )
     }
 
-    Get-TruncatePathCompletions -InputPath $currentWord
+    Get-TruncatePathCompletions -InputPath $currentWord -EchoText $wholeWord
 }
 
 Register-ArgumentCompleter -Native -CommandName 'truncate', 'truncate.exe' -ScriptBlock {
