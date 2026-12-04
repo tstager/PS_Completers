@@ -142,7 +142,7 @@ function Resolve-RgCommandName {
         return $catalog.CommandName
     }
 
-    $command = Get-Command -Name rg.exe, rg -ErrorAction Ignore | Select-Object -First 1
+    $command = Get-Command -Name rg.exe, rg -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($command) {
         $catalog.CommandName = if ($command.Source) { $command.Source } else { $command.Name }
     }
