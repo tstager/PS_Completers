@@ -308,8 +308,9 @@ function Get-PslistCommandState {
             continue
         }
 
-        if (Test-PslistSwitchLikeToken -Value $token) {
-            $switchKey = $token.ToLowerInvariant()
+        # pslist reads '/u' like '-u'; '//host' is a computer, not a switch.
+        if ((Test-PslistSwitchLikeToken -Value $token) -or $token -match '^/[A-Za-z]') {
+            $switchKey = $token.ToLowerInvariant() -replace '^/(?=[a-z])', '-'
             $usedSwitchLookup[$switchKey] = $true
 
             switch ($switchKey) {
@@ -346,7 +347,7 @@ function Get-PslistCommandState {
             continue
         }
 
-        if ($token.StartsWith('\\')) {
+        if ($token -match '^[\\/]{2}') {
             if (-not $remoteTarget) {
                 $remoteTarget = $token
             }
@@ -362,8 +363,8 @@ function Get-PslistCommandState {
     $valueContext = $null
     if ($TokensBeforeCurrent.Count -gt 0) {
         $lastToken = $TokensBeforeCurrent[-1]
-        if (Test-PslistSwitchLikeToken -Value $lastToken) {
-            $lastKey = $lastToken.ToLowerInvariant()
+        if ((Test-PslistSwitchLikeToken -Value $lastToken) -or $lastToken -match '^/[A-Za-z]') {
+            $lastKey = $lastToken.ToLowerInvariant() -replace '^/(?=[a-z])', '-'
             if ($lastKey -in @('-s', '-r', '-u', '-p')) {
                 $valueContext = $lastKey
             }
@@ -613,18 +614,6 @@ function Get-PslistSwitchCompletions {
     @($results.ToArray())
 }
 
-function Get-PslistTerminalCompletions {
-    param([string]$CurrentWord)
-
-    $completionText = if ([string]::IsNullOrEmpty($CurrentWord)) { ' ' } else { $CurrentWord }
-    @(
-        New-PslistCompletionResult `
-            -CompletionText $completionText `
-            -ResultType 'ParameterValue' `
-            -ToolTip 'No further arguments are valid after pslist help.'
-    )
-}
-
 function Complete-Pslist {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'wordToComplete', Justification = 'The word is cut from the CommandAst element at the cursor; wordToComplete closes an open quote and spans past the cursor.')]
     param(
@@ -661,8 +650,10 @@ function Complete-Pslist {
     )
 
     $state = Get-PslistCommandState -TokensBeforeCurrent $tokensBeforeCurrent
+    # Help ends the command line: pslist prints usage and ignores the rest. $null is a handled
+    # answer with no completions, so PowerShell's file fallback does not run either.
     if ($state.HasHelp) {
-        return @(Get-PslistTerminalCompletions -CurrentWord $currentWord)
+        return $null
     }
 
     switch ($state.ValueContext) {
@@ -700,12 +691,10 @@ function Complete-Pslist {
             return @(Get-PslistPlaceholderValueCompletions -CurrentWord $currentWord -SpanText $spanText -Candidates @('<username>') -GenericToolTip 'Remote user name.')
         }
         '-p' {
-            if (Test-PslistSwitchLikeToken -Value $currentWord) {
-                return @(Get-PslistSwitchCompletions -CurrentWord $currentWord -State $state)
-            }
-
-            # A typed password is echoed whole, never shortened to the text left of the cursor.
-            return @(Get-PslistPlaceholderValueCompletions -CurrentWord $currentWord -SpanText $spanText -Candidates @('<password>') -GenericToolTip 'Remote password. If omitted, pslist may prompt interactively.')
+            # A password is never offered, inserted or echoed, typed or not, even one that starts
+            # with '-'; $null is a handled answer with no completions, so PowerShell's file
+            # fallback does not run either.
+            return $null
         }
     }
 
@@ -728,7 +717,7 @@ function Complete-Pslist {
                 $results.Add($completion)
             }
 
-            if (-not [string]::IsNullOrWhiteSpace($currentWord) -and $currentWord.StartsWith('\')) {
+            if (-not [string]::IsNullOrWhiteSpace($currentWord) -and ($currentWord.StartsWith('\') -or $currentWord -match '^[\\/]{2}')) {
                 return @($results.ToArray())
             }
 
@@ -744,5 +733,13 @@ function Complete-Pslist {
 
 Register-ArgumentCompleter -Native -CommandName @('pslist', 'pslist.exe') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    Complete-Pslist -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition
+    $results = @(Complete-Pslist -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition)
+    # An empty answer hands the word to PowerShell's file completion, which enumerates a UNC word
+    # (\\host\share or //host/share, bare or FileSystem::-qualified) on the network; $null is a
+    # handled answer that stops it.
+    if ($results.Count -eq 0 -and [string]$wordToComplete -match '^[''"]?@?((Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+        return $null
+    }
+
+    $results
 }

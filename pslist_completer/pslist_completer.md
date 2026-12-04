@@ -22,7 +22,15 @@ The goal is to replace PowerShell's default filesystem fallback with command-rel
 ```powershell
 Register-ArgumentCompleter -Native -CommandName @('pslist', 'pslist.exe') -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    Complete-Pslist -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition
+    $results = @(Complete-Pslist -wordToComplete $wordToComplete -commandAst $commandAst -cursorPosition $cursorPosition)
+    # An empty answer hands the word to PowerShell's file completion, which enumerates a UNC word
+    # (\\host\share or //host/share, bare or FileSystem::-qualified) on the network; $null is a
+    # handled answer that stops it.
+    if ($results.Count -eq 0 -and [string]$wordToComplete -match '^[''"]?@?((Microsoft\.PowerShell\.Core\\)?FileSystem::)?[\\/]{2}') {
+        return $null
+    }
+
+    $results
 }
 ```
 
@@ -92,7 +100,7 @@ Behavior highlights:
 - `-r` is only suggested after `-s` is already present
 - `-e` is only suggested when the positional target is a process name
 - `-?` and `/?` are treated as terminal help aliases and are only suggested before any other arguments
-- after a help alias is already present, the completer returns a terminal completion to suppress filesystem fallback
+- after a help alias is already present, the completer returns `$null`: PowerShell reads that as a handled answer with no completions, so nothing is offered and filesystem fallback does not run
 
 ### `\\computer` placeholder completion
 
@@ -107,11 +115,13 @@ This is a placeholder hint only; it does not attempt host discovery.
 For remote-login parameters, the completer offers:
 
 - `-u` -> `<username>`
-- `-p` -> `<password>`
+- `-p` -> nothing
 
 A `<name>` placeholder is only the menu label: `<` is a PowerShell redirection, so accepting one inserts an empty quoted value (`''`) to fill in.
 
-`-p` remains placeholder-only. The completer does not attempt any prompting or live probing because that can block interactively. A typed user name or password is echoed whole, so Tab with the cursor mid-word (`-p SAM|PLE`) leaves the value unchanged.
+The password slot never offers, inserts or echoes anything, whether or not a password has been typed: it returns `$null`, which PowerShell reads as a handled answer with no completions, so the typed secret never appears in the menu and filesystem fallback does not run. That includes a word starting with `-`: pslist reads the word after `-p` as the password, so it is never completed as a switch. The completer does not attempt any prompting or live probing because that can block interactively. A typed user name is echoed whole, so Tab with the cursor mid-word (`-u SAM|PLE`) leaves the value unchanged.
+
+A typed UNC word (`\\server\share` or `//server/share`, bare or `FileSystem::`-qualified) that no slot answers gets `$null` as well, so PowerShell's own file completion never enumerates the share.
 
 ### `-s [n]` and `-r n` numeric hints
 
