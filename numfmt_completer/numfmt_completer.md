@@ -73,7 +73,7 @@ The top level stays compatible with `CompleterActions` `Import-CompleterScript` 
 - A `--` that is not the separate value of an option (`-d --` keeps it as the delimiter) ends option parsing: later words get only the operand placeholders, never option names or values. A quoted `'--'` or `"--"` reaches numfmt as `--` and ends option parsing the same way.
 - The static fallback catalog, used when no `numfmt` is installed, lists the options above (`-d`/`--delimiter`, `--from-unit`, `--to-unit` and `--unit-separator` included).
 - The current word is located by rebasing the cursor to the command's start offset, so completion works when the command is not the first statement on the line.
-- The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
+- Help is read only from an installed `numfmt` application, so a `numfmt.ps1` script, function or alias of that name is never run on Tab. The help invocation pipes `$null` into the tool so it cannot wait on standard input, and the cache probe uses `-ErrorAction Ignore` so a cold load adds nothing to `$Error`.
 
 ## Representative validation scenarios
 

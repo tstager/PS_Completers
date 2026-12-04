@@ -12,7 +12,7 @@ function Get-NumfmtCompletionOptions {
     $fallbackOptions = @('--debug', '--delimiter', '--field', '--format', '--from', '--from-unit', '--to', '--to-unit', '--invalid', '--suffix', '--round', '--padding', '--grouping', '--header', '--unit-separator', '--zero-terminated', '--help', '--version', '-d', '-h', '-V', '-z')
     $commandCandidates = @('numfmt.exe', 'numfmt')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction SilentlyContinue
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
