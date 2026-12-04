@@ -12,7 +12,7 @@ function Get-TtyCompletionOptions {
     $fallbackOptions = @('-s', '--silent', '--quiet', '--help', '--version')
     $commandCandidates = @('tty.exe', 'tty')
     foreach ($candidate in $commandCandidates) {
-        $command = Get-Command -Name $candidate -ErrorAction Ignore
+        $command = Get-Command -Name $candidate -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($null -eq $command) {
             continue
         }
