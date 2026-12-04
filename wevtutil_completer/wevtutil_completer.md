@@ -183,9 +183,9 @@ These values come directly from `wevtutil.exe` at runtime.
 
 ### Placeholder values
 
-Value-bearing options without an enum or a path return a placeholder in the same inline form:
+Value-bearing options without an enum or a path show a placeholder as the menu label in the same inline form; accepting it keeps the typed `/option:` and value, since `<` is a PowerShell redirection. The `/p:` and `/password:` slots return `$null` instead, typed or empty, so a password is never echoed:
 
-- common: `/r:<computer>`, `/u:<username>`, `/p:<password>`
+- common: `/r:<computer>`, `/u:<username>`
 - `sl`: `/fm:<n>`, `/ms:<n>`, `/k:<keyword-mask>`, `/ca:<sddl>`
 - `qe`: `/q:<xpath>`, `/l:<locale>`, `/c:<n>`, `/e:<root-element>`
 - `epl`: `/q:<xpath>`

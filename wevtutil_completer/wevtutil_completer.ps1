@@ -795,10 +795,15 @@ function Complete-Wevtutil {
                 }
         }
 
+        # A password slot, typed or empty, is a handled no-result: nothing echoes the secret.
+        if ($currentPrefix -in @('/p:', '/password:')) {
+            return $null
+        }
+
+        # The placeholder is menu text only; the typed word is inserted unchanged.
         $placeholder = Get-WevtutilValuePlaceholder -Command $activeCommand -OptionPrefix $currentPrefix
         if ($placeholder) {
-            $valueText = if ([string]::IsNullOrEmpty($typedValue)) { $placeholder } else { $typedValue }
-            return @(New-WevtutilCompletionResult -CompletionText "$currentPrefix$valueText" -ResultType 'ParameterValue' -ToolTip "$currentPrefix$placeholder")
+            return @(New-WevtutilCompletionResult -CompletionText "$currentPrefix$typedValue" -ListItemText "$currentPrefix$placeholder" -ResultType 'ParameterValue' -ToolTip "$currentPrefix$placeholder")
         }
 
         # The word is already an /option: value slot; never fall through to option-name
