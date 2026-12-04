@@ -39,7 +39,7 @@ function Resolve-CargoCommandName {
         return $cache.CommandName
     }
 
-    $command = Get-Command -Name cargo.exe, cargo -ErrorAction Ignore | Select-Object -First 1
+    $command = Get-Command -Name cargo.exe, cargo -CommandType Application -ErrorAction Ignore | Select-Object -First 1
     if ($command) {
         $cache.CommandName = if ($command.Source) { $command.Source } else { $command.Name }
     }
@@ -468,7 +468,7 @@ function Get-CargoToolchainCompletions {
 function Get-CargoTargetValues {
     $cache = Get-CargoCompletionCache
     if ($cache.Targets.Count -eq 0) {
-        $rustc = Get-Command -Name rustc.exe, rustc -ErrorAction Ignore | Select-Object -First 1
+        $rustc = Get-Command -Name rustc.exe, rustc -CommandType Application -ErrorAction Ignore | Select-Object -First 1
         if ($rustc) {
             try {
                 $cache.Targets = @(& $rustc.Source '--print' 'target-list' 2>$null | Where-Object { $_ } | Sort-Object -Unique)
